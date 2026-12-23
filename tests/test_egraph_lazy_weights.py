@@ -51,6 +51,8 @@ def test_symbolic_weight_ops_vocabulary() -> None:
         "w_div",
         "w_cast_fp16",
         "w_cast_bf16",
+        "w_quant_int8",
+        "w_quant_int8_scale",
     }
     assert SYMBOLIC_WEIGHT_OPS == expected
     for op in expected:
