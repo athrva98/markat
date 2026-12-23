@@ -137,7 +137,7 @@ For hardware-in-the-loop schedule selection without re-tracing PyTorch, Markat p
    markat resolve model.ponnx --backend cpu --budget 20 --output model.resolved.onnx
    ```
 
-> **Note:** `unified_egraph_mode=True` (`.ponnx` + stratified Rust e-graph) is the default pipeline. The legacy `unified_egraph_mode=False` mode and direct external calls to `markat.passes.*` pass functions (`fold_affine_norms`, `fuse_horizontal_linears`, `fuse_horizontal_convs`, `lower_4d_linear_to_conv1x1`, `vectorize_sinusoidal_pe`, `eliminate_identities_and_cse`, `eliminate_aten_scalar_identities`) are deprecated and emit `DeprecationWarning`.
+> **Note:** The `.ponnx` ChoiceGraph pipeline powered by the stratified Rust e-graph engine (`crates/markat-egraph`) is the single compiler path.
 
 ## Examples
 
