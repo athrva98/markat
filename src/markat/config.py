@@ -13,12 +13,6 @@ import warnings
 if TYPE_CHECKING:
     from markat.backends.profiles import TargetBackendProfile
 
-_LEGACY_MODE_DEPRECATION_MSG = (
-    "unified_egraph_mode=False is deprecated and has been removed; "
-    "using unified_egraph_mode=True (.ponnx) pipeline."
-)
-
-
 def warn_legacy_pass_deprecated(pass_name: str, *, stacklevel: int = 3) -> None:
     """Emit a DeprecationWarning for direct external calls to legacy pass functions."""
     warnings.warn(
@@ -129,14 +123,6 @@ class AlgebraicConfig:
     #: Tier 1 -> Tier 2 saturation -> extraction -> splice) without
     #: destructive external passes between ingest and extraction (MKT-1806).
     unified_egraph_mode: bool = True
-
-    def __post_init__(self) -> None:
-        if not self.unified_egraph_mode:
-            warnings.warn(
-                _LEGACY_MODE_DEPRECATION_MSG,
-                DeprecationWarning,
-                stacklevel=2,
-            )
 
 
 @dataclass
@@ -265,15 +251,6 @@ class SimplificationConfig:
     fingerprint: Any | None = None
 
     def __post_init__(self) -> None:
-        if not self.unified_egraph_mode:
-            self.algebraic.unified_egraph_mode = False
-            warnings.warn(
-                _LEGACY_MODE_DEPRECATION_MSG,
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        elif not self.algebraic.unified_egraph_mode:
-            self.unified_egraph_mode = False
         if self.target_backend is not None:
             tb = self.target_backend
             self.hardware = tb.hardware

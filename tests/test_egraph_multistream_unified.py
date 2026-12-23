@@ -69,26 +69,13 @@ def test_unified_egraph_mode_config_flags_sync_and_default_true() -> None:
     assert default_cfg.unified_egraph_mode is True
     assert default_cfg.algebraic.unified_egraph_mode is True
 
-    with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
-        from_top = SimplificationConfig(unified_egraph_mode=False)
-    assert from_top.unified_egraph_mode is False
-    assert from_top.algebraic.unified_egraph_mode is False
-
-    with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
-        from_alg = SimplificationConfig(algebraic=AlgebraicConfig(unified_egraph_mode=False))
-    assert from_alg.unified_egraph_mode is False
-    assert from_alg.algebraic.unified_egraph_mode is False
-
-    # Post-init mutation of top-level flag emits DeprecationWarning and still runs unified mode.
-    post_mut = SimplificationConfig()
-    post_mut.unified_egraph_mode = False
-    post_mut.quantization.enabled = False
     m = _SharedStemMultiCameraNet().eval()
     c0, c1 = torch.randn(2, 8), torch.randn(2, 8)
-    with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
-        _, post_rep = simplify(m, example_inputs=(c0, c1), calibration_data=[(c0, c1)], config=post_mut)
-    assert "multistream" not in post_rep.cost_attribution
-    assert "structural_attention" not in post_rep.cost_attribution
+    cfg = SimplificationConfig()
+    cfg.quantization.enabled = False
+    _, rep = simplify(m, example_inputs=(c0, c1), calibration_data=[(c0, c1)], config=cfg)
+    assert "multistream" not in rep.cost_attribution
+    assert "structural_attention" not in rep.cost_attribution
 
 
 def test_multistream_zipper_rules_registered_as_tier2_and_guard_distinct_weights() -> None:
@@ -154,8 +141,7 @@ def test_simplifier_legacy_and_unified_modes_preserve_numerics_and_skip_external
     with torch.no_grad():
         ref = model(cam0, cam1)
 
-    with pytest.warns(DeprecationWarning, match="unified_egraph_mode=False is deprecated"):
-        legacy_cfg = SimplificationConfig(unified_egraph_mode=False)
+    legacy_cfg = SimplificationConfig(unified_egraph_mode=False)
     legacy_cfg.quantization.enabled = False
     legacy_gm, legacy_report = simplify(
         model,

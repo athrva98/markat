@@ -779,6 +779,13 @@ fn scalar_of(meta: &ClassMeta) -> Option<f64> {
     meta.scalar_val
 }
 
+fn is_all_one(meta: &ClassMeta) -> bool {
+    if scalar_close(scalar_of(meta), 1.0) {
+        return true;
+    }
+    meta.is_const && matches!(meta.interval, Some((lo, hi)) if lo == 1.0 && hi == 1.0)
+}
+
 /// Sign of an exact-zero scalar: `-1` for `-0.0`, `+1` for `+0.0`, else `0`.
 ///
 /// Mirrors `_scalar_zero_sign` in `rules.py` (MKT-1306): `x + (-0.0)` is
@@ -3491,7 +3498,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "mul_one_right" | "mul_one_left" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 1.0)
+            if is_all_one(&meta(eg, y))
                 && !is_complex_meta(&meta(eg, x))
                 && identity_preserves_dtype(eg, cid, x)
             {
@@ -3502,7 +3509,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "div_one" => {
             let y = y?;
-            if scalar_close(scalar_of(&meta(eg, y)), 1.0)
+            if is_all_one(&meta(eg, y))
                 && !is_complex_meta(&meta(eg, x))
                 && identity_preserves_dtype(eg, cid, x)
             {

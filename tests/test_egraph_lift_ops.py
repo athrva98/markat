@@ -726,7 +726,7 @@ def test_conv2d_cost_never_raises_on_unknown_shapes(monkeypatch) -> None:
 
     module = _FunctionalConv().eval()
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     gm = fx.symbolic_trace(module)
     # Must not raise; returns the fired events (none needed here).
     events = run_egraph_simplification(
@@ -757,7 +757,7 @@ def test_conv2d_cost_never_raises_on_unknown_shapes(monkeypatch) -> None:
 
     module = _FunctionalConv().eval()
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     gm = fx.symbolic_trace(module)
     # Must not raise; returns the fired events (none needed here).
     events = run_egraph_simplification(
@@ -790,7 +790,7 @@ def test_cat_and_slice_cost_guards_survive_unknown_operand_ranks(monkeypatch) ->
 
     module = _CatSlice().eval()
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     gm = fx.symbolic_trace(module)
     events = run_egraph_simplification(
         gm,

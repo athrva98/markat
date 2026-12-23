@@ -679,7 +679,7 @@ def test_resynthesized_linear_keeps_the_protected_module_name(
 ) -> None:
     """The rebuilt Linear must re-own ``action_head`` after the splice."""
     monkeypatch.delenv("MARKAT_REQUIRE_RS", raising=False)
-    monkeypatch.setenv("MARKAT_EGRAPH", "python")
+    monkeypatch.setenv("MARKAT_EGRAPH", "rust")
     torch.manual_seed(96)
     sample = torch.randn(4, 8)
     gm = fx.symbolic_trace(_ProtectedLinearHead().eval())

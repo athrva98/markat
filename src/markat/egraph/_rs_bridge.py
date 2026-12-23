@@ -173,11 +173,6 @@ def require_rust_extension() -> bool:
     return os.environ.get("MARKAT_REQUIRE_RS", "").strip().lower() in _TRUTHY
 
 
-#: Whether the ``MARKAT_EGRAPH=python`` deprecation warning has fired in this
-#: process (warn-once; tests reset it through ``monkeypatch``).
-_python_engine_warned = False
-
-
 def _rule_names(rules: list[Any]) -> list[str]:
     """Rule-name strings for the native saturation loop.
 
@@ -1002,30 +997,14 @@ class EGraphEngine:
 def make_egraph() -> EGraphEngine:
     """Return the Rust-backed engine, unconditionally.
 
-    ``MARKAT_EGRAPH=python`` is deprecated: the first call in a process that
-    sees it emits one ``RuntimeWarning`` and ignores it (the Rust engine
-    runs). ``MARKAT_EGRAPH=rust`` and an unset variable behave identically;
-    any other value raises ``ValueError``. ``MARKAT_REQUIRE_RS`` plays no
-    part in selection.
-
-    When the extension is not installed this raises the ``RuntimeError``
-    from :class:`EGraphEngine` construction; callers that must not fail
-    (the pass runner) catch it at their boundary and decline.
+    ``MARKAT_EGRAPH=rust`` and an unset variable behave identically; any other
+    value raises ``ValueError``. When the extension is not installed this
+    raises ``RuntimeError`` from :class:`EGraphEngine` construction.
     """
-    global _python_engine_warned
     requested = os.environ.get("MARKAT_EGRAPH", "").strip().lower()
-    if requested not in ("", "python", "rust"):
+    if requested not in ("", "rust"):
         raise ValueError(
-            f"MARKAT_EGRAPH={requested!r} is not a supported engine; use 'python' or 'rust'"
-        )
-    if requested == "python" and not _python_engine_warned:
-        _python_engine_warned = True
-        warnings.warn(
-            "MARKAT_EGRAPH=python is deprecated and ignored: the Rust "
-            "e-graph engine always runs (the pass declines if "
-            "markat._egraph_rs is not installed); unset MARKAT_EGRAPH",
-            RuntimeWarning,
-            stacklevel=2,
+            f"MARKAT_EGRAPH={requested!r} is not a supported engine; use 'rust'"
         )
     return EGraphEngine(_rs)
 

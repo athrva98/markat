@@ -30,14 +30,6 @@ from markat.frontend.metadata import resolve_attr
 from markat.ir.op_index import OpTypeIndex
 from markat.report import RewriteEvent
 
-
-def _is_protected_target(name: str, patterns: Sequence[str]) -> bool:
-    if not patterns:
-        return False
-    from markat.quantization.planner import is_protected_module
-
-    return is_protected_module(name, patterns)
-
 _AFFINE_MUL_TARGETS = frozenset({operator.mul, torch.mul})
 _AFFINE_ADD_TARGETS = frozenset({operator.add, torch.add})
 _CONV_OR_LINEAR_TYPES = (

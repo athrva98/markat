@@ -8,10 +8,8 @@ from markat.passes.fusion import (
     eliminate_identities_and_cse,
     fuse_horizontal_linears,
 )
-from markat.passes.identities import eliminate_aten_scalar_identities
 
 __all__ = [
-    "eliminate_aten_scalar_identities",
     "eliminate_identities_and_cse",
     "fold_affine_norms",
     "fold_constants",
