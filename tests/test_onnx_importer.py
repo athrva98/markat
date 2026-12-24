@@ -185,3 +185,35 @@ def test_import_onnx_isolates_custom_domain_ops() -> None:
     sites = [n for n in ponnx.graph.node if n.op_type == CHOICE_SITE_OP]
     assert len(sites) == 2  # both surrounding MatMul stages remain optimizable
     assert any(n.op_type == "DeformableAggregationPlugin" and n.domain == "custom_op" for n in ponnx.graph.node)
+
+
+def test_import_onnx_lowers_tinygrad_contiguous_and_chunks_stages() -> None:
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    w = numpy_helper.from_array(np.eye(4, dtype=np.float32), name="w")
+    nodes = [
+        helper.make_node("MatMul", ["x", "w"], ["m1"], name="m1"),
+        helper.make_node("Contiguous", ["m1"], ["c1"], name="tg_contig", domain="org.tinygrad"),
+        helper.make_node("MatMul", ["c1", "w"], ["m2"], name="m2"),
+        helper.make_node("MatMul", ["m2", "w"], ["y"], name="m3"),
+    ]
+    g = helper.make_graph(nodes, "tinygrad_graph", [x_vi], [y_vi], [w])
+    m = helper.make_model(
+        g,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("org.tinygrad", 1)],
+    )
+    m.ir_version = 10
+
+    ponnx, report = import_onnx_to_ponnx(m, precision_choices=("fp16",), validate=True, max_chunk_nodes=2)
+    assert report is not None and report.valid
+    sites = [n for n in ponnx.graph.node if n.op_type == CHOICE_SITE_OP]
+    assert len(sites) == 2  # split into two stages by max_chunk_nodes=2
+
+    # Materialize and execute cleanly in ORT CPU with no org.tinygrad op left.
+    choices = {f"cg_onnx_site_{i:04d}": 0 for i in range(len(sites))}
+    mat, _ = materialize_onnx(ponnx, choices, validate_input=False, check_model=True)
+    assert not any(n.domain == "org.tinygrad" for n in mat.graph.node)
+    assert any(n.op_type == "Identity" for n in mat.graph.node)
+    x = np.random.default_rng(7).standard_normal((1, 4)).astype(np.float32)
+    out = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    assert np.allclose(out, x, atol=1e-6)

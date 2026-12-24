@@ -94,13 +94,28 @@ def _is_standard_onnx_domain(domain: str) -> bool:
     return domain in ("", "ai.onnx", "ai.onnx.ml")
 
 
-def _partition_onnx_nodes(nodes: Sequence[NodeProto]) -> list[list[NodeProto]]:
+def _lower_trivial_custom_ops(graph: GraphProto) -> None:
+    """Rewrite known zero-semantic custom ops to standard ONNX equivalents in place."""
+    for node in graph.node:
+        if node.domain == "org.tinygrad" and node.op_type == "Contiguous":
+            node.domain = ""
+            node.op_type = "Identity"
+            del node.attribute[:]
+
+
+def _partition_onnx_nodes(
+    nodes: Sequence[NodeProto],
+    *,
+    max_chunk_nodes: int | None = None,
+) -> list[list[NodeProto]]:
     """Partition topologically ordered ONNX nodes into contiguous precision-safe chunks.
 
     Nodes in ``_PRECISION_UNSAFE_OPS`` (control flow, existing Q/DQ) and custom
     non-standard domain ops (e.g. TensorRT plugins like ``DeformableAggregationPlugin``)
     are isolated in singleton chunks so surrounding compute stages remain eligible
-    for FP16/BF16 or weight-only INT8 QDQ candidates.
+    for FP16/BF16 or weight-only INT8 QDQ candidates. When *max_chunk_nodes* is
+    positive, long safe spans are split into bounded stages so ChoiceGraph can
+    auto-tune precision per stage instead of forcing one global decision.
     """
     chunks: list[list[NodeProto]] = []
     cur: list[NodeProto] = []
@@ -112,6 +127,9 @@ def _partition_onnx_nodes(nodes: Sequence[NodeProto]) -> list[list[NodeProto]]:
             chunks.append([node])
         else:
             cur.append(node)
+            if max_chunk_nodes is not None and max_chunk_nodes > 0 and len(cur) >= max_chunk_nodes:
+                chunks.append(cur)
+                cur = []
     if cur:
         chunks.append(cur)
     return chunks
@@ -183,6 +201,7 @@ def import_onnx_to_ponnx(
     precision_choices: Sequence[str] = ("fp16",),
     output_path: str | Path | None = None,
     validate: bool = True,
+    max_chunk_nodes: int | None = 64,
 ) -> tuple[ModelProto, ValidationReport | None]:
     """Wrap an existing ONNX model into a ``.ponnx`` ChoiceGraph with zero weight duplication.
 
@@ -200,6 +219,7 @@ def import_onnx_to_ponnx(
     else:
         raise TypeError(f"Expected onnx.ModelProto or path, got {type(onnx_model).__name__}")
 
+    _lower_trivial_custom_ops(src.graph)
     try:
         src = onnx.shape_inference.infer_shapes(src)
     except Exception:
@@ -221,7 +241,7 @@ def import_onnx_to_ponnx(
             if inp:
                 all_consumers[inp] = all_consumers.get(inp, 0) + 1
 
-    chunks = _partition_onnx_nodes(list(src_graph.node))
+    chunks = _partition_onnx_nodes(list(src_graph.node), max_chunk_nodes=max_chunk_nodes)
     recipe_table: dict[str, WeightRecipe] = {}
     outer_nodes: list[NodeProto] = []
     choice_site_count = 0
