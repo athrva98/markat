@@ -111,7 +111,24 @@ Earlier `0.5.0` real-weight sweep records measured latency only (numerical parit
 
 ---
 
-## 4. How to Add a Model
+## 4. Head-to-Head vs `onnx/optimizer` (Tesla T4)
+
+Same GPU (`Tesla T4`), same `input_feed`, same warmup/runs, comparing ORT-CUDA FP32 baseline vs `onnxoptimizer 0.4.2` (`get_fuse_and_elimination_passes()`, 39 passes) vs Markat (`resolve_ponnx()` FP16 ChoiceGraph):
+
+| Model | Baseline `p50` | `onnx/optimizer` `p50` | Markat `p50` | Markat vs Base | Markat vs `onnx/optimizer` | SQNR | Cosine | Finite |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `facebook/dinov2-base` | `18.451 ms` | `18.456 ms` (1.00x) | **`6.521 ms`** | **2.83x** | **2.83x** | 49.22 dB | 0.999995 | `True` |
+| `nvidia/mit-b2` (`512×512`) | `29.947 ms` | `30.047 ms` (1.00x) | **`15.603 ms`** | **1.92x** | **1.93x** | 43.03 dB | 0.999975 | `True` |
+| `AXERA-TECH/bevformer_tiny_fixed.onnx` (23 sites) | `211.158 ms` | `212.353 ms` (0.99x) | **`134.762 ms`** | **1.57x** | **1.58x** | 68.55 dB | 1.000000 | `True` |
+| `facebook/convnext-tiny-224` | `10.526 ms` | `7.373 ms` (1.43x) | **`4.636 ms`** | **2.27x** | **1.59x** | 45.08 dB | 0.999984 | `True` |
+| `microsoft/swin-tiny-patch4-window7-224` | `12.076 ms` | `6.819 ms` (1.77x) | **`5.414 ms`** | **2.23x** | **1.26x** | 54.72 dB | 0.999998 | `True` |
+| `AutowareFoundation/diffusion_planner_encoder.onnx` | `27.277 ms`* | *ORT crash (`FusedMatMul dimension mismatch`)* | **`17.347 ms`*** | **1.57x*** | — | 45.02 dB* | 0.999984* | `True`* |
+
+\* **`autoware_dp_encoder` note:** In the comparison script, `onnx/optimizer`'s `MatmulTransposeFusion` produced a graph that failed at ORT runtime (`Compute MatMul dimension mismatch` at `/encoder/neighbor_encoder/token_pre_project/fc1/MatMul/MatmulTransposeFusion/`), aborting that block before running Markat. The Markat row (`27.277 → 17.347 ms`, `1.57x`, `45.02 dB`) is from the prior isolated Tesla T4 run recorded in Section 1.
+
+---
+
+## 5. How to Add a Model
 
 Every PR adding or updating a row in this registry must record **real hardware measurements**:
 
