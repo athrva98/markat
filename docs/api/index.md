@@ -32,11 +32,27 @@ This page documents the public `markat` Python API exported in `markat.__all__`.
 .. autoclass:: markat.QDQDialect
    :members:
 .. autofunction:: markat.export_onnx
+.. autofunction:: markat.export_ponnx
+.. autoclass:: markat.ExportPonnXReport
+   :members:
 .. autofunction:: markat.export_hoisted_bundle
 .. autoclass:: markat.ONNXExportReport
    :members:
 .. autoclass:: markat.MultiRateBundleReport
    :members:
+.. autoclass:: markat.RooflineCostModel
+   :members:
+```
+
+## `.ponnx` ChoiceGraph & Target Resolution
+
+```{eval-rst}
+.. autofunction:: markat.ponnx.validate_ponnx
+.. autofunction:: markat.ponnx.verify_ponnx
+.. autofunction:: markat.ponnx.materialize_onnx
+.. autofunction:: markat.resolve.resolve_ponnx
+.. autofunction:: markat.resolve.resolve_regimes
+.. autofunction:: markat.resolve.replay_lock
 ```
 
 ## Frontend & Safetensors

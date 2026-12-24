@@ -25,4 +25,4 @@ Ingest -> Metadata -> Canonicalize -> Regions -> Stratified Rust E-Graph
 
 ## Verified Results
 
-See [Acceleration Report](../acceleration.md) for verified `0.5.0` real-weight `.ponnx` ChoiceGraph speedups across Tesla T4, NVIDIA L4, and Google TPU `v5e1`.
+See [Model Registry](../model_registry.md) for verified `0.5.0` real-weight `.ponnx` ChoiceGraph speedups and numerical parity across Tesla T4, NVIDIA L4, and Google TPU `v5e1` — covering autonomous-vehicle perception/prediction/planning, vision, and dense-prediction models.

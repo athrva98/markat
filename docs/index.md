@@ -35,7 +35,8 @@ examples/index
 :caption: Development
 
 development/contributing
-acceleration
+model_registry
+hw-speedup-gate
 gpu-proof
 development/limitations
 ```

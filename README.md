@@ -17,6 +17,7 @@
   <a href="#installation">Install</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#targets-and-precision">Targets & Precision</a> ·
+  <a href="#model-registry">Model Registry</a> ·
   <a href="#examples">Examples</a> ·
   <a href="https://markat.readthedocs.io/">Docs</a> ·
   <a href="#contributing">Contributing</a>
@@ -156,9 +157,28 @@ markat --demo --seq-len 512
 markat --demo-robotics --steps 10
 markat bisect policy.pt --threshold 30 --example-inputs 1,16,7
 markat benchmark model.onnx --warmup 10 --iters 50
+markat verify-ponnx model.ponnx
+markat resolve model.ponnx --backend cpu --budget 20 --output model.resolved.onnx
 ```
 
 (`python -m markat.cli ...` is equivalent.)
+
+## Model Registry
+
+All measured `.ponnx` ChoiceGraph speedups, numerical parity metrics, and known gaps across AV, robotics, and vision models are tracked in the living **[Model Registry (`docs/model_registry.md`)](docs/model_registry.md)**.
+
+### Autonomous Vehicle Perception, Prediction & ML Planning (Tesla T4)
+
+| Model / Module | Domain | Baseline → Resolved `p50` | Speedup | SQNR | Cosine | Finite |
+|---|---|---|---:|---:|---:|---|
+| `WayFormer` Perceiver IO *(real `GALLERVICH/WayFormer-head` weights)* | Trajectory Prediction | `18.389 → 8.318 ms` | **2.21x** | 62.42 dB | 1.000000 | `True` |
+| `hous-lab/sparsedrive_backbone.onnx` | E2E AV Backbone | `159.168 → 84.534 ms` | **1.88x** | 51.81 dB | 0.999997 | `True` |
+| `ZikangZhou/HiVT` `MLPDecoder` (`N=512, C=256`) | Trajectory Prediction | `3.715 → 1.993 ms` | **1.86x** | 65.27 dB | 1.000000 | `True` |
+| `ZikangZhou/HiVT` `TemporalEncoder` stack (`L=4`) | Trajectory Prediction | `6.792 → 3.796 ms` | **1.79x** | 63.04 dB | 1.000000 | `True` |
+| `ZikangZhou/QCNet` `MLPLayer` (`N=4096, 256→1024→256`) | Trajectory Prediction | `4.360 → 2.453 ms` | **1.78x** | 65.86 dB | 1.000000 | `True` |
+| `AutowareFoundation/diffusion_planner_encoder.onnx` | ML Motion Planner | `27.277 → 17.347 ms` | **1.57x** | 45.02 dB | 0.999984 | `True` |
+| `AXERA-TECH/bevformer/bevformer_tiny_fixed.onnx` *(23 sites)* | BEV Perception | `216.004 → 140.829 ms` | **1.53x** | 68.49 dB | 1.000000 | `True` |
+| `PeterBaker/uniad-trt-model/engines/stage6.onnx` | E2E AV Planning | `41.166 → 30.655 ms` | **1.34x** | 75.50 dB | 1.000000 | `True` |
 
 ## Verified `.ponnx` ChoiceGraph Benchmarks
 
@@ -175,7 +195,7 @@ Measured end-to-end on real pretrained HuggingFace weights (unprofiled `p50` lat
 | `microsoft/swinv2-tiny-patch4-window16-256` | 256×256 | Tesla T4 | 10.88 → 8.38 ms | **1.30x** | 53.50 dB | 0.999998 | 7.48e-04 | 2.11e-03 | 733 → 880 (50 casts) |
 | `timm/fastvit_t8.apple_in1k` | 256×256 | Tesla T4 | 3.48 → 3.29 ms | **1.06x** | 60.50 dB | 1.000000 | 4.08e-03 | 9.44e-04 | 254 → 261 (7 casts) |
 
-See [`docs/acceleration.md`](docs/acceleration.md) for the full report including additional L4 and Google TPU `v5e1` latency measurements.
+See [`docs/model_registry.md`](docs/model_registry.md) for the single consolidated living registry, including additional vision/dense-prediction rows (`bench_10_matrix_t4.json`, `bench_verify_743.json`), NVIDIA L4, and Google TPU `v5e1` latency measurements.
 
 ## Documentation
 
