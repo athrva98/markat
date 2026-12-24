@@ -2177,13 +2177,54 @@ def _build_whole_site_precision_candidate(
     recipe_op = "w_cast_fp16" if precision == "fp16" else "w_cast_bf16"
     act_set = set(act_input_names)
 
-    # Collect tensor names consumed directly as inputs of floating Conv/Gemm/MatMul.
+    # Map input ValueInfo names and Constant outputs to known elem_types.
+    _non_float_dtypes = frozenset(
+        {
+            TensorProto.BOOL,
+            TensorProto.INT8,
+            TensorProto.UINT8,
+            TensorProto.INT16,
+            TensorProto.UINT16,
+            TensorProto.INT32,
+            TensorProto.UINT32,
+            TensorProto.INT64,
+            TensorProto.UINT64,
+            TensorProto.STRING,
+        }
+    )
+    _float_multi_input_ops = frozenset({"Concat", "Add", "Sub", "Mul", "Div"})
+    input_elem_types = {
+        vi.name: vi.type.tensor_type.elem_type for vi in src_graph.input
+    }
+    const_elem_types: dict[str, int] = {}
+    for node in src_graph.node:
+        if node.op_type == "Constant" and node.output:
+            for attr in node.attribute:
+                if attr.name == "value":
+                    const_elem_types[node.output[0]] = attr.t.data_type
+                    break
+
+    def _is_non_float_tensor(name: str) -> bool:
+        in_et = input_elem_types.get(name)
+        if in_et in _non_float_dtypes:
+            return True
+        if const_elem_types.get(name) in _non_float_dtypes:
+            return True
+        t = base_weights.get(name)
+        return t is not None and t.dtype != torch.float32
+
+    # Collect tensor names consumed directly as inputs of floating compute ops
+    # (and multi-input float ops whose sibling inputs are not known non-float).
     float_compute_inputs: set[str] = set()
     for node in src_graph.node:
         if node.op_type in ("Conv", "ConvTranspose", "Gemm", "MatMul"):
             for inp in node.input:
                 if inp:
                     float_compute_inputs.add(inp)
+        elif node.op_type in _float_multi_input_ops:
+            inputs = [inp for inp in node.input if inp]
+            if not any(_is_non_float_tensor(inp) for inp in inputs):
+                float_compute_inputs.update(inputs)
 
     # Identify float activation inputs (exclude int/bool indices).
     float_act_inputs: list[str] = []
@@ -2221,11 +2262,6 @@ def _build_whole_site_precision_candidate(
             )
         )
         remap[inp_name] = cast_out
-
-    # Map input ValueInfo names to their elem_type for fallback Casts.
-    input_elem_types = {
-        vi.name: vi.type.tensor_type.elem_type for vi in src_graph.input
-    }
 
     # Create zero-duplication weight cast recipes for float weights consumed in this site.
     w_counter = 0
@@ -2272,6 +2308,7 @@ def _build_whole_site_precision_candidate(
     # Also rewrite Constant nodes with FLOAT tensor payloads.
     out_set = set(float_outputs)
     body_nodes: list[NodeProto] = []
+    fp32_const_cast_outputs: dict[str, str] = {}
     for n_idx, orig in enumerate(src_graph.node):
         cloned = NodeProto()
         cloned.CopyFrom(orig)
@@ -2302,6 +2339,25 @@ def _build_whole_site_precision_candidate(
         for i, inp in enumerate(cloned.input):
             if inp in remap:
                 cloned.input[i] = remap[inp]
+            elif (
+                cloned.op_type in _float_multi_input_ops
+                and inp in keep_fp32_names
+                and const_elem_types.get(inp) == TensorProto.FLOAT
+            ):
+                cast_out = fp32_const_cast_outputs.get(inp)
+                if cast_out is None:
+                    cast_out = f"{site_id}_c{cand_idx}_{inp}_const_{precision}"
+                    fp32_const_cast_outputs[inp] = cast_out
+                    body_nodes.append(
+                        helper.make_node(
+                            "Cast",
+                            inputs=[inp],
+                            outputs=[cast_out],
+                            name=f"{site_id}_c{cand_idx}_{inp}_const_cast_fp32_to_{precision}",
+                            to=target_onnx_dtype,
+                        )
+                    )
+                cloned.input[i] = cast_out
         for i, out in enumerate(cloned.output):
             if out in out_set:
                 cloned.output[i] = f"{site_id}_c{cand_idx}_{out}_{precision}_out"
