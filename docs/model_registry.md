@@ -144,6 +144,19 @@ Measured on NVIDIA **Tesla T4** with `onnxruntime-gpu 1.32.0` + TensorRT 10 (`li
 
 *(Reproduce with `python examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep trt-fp16`.)*
 
+### OpenVINO EP (CPU) & MLAS (Windows Local CPU)
+
+Measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"`, provider activation verified on both baseline and Markat sessions). Compares baseline candidate `0` (FP32) against all-FP16 candidate `1` (without `resolve_ponnx()` Stage-2 monotonicity fallback):
+
+| Model | MLAS Base | MLAS All-FP16 | MLAS Ratio | MLAS SQNR | OpenVINO Base | OpenVINO All-FP16 | OV Ratio | OV SQNR | OV Cosine | Finite |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `microsoft/swin-tiny-patch4-window7-224` | `57.029 ms` | `111.601 ms` | 0.51x | 56.21 dB | `24.515 ms` | **`21.761 ms`** | **1.13x** | 55.26 dB | 0.999999 | `True` |
+| `facebook/deit-small-patch16-224` | `37.581 ms` | `60.738 ms` | 0.62x | 55.07 dB | `68.029 ms` | **`67.059 ms`** | **1.01x** | 55.17 dB | 0.999999 | `True` |
+| `facebook/convnext-tiny-224` | `36.711 ms` | `40.895 ms` | 0.90x | 49.59 dB | `22.609 ms` | `23.035 ms` | 0.98x | 48.35 dB | 0.999993 | `True` |
+| `facebook/dinov2-base` | `252.244 ms` | `286.003 ms` | 0.88x | 49.88 dB | `107.252 ms` | `115.972 ms` | 0.92x | 59.37 dB | 1.000000 | `True` |
+
+*(Note: Pinning all sites to FP16 without monotonicity fallback regresses on x86 MLAS — reinforcing why `resolve_ponnx()` enforces `L(c*) <= L(c_base)`. OpenVINO EP is 1.6x–2.3x faster than MLAS on `convnext_tiny`, `swin_tiny`, and `dinov2_base`. Separately, on ORT `1.32.0` MLAS below:)*
+
 ### CPU / MLAS (`CPUExecutionProvider`, ORT 1.32.0)
 
 | Model | Baseline `p50` | Markat FP16 `p50` | Speedup | SQNR | Cosine | Finite | Reproduce |
