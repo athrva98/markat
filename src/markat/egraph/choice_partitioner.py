@@ -24,6 +24,7 @@ import hashlib
 import heapq
 from typing import Any
 
+import torch
 import torch.fx as fx
 import torch.nn as nn
 
@@ -107,6 +108,19 @@ _ATTN_BRIDGE_OPS: frozenset[str] = frozenset(
     {"div", "mul", "add", "reshape", "view", "transpose", "t", "permute", "contiguous"}
 )
 _MAX_MULTISTREAM_HOPS = 8
+_SEQUENCE_CONSUMER_OPS: frozenset[Any] = frozenset(
+    {
+        torch.stack,
+        torch.cat,
+        torch.concat,
+        torch.concatenate,
+        torch.hstack,
+        torch.vstack,
+        torch.dstack,
+        torch.column_stack,
+        torch.row_stack,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -482,6 +496,49 @@ def _descendants_within(
     return visited
 
 
+def _sequence_input_node(node: fx.Node) -> fx.Node | None:
+    """Return the single FX node feeding a stack/cat-family op, if any."""
+    if node.op != "call_function" or node.target not in _SEQUENCE_CONSUMER_OPS:
+        return None
+    tensors_arg = node.args[0] if node.args else node.kwargs.get("tensors")
+    return tensors_arg if isinstance(tensors_arg, fx.Node) else None
+
+
+def _enforce_sequence_boundaries(
+    buckets: list[_SiteBucket],
+    node_to_bucket: dict[fx.Node, int],
+    gm: fx.GraphModule,
+) -> None:
+    """Never split a tensor-sequence producer node from a stack/cat consumer.
+
+    When a node returning a ``tuple``/``list`` of tensors (e.g. ``unbind``,
+    ``split``, ``chunk``, or an opaque list builder) is split across a
+    ``ChoiceSite`` boundary from a ``torch.stack(seq)``/``torch.cat(seq)``
+    consumer, a missing ``val``/``tensor_meta`` annotation causes the site
+    boundary to degrade to a single tensor placeholder (``torch.stack(act_0)``),
+    failing both ``torch.export`` and FX fallback.
+    """
+    changed = True
+    while changed:
+        changed = False
+        for node in gm.graph.nodes:
+            if not _is_compute_node(node):
+                continue
+            src = _sequence_input_node(node)
+            if src is None or not _is_compute_node(src):
+                continue
+            bu = node_to_bucket.get(src)
+            bv = node_to_bucket.get(node)
+            if bu is not None and bv is not None and bu != bv:
+                for n in list(buckets[bv].nodes):
+                    buckets[bu].nodes.add(n)
+                    node_to_bucket[n] = bu
+                buckets[bv].nodes.clear()
+                buckets[bu].template_signature = None
+                buckets[bu].template_group_id = None
+                changed = True
+
+
 def _enforce_epilogue_boundaries(
     buckets: list[_SiteBucket],
     node_to_bucket: dict[fx.Node, int],
@@ -786,10 +843,12 @@ def partition_choice_sites(
             for node in group_nodes:
                 node_to_bucket[node] = b_idx
 
-    # Stage 3: Enforce epilogue-fusion boundary invariant, fold orphan elementwise
-    # singletons to prevent cast walls, and enforce site convexity.
+    # Stage 3: Enforce epilogue-fusion and tensor-sequence boundary invariants,
+    # fold orphan elementwise singletons to prevent cast walls, and enforce
+    # site convexity.
     _enforce_epilogue_boundaries(buckets, node_to_bucket, gm, op_map, profile)
     _absorb_orphan_elementwise_sites(buckets, node_to_bucket, gm, op_map, profile)
+    _enforce_sequence_boundaries(buckets, node_to_bucket, gm)
     _enforce_convexity(buckets, node_to_bucket, gm)
 
     # Stage 4: Materialize ChoiceSiteSpecs in deterministic topological order.
