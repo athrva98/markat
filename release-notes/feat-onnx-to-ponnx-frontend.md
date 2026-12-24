@@ -1,0 +1,1 @@
+- Added `import_onnx_to_ponnx()` (`src/markat/ponnx/onnx_importer.py`) to wrap existing ONNX models (e.g. autonomous-vehicle ML planners and prediction networks) into validated zero-duplication `.ponnx` ChoiceGraphs with FP16/BF16/INT8 QDQ precision candidates.
