@@ -2193,6 +2193,11 @@ def _build_whole_site_precision_candidate(
         }
     )
     _float_multi_input_ops = frozenset({"Concat", "Add", "Sub", "Mul", "Div"})
+    _float_indexed_ops: dict[str, tuple[int, ...]] = {
+        "ScatterND": (0, 2),
+        "ScatterElements": (0, 2),
+        "Where": (1, 2),
+    }
     input_elem_types = {
         vi.name: vi.type.tensor_type.elem_type for vi in src_graph.input
     }
@@ -2213,6 +2218,28 @@ def _build_whole_site_precision_candidate(
         t = base_weights.get(name)
         return t is not None and t.dtype != torch.float32
 
+    def _is_float_operand(op_type: str, idx: int) -> bool:
+        if op_type in _float_multi_input_ops:
+            return True
+        data_idxs = _float_indexed_ops.get(op_type)
+        return data_idxs is not None and idx in data_idxs
+
+    def _cast_fp32_tensor_proto(src_t: TensorProto) -> TensorProto:
+        arr = numpy_helper.to_array(src_t)
+        cast_t = torch.from_numpy(np.array(arr, copy=True)).to(
+            torch.float16 if precision == "fp16" else torch.bfloat16
+        )
+        if precision == "bf16":
+            raw = cast_t.view(torch.uint16).numpy().tobytes()
+            return helper.make_tensor(
+                name=src_t.name,
+                data_type=TensorProto.BFLOAT16,
+                dims=list(cast_t.shape),
+                vals=raw,
+                raw=True,
+            )
+        return numpy_helper.from_array(cast_t.numpy(), name=src_t.name)
+
     # Collect tensor names consumed directly as inputs of floating compute ops
     # (and multi-input float ops whose sibling inputs are not known non-float).
     float_compute_inputs: set[str] = set()
@@ -2223,6 +2250,13 @@ def _build_whole_site_precision_candidate(
                     float_compute_inputs.add(inp)
         elif node.op_type in _float_multi_input_ops:
             inputs = [inp for inp in node.input if inp]
+            if not any(_is_non_float_tensor(inp) for inp in inputs):
+                float_compute_inputs.update(inputs)
+        elif node.op_type in _float_indexed_ops:
+            data_idxs = _float_indexed_ops[node.op_type]
+            inputs = [
+                node.input[i] for i in data_idxs if i < len(node.input) and node.input[i]
+            ]
             if not any(_is_non_float_tensor(inp) for inp in inputs):
                 float_compute_inputs.update(inputs)
 
@@ -2320,27 +2354,28 @@ def _build_whole_site_precision_candidate(
         if cloned.op_type == "Constant" and not any(o in keep_fp32_names for o in orig.output):
             for attr in cloned.attribute:
                 if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT:
-                    arr = numpy_helper.to_array(attr.t)
-                    cast_t = torch.from_numpy(np.array(arr, copy=True)).to(
-                        torch.float16 if precision == "fp16" else torch.bfloat16
-                    )
-                    if precision == "bf16":
-                        raw = cast_t.view(torch.uint16).numpy().tobytes()
-                        new_t = helper.make_tensor(
-                            name=attr.t.name,
-                            data_type=TensorProto.BFLOAT16,
-                            dims=list(cast_t.shape),
-                            vals=raw,
-                            raw=True,
-                        )
-                    else:
-                        new_t = numpy_helper.from_array(cast_t.numpy(), name=attr.t.name)
-                    attr.t.CopyFrom(new_t)
+                    attr.t.CopyFrom(_cast_fp32_tensor_proto(attr.t))
+        if cloned.op_type == "ConstantOfShape" and not any(
+            o in keep_fp32_names for o in orig.output
+        ):
+            value_attr = next((attr for attr in cloned.attribute if attr.name == "value"), None)
+            if value_attr is None:
+                default_val = helper.make_tensor(
+                    name="value",
+                    data_type=TensorProto.FLOAT,
+                    dims=[1],
+                    vals=[0.0],
+                )
+                cloned.attribute.append(
+                    helper.make_attribute("value", _cast_fp32_tensor_proto(default_val))
+                )
+            elif value_attr.t.data_type == TensorProto.FLOAT:
+                value_attr.t.CopyFrom(_cast_fp32_tensor_proto(value_attr.t))
         for i, inp in enumerate(cloned.input):
             if inp in remap:
                 cloned.input[i] = remap[inp]
             elif (
-                cloned.op_type in _float_multi_input_ops
+                _is_float_operand(cloned.op_type, i)
                 and inp in keep_fp32_names
                 and const_elem_types.get(inp) == TensorProto.FLOAT
             ):

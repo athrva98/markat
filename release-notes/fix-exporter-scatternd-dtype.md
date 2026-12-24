@@ -1,0 +1,1 @@
+- Fixed `ScatterND` float/float16 dtype mismatches in whole-site precision candidates (reproduced on `torchvision.models.swin_t`) by rewriting `ConstantOfShape` default/FLOAT `value` attributes to the target precision and casting un-remapped float `data`/`updates` operands on `ScatterND`, `ScatterElements`, and `Where` while keeping index/condition inputs untouched.
