@@ -68,6 +68,7 @@ Execute all 8 steps in order without skipping:
 - Change only the minimum lines required for the stated task.
 - Do NOT reformat untouched lines, rename unrelated symbols, or upgrade dependencies.
 - Keep `README.md` and `AGENTS.md` accurate if behavior or commands change.
+- **Mandatory Docs & README check:** In every ticket, read `README.md` and the affected `docs/` pages (including `docs/examples/index.md` and `docs/model_registry.md` when examples or benchmarks change) and update them in the same PR. Do not merge a PR that leaves `README.md` or `docs/` stale or inconsistent with the change.
 - Stage named files explicitly; never `git add -A`. Inspect exactly what is staged before every commit. No tool artifacts, scratch files, or local-only state (`plan/`, `scripts/plan_queue.py`) in any commit.
 - No AI tool names, co-author trailers, or generation notes anywhere in the repository. Author of record: `Athrva Pandhare <athrva98@gmail.com>`.
 - **Exit gate:** Production fix makes the Phase 2 regression test pass without altering any banned patterns (Section 3).
@@ -108,10 +109,10 @@ When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_g
   Reviewers deliver the verdict in their first reply whenever the implementer's
   evidence plus spot-checks suffice.
 - The reviewer agent runs on the **local tree**, before anything is pushed.
-- **The reviewer also reviews the drafted PR body** (before anything is
-  pushed): Section-4 headers complete; the Plan-ticket reference present with
+- **The reviewer also reads `README.md` and affected `docs/` and reviews the drafted PR body** (before anything is
+  pushed): Section-4 headers complete (including `## Docs & README Check` and `## Phase 5 Review`); the Plan-ticket reference present with
   the tracking issue linked; the raw Phase-4 outputs pasted verbatim (not
-  summarized); no AI tool names or customer project names. A body defect is a
+  summarized); no AI tool names or customer project names. A stale `README.md`/`docs/` page or body defect is a
   blocking finding — catching it pre-push avoids burning a CI cycle on a
   policy rejection.
 - **Preflight evidence:** the reviewer verifies preflight was run — its
@@ -205,6 +206,11 @@ not after review.
 - **Base `origin/main` branch coverage:** XX.XX%
 - **PR branch coverage:** XX.XX%
 - **Patch coverage:** XX.XX%
+
+## Docs & README Check
+- **README & docs read:** <exact README.md and docs/ files inspected>
+- **Updates needed:** [yes — updated | no — verified accurate]
+- **Details:** <what was updated or why no update was needed>
 
 ## Phase 5 Review
 - **Reviewer:** <independent reviewer id / handle>

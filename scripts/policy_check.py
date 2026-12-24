@@ -240,6 +240,7 @@ REQUIRED_PR_HEADERS = (
     "## RCA Proof",
     "## Local Verification Output",
     "## Coverage Delta",
+    "## Docs & README Check",
     "## Phase 5 Review",
     "## Governance Checklist",
 )
@@ -248,6 +249,8 @@ PR_PLACEHOLDER_PATTERNS = (
     r"<paste raw output",
     r"<1-3 concrete sentences>",
     r"<list of files>",
+    r"<exact README.md",
+    r"<what was updated",
     r"<independent reviewer",
     r"<7-40 hex commit SHA>",
     r"<concrete findings",
@@ -644,6 +647,24 @@ def validate_pr_body(
             if field.lower() not in rca.lower():
                 errors.append(f"bugfix PR is missing required RCA field '{field}'")
 
+    docs_check = _extract_section(body, "## Docs & README Check") or ""
+    if docs_check:
+        docs_read = _extract_review_field(docs_check, "README & docs read")
+        if docs_read is None or docs_read.lower() in REVIEW_FIELD_PLACEHOLDERS:
+            errors.append(
+                "PR body '## Docs & README Check' must list the exact files read in '- **README & docs read:**'"
+            )
+        updates_needed = _extract_review_field(docs_check, "Updates needed")
+        if updates_needed is None or not re.match(r"^(?:yes|no)\b", updates_needed.strip(), re.IGNORECASE):
+            errors.append(
+                "PR body '## Docs & README Check' must specify '- **Updates needed:** yes ...' or 'no ...'"
+            )
+        docs_details = _extract_review_field(docs_check, "Details")
+        if docs_details is None or docs_details.lower() in REVIEW_FIELD_PLACEHOLDERS:
+            errors.append(
+                "PR body '## Docs & README Check' must include concrete '- **Details:**'"
+            )
+
     review = _extract_section(body, "## Phase 5 Review") or ""
     if review:
         reviewer = _extract_review_field(review, "Reviewer")
@@ -912,6 +933,16 @@ def main(argv: list[str] | None = None) -> int:
             if not rust_tests_changed and not inline_rust_tests:
                 joined = ", ".join(executable_rust)
                 errors.append(f"executable Rust changes without a test change: {joined}")
+
+        # Changes to examples/ or docs/examples/ must update README.md in the same PR.
+        examples_changed = any(
+            path.startswith("examples/") or path.startswith("docs/examples/")
+            for path in changed
+        )
+        if examples_changed and "README.md" not in changed:
+            errors.append(
+                "changes under examples/ or docs/examples/ must update README.md in the same PR"
+            )
 
     print(f"policy: base={base or 'none'} head={head}")
     print(f"policy: floor={floor if floor is not None else 'missing'} branch={branch}")
