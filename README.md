@@ -33,7 +33,7 @@ Markat is a **compiler, not a runtime**. It lifts PyTorch models (or imports exi
 | **Measured Targets** | NVIDIA Tesla T4 (`TensorrtExecutionProvider` FP16 & `CUDAExecutionProvider`), NVIDIA L4 (`CUDAExecutionProvider`), Google TPU `v5e1` (JAX/XLA), Intel OpenVINO (`OpenVINOExecutionProvider` CPU), CPU (`CPUExecutionProvider` / MLAS) |
 | **Safety Gates** | Default-on `check_output_finite=True`, optional `min_sqnr_db` / `min_cosine` floors, Stage-2 monotonicity fallback, `O(log N)` binary-search fault bisection |
 
-**Status:** Pre-`1.0.0` (`0.5.0` on `pyproject.toml` / `Cargo.toml`).
+**Status:** v0.5.0 (beta) — preparing `1.0.0` release.
 
 ## Key Capabilities
 
