@@ -50,4 +50,10 @@ markat bisect policy.pt --threshold 30 --example-inputs 1,16,7
 
 # Measure ONNX Runtime CPU latency on an exported artifact
 markat benchmark model.onnx --warmup 10 --iters 50
+
+# Validate a .ponnx ChoiceGraph artifact and branch equivalence on CPU
+markat verify-ponnx model.ponnx
+
+# Resolve a .ponnx ChoiceGraph on the target backend into .onnx + .ponnx.lock.json
+markat resolve model.ponnx --backend cpu --budget 20 --output model.resolved.onnx
 ```

@@ -1,6 +1,6 @@
 # Scope & Limitations
 
-- **Synthetic & unpretrained test fixtures:** The test suite uses synthetic modules plus `torchvision` architectures (`ResNet-18`, `ConvNeXt-Tiny`, `ViT-B/32`) with random initialization; it does not run pretrained checkpoints.
+- **Unit-test fixtures vs real-weight registry:** The CI unit-test suite uses synthetic modules plus `torchvision` architectures (`ResNet-18`, `ConvNeXt-Tiny`, `ViT-B/32`) with random initialization; real pretrained Hugging Face and AV/robotics accelerator measurements are tracked separately in [Model Registry](../model_registry.md).
 - **Copy-on-write state sharing:** Ingestion, export, and quantization planning share registered parameter and buffer storage copy-on-write. Treat the source model as read-only while its compiled graph is alive.
 - **CPU-only CI:** TensorRT, QNN, and OpenVINO profiles are validated in CI via operator capability audits and ONNX structure, not by executing on those hardware accelerators.
 - **Sampled numerical equivalence:** Fidelity is measured via SQNR, relative L2, and cosine similarity on sampled inputs rather than formal equivalence proofs.

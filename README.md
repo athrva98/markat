@@ -157,6 +157,8 @@ markat --demo --seq-len 512
 markat --demo-robotics --steps 10
 markat bisect policy.pt --threshold 30 --example-inputs 1,16,7
 markat benchmark model.onnx --warmup 10 --iters 50
+markat verify-ponnx model.ponnx
+markat resolve model.ponnx --backend cpu --budget 20 --output model.resolved.onnx
 ```
 
 (`python -m markat.cli ...` is equivalent.)
@@ -193,7 +195,7 @@ Measured end-to-end on real pretrained HuggingFace weights (unprofiled `p50` lat
 | `microsoft/swinv2-tiny-patch4-window16-256` | 256×256 | Tesla T4 | 10.88 → 8.38 ms | **1.30x** | 53.50 dB | 0.999998 | 7.48e-04 | 2.11e-03 | 733 → 880 (50 casts) |
 | `timm/fastvit_t8.apple_in1k` | 256×256 | Tesla T4 | 3.48 → 3.29 ms | **1.06x** | 60.50 dB | 1.000000 | 4.08e-03 | 9.44e-04 | 254 → 261 (7 casts) |
 
-See [`docs/model_registry.md`](docs/model_registry.md) for the complete living registry and [`docs/acceleration.md`](docs/acceleration.md) for additional L4 and Google TPU `v5e1` latency measurements.
+See [`docs/model_registry.md`](docs/model_registry.md) for the single consolidated living registry, including additional vision/dense-prediction rows (`bench_10_matrix_t4.json`, `bench_verify_743.json`), NVIDIA L4, and Google TPU `v5e1` latency measurements.
 
 ## Documentation
 
