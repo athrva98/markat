@@ -725,17 +725,12 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
     def _prec_of_exit_cast(node: onnx.NodeProto) -> tuple[str, int] | None:
         if _cast_to(node) != onnx.TensorProto.FLOAT or len(node.input) != 1 or len(node.output) != 1:
             return None
+        inp_prec = low_prec_tensors.get(node.input[0])
         if node.name.endswith("_exit_cast_fp16_to_fp32"):
-            src_init = init_by_name.get(node.input[0])
-            if src_init is not None and src_init.data_type == onnx.TensorProto.FLOAT:
-                return None
-            return ("fp16", onnx.TensorProto.FLOAT16)
+            return inp_prec if inp_prec == ("fp16", onnx.TensorProto.FLOAT16) else None
         if node.name.endswith("_exit_cast_bf16_to_fp32"):
-            src_init = init_by_name.get(node.input[0])
-            if src_init is not None and src_init.data_type == onnx.TensorProto.FLOAT:
-                return None
-            return ("bf16", onnx.TensorProto.BFLOAT16)
-        return low_prec_tensors.get(node.input[0])
+            return inp_prec if inp_prec == ("bf16", onnx.TensorProto.BFLOAT16) else None
+        return inp_prec
 
     def _is_matching_entry_cast(
         node: onnx.NodeProto,
@@ -782,12 +777,26 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
                 low_prec_tensors[init.name] = ("fp16", onnx.TensorProto.FLOAT16)
             elif init.data_type == onnx.TensorProto.BFLOAT16:
                 low_prec_tensors[init.name] = ("bf16", onnx.TensorProto.BFLOAT16)
+        for vi in graph.input:
+            et = vi.type.tensor_type.elem_type
+            if et == onnx.TensorProto.FLOAT16:
+                low_prec_tensors[vi.name] = ("fp16", onnx.TensorProto.FLOAT16)
+            elif et == onnx.TensorProto.BFLOAT16:
+                low_prec_tensors[vi.name] = ("bf16", onnx.TensorProto.BFLOAT16)
         for node in graph.node:
             to = _cast_to(node)
             if to == onnx.TensorProto.FLOAT16 and node.output:
                 low_prec_tensors[node.output[0]] = ("fp16", onnx.TensorProto.FLOAT16)
             elif to == onnx.TensorProto.BFLOAT16 and node.output:
                 low_prec_tensors[node.output[0]] = ("bf16", onnx.TensorProto.BFLOAT16)
+            elif node.op_type in ("Constant", "ConstantOfShape") and node.output:
+                for attr in node.attribute:
+                    if attr.name == "value" and attr.type == AttributeProto.TENSOR:
+                        if attr.t.data_type == onnx.TensorProto.FLOAT16:
+                            low_prec_tensors[node.output[0]] = ("fp16", onnx.TensorProto.FLOAT16)
+                        elif attr.t.data_type == onnx.TensorProto.BFLOAT16:
+                            low_prec_tensors[node.output[0]] = ("bf16", onnx.TensorProto.BFLOAT16)
+                        break
             elif node.op_type in _PRECISION_PRESERVING_OPS and node.input and node.output:
                 if node.op_type in (
                     _ALL_FLOAT_INPUT_OPS
@@ -945,8 +954,10 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
             if not changed:
                 break
 
-        # Backward pass: prune any candidate whose consumers are not all
-        # matching entry Casts or surviving promoted candidates.
+        # Backward + forward closure pruning: keep a candidate only if every
+        # consumer is a matching entry Cast or surviving candidate AND every
+        # non-initializer data input comes from a matching exit Cast or
+        # surviving candidate with matching precision.
         live_nodes: set[int] = set(avail_has_act)
         while live_nodes:
             to_drop: set[int] = set()
@@ -962,6 +973,18 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
                     for c in consumers
                 ):
                     to_drop.add(nid)
+                    continue
+                for di in _data_indices(node):
+                    inp_name = node.input[di]
+                    p = producer_by_out.get(inp_name)
+                    if p is None:
+                        continue
+                    if _prec_of_exit_cast(p) == (prec_tag, expected_to):
+                        continue
+                    if id(p) in live_nodes and avail_prec.get(id(p)) == (prec_tag, expected_to):
+                        continue
+                    to_drop.add(nid)
+                    break
             if not to_drop:
                 break
             live_nodes -= to_drop
