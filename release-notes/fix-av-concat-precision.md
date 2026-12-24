@@ -1,0 +1,1 @@
+- Fix mixed `float`/`float16` `Concat` and multi-input elementwise ops (`Add`, `Sub`, `Mul`, `Div`) in `_build_whole_site_precision_candidate()` when inputs have `UNDEFINED` elem_type or share a `FLOAT` `Constant` with `Resize` scales/roi, while preserving integer/bool `Concat` dtypes.
