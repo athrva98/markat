@@ -1,0 +1,1 @@
+- Allowed `timm.*` `nn.Linear` subclasses during `.ponnx` lifting/export, extended `low_prec_tensors` mixed-input guards to `Conv`/`ConvTranspose`/norm ops, and enforced the parity gate at Stage-2's final fallback floor (#735).

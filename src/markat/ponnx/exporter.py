@@ -511,7 +511,10 @@ def _lift_site_to_egraph(
 
         if node.op == "call_module":
             mod = modules.get(str(node.target))
-            if type(mod) is nn.Linear:
+            if type(mod) is nn.Linear or (
+                isinstance(mod, nn.Linear)
+                and type(mod).__module__.startswith("timm.")
+            ):
                 x_cid = _lift_arg(node.args[0])
                 w_name = f"{node.target}.weight"
                 if x_cid is not None and w_name in base_weights:
@@ -1122,7 +1125,10 @@ def _extract_baseline_fx_subgraph(
 
         if node.op == "call_module":
             mod = modules[str(node.target)]
-            if type(mod) is nn.Linear:
+            if type(mod) is nn.Linear or (
+                isinstance(mod, nn.Linear)
+                and type(mod).__module__.startswith("timm.")
+            ):
                 x_fx = env[node.args[0]]  # type: ignore[index]
                 w_fx = _get_weight_ph(f"{node.target}.weight")
                 b_fx = _opt_weight_ph(f"{node.target}.bias", mod.bias)
