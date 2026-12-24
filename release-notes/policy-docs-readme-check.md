@@ -1,0 +1,1 @@
+- Added mandatory `## Docs & README Check` PR-body gate and `examples/` → `README.md` sync rule in `AGENTS.md` and `scripts/policy_check.py`, with unit tests in `tests/test_policy_check.py`.

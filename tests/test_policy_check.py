@@ -293,6 +293,10 @@ def _valid_pr_body() -> str:
         "## Coverage Delta\n"
         "- **Base:** 98.31%\n"
         "- **PR:** 98.31%\n\n"
+        "## Docs & README Check\n"
+        "- **README & docs read:** README.md, docs/model_registry.md\n"
+        "- **Updates needed:** no — verified accurate\n"
+        "- **Details:** Confirmed policy description matches updated script.\n\n"
         "## Phase 5 Review\n"
         "- **Reviewer:** independent-reviewer-01\n"
         "- **Reviewed SHA:** abc1234\n"
@@ -363,6 +367,29 @@ def test_phase5_review_validation() -> None:
         "**Review comments:** TBD",
     )
     assert any("Review comments:**" in e for e in policy.validate_pr_body(bad_comments))
+
+
+def test_docs_readme_check_validation() -> None:
+    assert policy.validate_pr_body(_valid_pr_body()) == []
+
+    # Missing section fails.
+    missing = _valid_pr_body().replace("## Docs & README Check", "## Docs Notes")
+    assert any("## Docs & README Check" in e for e in policy.validate_pr_body(missing))
+
+    # Placeholder / missing fields fail.
+    bad_read = _valid_pr_body().replace("README.md, docs/model_registry.md", "TBD")
+    assert any("README & docs read" in e for e in policy.validate_pr_body(bad_read))
+
+    bad_updates = _valid_pr_body().replace("no — verified accurate", "maybe")
+    assert any("Updates needed" in e for e in policy.validate_pr_body(bad_updates))
+
+    yes_updates = _valid_pr_body().replace("no — verified accurate", "yes — updated README.md")
+    assert policy.validate_pr_body(yes_updates) == []
+
+    bad_details = _valid_pr_body().replace(
+        "Confirmed policy description matches updated script.", "N/A"
+    )
+    assert any("Details:**" in e for e in policy.validate_pr_body(bad_details))
 
 
 def test_ci_step_guards_live_and_regressions() -> None:
