@@ -1,0 +1,1 @@
+- Added `docs/model_registry.md` and updated `README.md` with verified Tesla T4 speedup and numerical parity tables for autonomous-vehicle perception, prediction, and ML planning models (`WayFormer`, `SparseDrive`, `HiVT`, `QCNet`, `Autoware Diffusion Planner`, `BEVFormer`, `UniAD`) alongside the vision and dense-prediction matrix.

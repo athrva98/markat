@@ -1,0 +1,91 @@
+# Markat Model Registry
+
+Living record of verified **`.ponnx` ChoiceGraph** compilation, latency, and numerical parity measurements across autonomous-vehicle (AV), robotics, vision, and dense-prediction models.
+
+Every row in this registry comes from **real runtime measurements** (`resolve_ponnx()` / `import_onnx_to_ponnx()` on real hardware). No estimates or extrapolations are recorded.
+
+---
+
+## 1. Autonomous Vehicle Perception, Prediction & ML Planning (Tesla T4)
+
+All runs below execute on NVIDIA **Tesla T4** with `onnxruntime-gpu` (`CUDAExecutionProvider`, FP16 ChoiceGraph candidates).
+
+### Verified End-to-End Speedup & Parity
+
+| Model / Module | Domain | Source / Weights | Shape / Nodes | Sites | Baseline → Resolved `p50` | Speedup | SQNR | Cosine | Finite | Notes |
+|---|---|---|---|---:|---|---:|---:|---:|---|---|
+| **`WayFormer` Perceiver IO** | Trajectory Prediction | `GALLERVICH/WayFormer-head` (`brier_fde=1.45.ckpt`, real weights) | `B=16, L=192, D=256` | 7 | `18.389 → 8.318 ms` | **2.21x** | 62.42 dB | 1.000000 | `True` | 2 real trained self-attn + FFN blocks loaded |
+| **`WayFormer` Perceiver IO** | Trajectory Prediction | `GALLERVICH/WayFormer-head` (`brier_fde=1.45.ckpt`, real weights) | `B=64, L=192, D=256` | 7 | `68.882 → 31.932 ms` | **2.16x** | 62.40 dB | 1.000000 | `True` | 2 real trained self-attn + FFN blocks loaded |
+| **`sparsedrive_backbone.onnx`** | E2E AV Backbone | `hous-lab/sparsedrive-trt-edge` | `6×3×384×704`, 175 nodes | 1 | `159.168 → 84.534 ms` | **1.88x** | 51.81 dB | 0.999997 | `True` | Direct ONNX→`.ponnx` import |
+| **`HiVT` `MLPDecoder`** | Trajectory Prediction | `ZikangZhou/HiVT` | `N=512, C=256, K=6, T=30` | 8 | `3.715 → 1.993 ms` | **1.86x** | 65.27 dB | 1.000000 | `True` | `torch_geometric 2.8.1` |
+| **`HiVT` `TemporalEncoder` stack** | Trajectory Prediction | `ZikangZhou/HiVT` | `T=20, N=256, C=128, L=4` | 5 | `6.792 → 3.796 ms` | **1.79x** | 63.04 dB | 1.000000 | `True` | 4-layer temporal self-attention stack |
+| **`QCNet` `MLPLayer`** | Trajectory Prediction | `ZikangZhou/QCNet` | `N=4096, 256→1024→256` | 3 | `4.360 → 2.453 ms` | **1.78x** | 65.86 dB | 1.000000 | `True` | `torch_geometric 2.8.1` |
+| **`diffusion_planner_encoder.onnx`** | ML Motion Planner | `AutowareFoundation/diffusion_planner` | 1,530 nodes (28.8 MB) | 1 | `27.277 → 17.347 ms` | **1.57x** | 45.02 dB | 0.999984 | `True` | Unlocked by PR #745 (`Concat` / shared `Resize` inputs) |
+| **`bevformer_tiny_fixed.onnx`** | BEV Perception | `AXERA-TECH/bevformer` | `1×6×3×480×800`, 1,450 nodes | 23 | `216.004 → 140.829 ms` | **1.53x** | 68.49 dB | 1.000000 | `True` | Multi-stage `max_chunk_nodes=64` (PR #744 + PR #748); up from `0.30x` single-chunk |
+| **`uniad` `stage6.onnx`** | E2E AV Planning | `PeterBaker/uniad-trt-model` | 366 nodes (12.9 MB) | 1 | `41.166 → 30.655 ms` | **1.34x** | 75.50 dB | 1.000000 | `True` | Direct ONNX→`.ponnx` import |
+| **`QCNet` `MLPLayer`** | Trajectory Prediction | `ZikangZhou/QCNet` | `N=2048, 128→512→128` | 3 | `1.116 → 0.890 ms` | **1.25x** | 65.76 dB | 1.000000 | `True` | `torch_geometric 2.8.1` |
+| **`HiVT` `MLPDecoder`** | Trajectory Prediction | `ZikangZhou/HiVT` | `N=128, C=128, K=6, T=30` | 8 | `0.807 → 0.774 ms` | **1.04x** | 61.59 dB | 1.000000 | `True` | Launch-bound at small batch |
+
+### Known AV Gaps & Tracked Follow-Ups
+
+| Model / Module | Source | Status | Exact Blocker / Next Action |
+|---|---|---|---|
+| `QCNet` `FourierEmbedding` | `ZikangZhou/QCNet` | `export_fail` | `torch.stack(act_0)` site-boundary metadata gap (list of tensors missing element specs) |
+| `openpilot` `big_driving_supercombo.onnx` | `commaai/openpilot_driving_models` | `oom_t4` | `org.tinygrad:Contiguous` lowered (PR #744) and `Concat` mixed-dtype fixed (PR #748); baseline CUDA runs (`23.692 ms`), `resolve_ponnx()` exceeds T4 12 GB CPU RAM (needs L4/A100) |
+| `sparsedrive_head/map/motion_plan_sim.onnx` | `hous-lab/sparsedrive-trt-edge` | `custom_op` | Requires TensorRT plugin `custom_op:DeformableAggregationPlugin` (isolated into singleton chunks by PR #744) |
+| `uniad` `stage1.onnx` | `PeterBaker/uniad-trt-model` | `custom_op` | Requires `mmcv:ModulatedDeformConv2d` / `mmcv:MultiScaleDeformableAttention` |
+| `diffusion_planner_decoder.onnx` / `diffusion_planner.onnx` | `AutowareFoundation/diffusion_planner` | `input_shape` | Dummy zero/ones `sampled_trajectories` shape mismatch inside `/dit/Reshape_1` and `/model/decoder/Reshape_2` |
+
+---
+
+## 2. Vision, Foundation & Dense Prediction (Tesla T4)
+
+Measured with `resolve_ponnx()` on real pretrained Hugging Face weights (`origin/main` matrix + PR #743 verification).
+
+| Model | Input | Sites (Groups) | Baseline → Resolved `p50` | Speedup | SQNR | Cosine | Finite | ORT Opt Nodes (Casts) |
+|---|---|---:|---|---:|---:|---:|---|---|
+| `facebook/dinov2-base` | `1×3×224×224` | 14 (3) | `21.768 → 7.164 ms` | **3.04x** | 42.49 dB | 0.999972 | `True` | 521 → 525 (2) |
+| `google/vit-base-patch16-224` | `1×3×224×224` | — | `14.46 → 4.98 ms` | **2.91x** | 59.86 dB | 0.999999 | `True` | 499 → 503 (2) |
+| `timm/eva02_base_patch14_448.mim_in22k_ft_in22k_in1k` | `1×3×448×448` | — | `77.71 → 29.84 ms` | **2.60x** | 51.93 dB | 0.999997 | `True` | 789 → 791 (2) |
+| `timm/convnext_small.fb_in22k_ft_in1k_384` | `1×3×384×384` | 6 (4) | `27.469 → 11.347 ms` | **2.42x** | 39.51 dB | 0.999958 | `True` | 632 → 634 (2) |
+| `nvidia/mit-b2` | `1×3×512×512` | 29 (13) | `31.814 → 16.106 ms` | **1.98x** | 44.14 dB | 0.999981 | `True` | 814 → 826 (10) |
+| `depth-anything/Depth-Anything-V2-Small-hf` | `1×3×518×518` | 38 (23) | `67.411 → 34.438 ms` | **1.96x** | 67.29 dB | 1.000000 | `True` | 600 → 610 (9) |
+| `facebook/convnext-tiny-224` | `1×3×224×224` | 25 (13) | `6.075 → 3.110 ms` | **1.95x** | 45.08 dB | 0.999984 | `True` | 323 → 327 (4) |
+| `timm/eva02_tiny_patch14_336.mim_in22k_ft_in1k` | `1×3×336×336` | 15 (4) | `7.927 → 4.640 ms` | **1.71x** | 46.29 dB | 0.999988 | `True` | 681 → 685 (4) |
+| `facebook/deit-small-patch16-224` | `1×3×224×224` | 15 (4) | `6.342 → 3.753 ms` | **1.69x** | 49.57 dB | 0.999997 | `True` | 499 → 502 (2) |
+| `microsoft/swinv2-tiny-patch4-window16-256` | `1×3×256×256` | 27 (18) | `11.034 → 7.172 ms` | **1.54x** | 52.48 dB | 0.999997 | `True` | 719 → 822 (6) |
+| `timm/poolformerv2_s12.sail_in1k` | `1×3×224×224` | 45 (18) | `3.145 → 2.160 ms` | **1.46x** | 54.25 dB | 0.999998 | `True` | 278 → 312 (34) |
+| `timm/convnextv2_pico.fcmae_ft_in1k` | `1×3×224×224` | 5 (4) | `5.215 → 3.922 ms` | **1.33x** | 37.25 dB | 0.999907 | `True` | 262 → 264 (2) |
+| `timm/fastvit_sa12.apple_in1k` | `1×3×256×256` | 18 (11) | `4.119 → 3.463 ms` | **1.19x** | 6.33 dB* | 0.899410* | `True` | 322 → 328 (6) |
+| `microsoft/cvt-13` | `1×3×224×224` | 27 (14) | `7.242 → 6.171 ms` | **1.17x** | 44.52 dB | 0.999983 | `True` | 723 → 737 (14) |
+| `facebook/deit-tiny-patch16-224` | `1×3×224×224` | 15 (4) | `3.159 → 2.756 ms` | **1.15x** | 54.58 dB | 0.999998 | `True` | 499 → 503 (2) |
+| `timm/mobilenetv4_conv_medium.e500_r256_in1k` | `1×3×256×256` | 50 (24) | `2.333 → 2.168 ms` | **1.08x** | 49.23 dB | 1.000000 | `True` | 156 (20) |
+| `timm/ghostnet_100.in1k` | `1×3×224×224` | 70 (59) | `2.631 → 2.446 ms` | **1.08x** | 45.89 dB | 0.999987 | `True` | 213 (4) |
+| `google/mobilenet_v2_1.0_224` | `1×3×224×224` | 32 (24) | `1.573 → 1.512 ms` | **1.04x** | 40.39 dB | 0.999955 | `True` | — |
+| `timm/repvit_m2_3.dist_450e_in1k` | `1×3×224×224` | 167 (73) | `7.999 → 8.033 ms` | **1.00x** | 52.56 dB | 0.999997 | `True` | 851 → 865 (14) |
+| `timm/repvit_m1.dist_in1k` | `1×3×224×224` | 60 (41) | `3.533 → 3.685 ms` | **0.96x** | 55.91 dB | 0.999999 | `True` | 380 → 383 (3) |
+| `timm/edgenext_small.usi_in1k` | `1×3×224×224` | 21 (14) | `3.184 → 3.359 ms` | **0.95x** | 55.09 dB | 0.999998 | `True` | 438 → 444 (6) |
+| `timm/fastvit_t8.apple_in1k` | `1×3×256×256` | 16 (10) | `2.420 → 2.577 ms` | **0.94x** | 64.44 dB | 1.000000 | `True` | 254 → 258 (4) |
+
+\* **`fastvit_sa12` note:** The `6.33 dB` figure is an ORT CUDA EP FP32 issue, not a Markat regression (PyTorch vs FX ingest = `999.00 dB`, PyTorch vs ORT CPU = `109.60 dB`, ORT CUDA FP32 baseline = `6.25 dB`).
+
+### Pending Re-Verification After PR #746 / #747
+
+| Model | Prior Issue | Fixing PR |
+|---|---|---|
+| `google/efficientnet-b3`, `timm/regnety_032.ra_in1k` | FP16 overflow returned `finite=False` when CUDA probe returned `None` | PR #746 (fail-closed `_passes_parity` + CPU EP fallback) |
+| `nvidia/segformer-b2/b0`, `microsoft/swin-tiny`, `timm/coatnet_nano`, `microsoft/resnet-50` | Mixed `(float, float16)` dtype errors across site boundaries | PR #746 (`_prec_of_exit_cast`, `Pow`/`Clip`/`Pad` guards) + PR #747 (`ConstantOfShape`, `ScatterND`/`Where`) |
+
+---
+
+## 3. How to Add a Model
+
+Every PR adding or updating a row in this registry must record **real hardware measurements**:
+
+1. **Model / Module**, **Domain**, and exact **Source / Weights** (Hugging Face repo ID, checkpoint filename, or GitHub commit).
+2. **Input shape / node count** and **ChoiceSite count**.
+3. **Baseline → Resolved `p50` ms** and **Speedup** on the named hardware target.
+4. **Executed numerical parity:** `SQNR dB`, `Cosine`, and `Finite`.
+5. **Notes / PR reference** (or exact blocker if status is `export_fail` / `oom` / `custom_op`).
+
+See [`docs/acceleration.md`](acceleration.md) for historical CPU/L4/TPU reports.
