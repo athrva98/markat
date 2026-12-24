@@ -1,16 +1,20 @@
 # Targets and Precision
 
-Hardware targets are explicit compiler inputs via `TargetBackendProfile`. Leaving `target_backend=None` resolves through `resolve_profile(None)` to an explicit generic ONNX Runtime CPU profile.
+Hardware targets are explicit compiler inputs via `TargetBackendProfile`. Leaving `target_backend=None` resolves through `resolve_profile(None)` to generic ONNX Runtime CPU.
+
+> **Verification status:** Markat's **measured** target results (Tesla T4, NVIDIA L4, Google TPU `v5e1`, and CPU) are tracked in the Model Registry. Profiles for **Qualcomm QNN HTP**, **Jetson Orin (`SM87`)**, **Jetson Thor (`SM100`)**, and **Intel OpenVINO** are **static configuration priors** — they have **not** yet been benchmarked on physical hardware.
 
 ## Target Backend Profiles
 
-| Profile | Execution Provider | QDQ Dialect | Key Constraints |
-|---|---|---|---|
-| `TargetBackendProfile.tensorrt_orin()` | `TensorrtExecutionProvider` | Symmetric INT8 | 32-element tile alignment, FMHA sparse break-even 65%, no dynamic quant, ONNX `If` admitted, bounded static `scan` unrolled |
-| `TargetBackendProfile.tensorrt_thor()` | `TensorrtExecutionProvider` | INT8 + FP8 | 64-element tile alignment, `FP8_E4M3_QDQ` & `BF16` matmul admitted, no dynamic quant, bounded static `scan` unrolled |
-| `TargetBackendProfile.qnn_htp()` | `QnnExecutionProvider` | Asymmetric UINT8 | 32-element tile alignment, static QDQ only, ONNX `If` not admitted, bounded static `scan` unrolled |
-| `TargetBackendProfile.openvino_cpu()` | `CPUExecutionProvider` | Dynamic + static | 8-element tile alignment, `INT8_DYNAMIC` admitted, ONNX `If` & `Scan` preserved, `FP32`/`FP16` compute |
-| `resolve_profile(None)` | `CPUExecutionProvider` | Dynamic + static | `FP32`/`FP16` compute, portable QDQ export with host-ISA fusion audit (`int8_kernels=False`) |
+| Profile | Execution Provider | QDQ Dialect | Measured on Real Hardware? | Key Config Priors |
+|---|---|---|---|---|
+| `resolve_profile(None)` | `CPUExecutionProvider` | Dynamic + static | Yes (ORT CPU) | `FP32`/`FP16` compute, portable QDQ export |
+| `TargetBackendProfile.tensorrt_orin()` | `TensorrtExecutionProvider` | Symmetric INT8 | No (static prior only) | 32-element tile alignment, FMHA sparse break-even 65%, bounded static `scan` unrolled |
+| `TargetBackendProfile.tensorrt_thor()` | `TensorrtExecutionProvider` | INT8 + FP8 | No (static prior only) | 64-element tile alignment, `FP8_E4M3_QDQ` & `BF16` matmul admitted |
+| `TargetBackendProfile.qnn_htp()` | `QnnExecutionProvider` | Asymmetric UINT8 | No (static prior only) | 32-element tile alignment, static QDQ only, ONNX `If` not admitted |
+| `TargetBackendProfile.openvino_cpu()` | `CPUExecutionProvider` | Dynamic + static | No (static prior only) | 8-element tile alignment, `INT8_DYNAMIC` admitted |
+
+For live GPU/TPU tuning, `.ponnx` + `resolve_ponnx()` measures candidate graphs directly on the attached runtime rather than relying on analytical profile estimates.
 
 ## Capability Matrix
 
@@ -24,19 +28,10 @@ Export gating runs before `torch.onnx.export` and again on the produced ONNX gra
 | `resolve_profile(None)` | `FP32`, `FP16` | `FP32`, `FP16` | `qdq` | `False` |
 
 - **ONNX `Conv` never carries `BF16`:** The ONNX schema admits only `float16`, `float`, and `double`, so BF16 `Conv`/`ConvTranspose` weights are rejected for every profile.
-- **`BF16` Linear/MatMul is gated per provider:** Accepted only on profiles that declare `torch.bfloat16` in `matmul_dtypes` (`tensorrt_orin()`, `tensorrt_thor()`).
-- **Per-consumer Q/DQ:** Shared quantized activations emit one Q/DQ pair per consumer edge so runtimes can fuse each op into `QLinearConv`/`QLinearMatMul`/`QGemm`.
+- **`BF16` Linear/MatMul is gated per provider:** Accepted only on profiles that declare `torch.bfloat16` in `matmul_dtypes`.
 
-## Precision Schemes (`QuantScheme`)
+## Precision Schemes
 
-| Scheme | Weights | Activations | Notes |
-|---|---|---|---|
-| `QuantScheme.FP32` | 4 B | 4 B | Reference floating-point path |
-| `QuantScheme.FP16` / `BF16` | 2 B | Boundary dtype | Half-precision compute modules |
-| `QuantScheme.FP8_E4M3_QDQ` | 1 B | 1 B | Calibrated E4M3 weights and activations |
-| `QuantScheme.INT8_STATIC_QDQ` | 1 B | 1 B | Per-channel weight scales (AVX2 `vpmaddubsw`-safe), calibrated activation & output Q/DQ |
-| `QuantScheme.INT8_DYNAMIC` | 1 B | Per-token dynamic | Rejected when activation outliers degrade dynamic SQNR |
-| `QuantScheme.INT8_WEIGHT_ONLY` | 1 B | FP | Per-channel weight-only compression |
-| `QuantScheme.INT4_GROUPWISE` | 0.5 B | FP | Group-wise nibble-packed weights |
+In the `.ponnx` ChoiceGraph path, `export_ponnx(..., enable_precision_choices=True, precision_choices=...)` emits zero-duplication candidates for `fp16`, `bf16`, and weight-only `int8_qdq`, gated by `check_output_finite=True` (and optional `min_sqnr_db` / `min_cosine`) in `resolve_ponnx()`.
 
-Safety-critical module name patterns (such as `action_head`, `pose_head`, `steer`, `bbox_head`, and `depth_head`) are restricted to floating-point precision by default.
+For static calibration-driven quantization (`QuantScheme`), `markat.simplify` also supports `FP32`, `FP16`, `BF16`, `FP8_E4M3_QDQ`, `INT8_STATIC_QDQ`, `INT8_DYNAMIC`, `INT8_WEIGHT_ONLY`, and `INT4_GROUPWISE`. Safety-critical module name patterns (`action_head`, `pose_head`, `steer`, `bbox_head`, `depth_head`) stay in floating point by default.

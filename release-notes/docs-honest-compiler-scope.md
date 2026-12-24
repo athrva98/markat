@@ -1,0 +1,1 @@
+- Rewrote `docs/getting-started/quickstart.md` to lead with the `.ponnx` ChoiceGraph compiler (`export_ponnx` / `import_onnx_to_ponnx` -> `resolve_ponnx`), and updated `docs/user-guide/targets-and-precision.md` and `docs/user-guide/robotics-and-diffusion.md` to clearly distinguish measured targets/models from unmeasured static profiles and experimental synthetic-only utilities.
