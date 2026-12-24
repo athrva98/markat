@@ -726,8 +726,14 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
         if _cast_to(node) != onnx.TensorProto.FLOAT or len(node.input) != 1 or len(node.output) != 1:
             return None
         if node.name.endswith("_exit_cast_fp16_to_fp32"):
+            src_init = init_by_name.get(node.input[0])
+            if src_init is not None and src_init.data_type == onnx.TensorProto.FLOAT:
+                return None
             return ("fp16", onnx.TensorProto.FLOAT16)
         if node.name.endswith("_exit_cast_bf16_to_fp32"):
+            src_init = init_by_name.get(node.input[0])
+            if src_init is not None and src_init.data_type == onnx.TensorProto.FLOAT:
+                return None
             return ("bf16", onnx.TensorProto.BFLOAT16)
         return low_prec_tensors.get(node.input[0])
 
@@ -794,10 +800,25 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
                         "GroupNormalization",
                         "InstanceNormalization",
                         "BatchNormalization",
+                        "Pow",
+                        "Clip",
                     }
                 ):
                     non_empty = [inp for inp in node.input if inp]
                     p_infos = [low_prec_tensors.get(inp) for inp in non_empty]
+                    p_info = (
+                        p_infos[0]
+                        if p_infos
+                        and p_infos[0] is not None
+                        and all(pi == p_infos[0] for pi in p_infos)
+                        else None
+                    )
+                elif node.op_type == "Pad":
+                    # Only data (input[0]) and optional constant_value (input[2]) share dtype T.
+                    float_inputs = [node.input[0]]
+                    if len(node.input) >= 3 and node.input[2]:
+                        float_inputs.append(node.input[2])
+                    p_infos = [low_prec_tensors.get(inp) for inp in float_inputs]
                     p_info = (
                         p_infos[0]
                         if p_infos
