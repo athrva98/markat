@@ -367,18 +367,34 @@ def resolve_whole_graph(
     rejected_for_parity = 0
     parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
     oracle_providers = getattr(oracle, "providers", None)
-    if oracle_providers is None and hasattr(oracle, "_oracle"):
-        oracle_providers = getattr(oracle._oracle, "providers", None)
+    if oracle_providers is None:
+        inner_oracle = getattr(oracle, "oracle", None)
+        if inner_oracle is None:
+            inner_oracle = getattr(oracle, "_oracle", None)
+        if inner_oracle is not None:
+            oracle_providers = getattr(inner_oracle, "providers", None)
     base_ref_outputs: list[np.ndarray] | None = None
 
     def _passes_parity(model: ModelProto, choices: Mapping[str, int]) -> bool:
         nonlocal rejected_for_parity
-        if not parity_enabled or base_ref_outputs is None or choices == c_base:
+        if not parity_enabled or choices == c_base:
             return True
         cand_outputs = _run_ort_outputs(model, input_feed, providers=oracle_providers)
         if cand_outputs is None:
             rejected_for_parity += 1
             return False
+        if base_ref_outputs is None:
+            if check_output_finite:
+                for cand_arr in cand_outputs:
+                    if np.issubdtype(cand_arr.dtype, np.floating) and not bool(
+                        np.isfinite(cand_arr).all()
+                    ):
+                        rejected_for_parity += 1
+                        return False
+            if min_sqnr_db is not None or min_cosine is not None:
+                rejected_for_parity += 1
+                return False
+            return True
         ok = _outputs_pass_parity_gate(
             base_ref_outputs,
             cand_outputs,

@@ -154,7 +154,8 @@ def test_parity_gate_edge_cases_and_ort_helper() -> None:
     res_no_feed = resolve_whole_graph(
         ponnx, stage1, _WrappedOracle(), {"other": np.ones(4, dtype=np.float32)}, max_evaluations=5
     )
-    assert res_no_feed.rejected_for_parity == 0
+    assert res_no_feed.rejected_for_parity == 2
+    assert res_no_feed.fell_back_to_baseline is True
 
     # Parity disabled path
     res_disabled = resolve_whole_graph(
