@@ -2,7 +2,24 @@
 
 Markat includes standalone Python demos and matching Google Colab notebooks under `examples/`.
 
-## ResNet-18 Static INT8 QDQ
+## `.ponnx` Vision Benchmark (TensorRT EP FP16, CUDA EP, or CPU/MLAS)
+
+Exports a real pretrained Hugging Face vision model (e.g. `facebook/deit-small-patch16-224` or `facebook/dinov2-base`) to a validated `.ponnx` ChoiceGraph, materializes baseline vs FP16, and measures latency and SQNR/cosine parity on your selected Execution Provider (`trt-fp16`, `cuda`, or `cpu`).
+
+- **TensorRT EP FP16:** `python examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep trt-fp16`
+- **CUDA EP:** `python examples/ponnx_vision_demo.py --model facebook/dinov2-base --ep cuda`
+- **CPU / MLAS:** `python examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep cpu`
+
+## `.ponnx` Autonomous-Vehicle ONNX Import & Resolution
+
+Imports a pre-exported AV ONNX model (e.g. `AXERA-TECH/bevformer/bevformer_tiny_fixed.onnx` or `AutowareFoundation/diffusion_planner_encoder.onnx`) into a multi-stage `.ponnx` ChoiceGraph via `import_onnx_to_ponnx()` and resolves the fastest finite graph via `resolve_ponnx()`.
+
+- **BEVFormer:** `python examples/ponnx_av_onnx_demo.py --repo AXERA-TECH/bevformer --file bevformer_tiny_fixed.onnx --backend cuda`
+- **Diffusion Planner:** `python examples/ponnx_av_onnx_demo.py --repo AutowareFoundation/diffusion_planner --file diffusion_planner_encoder.onnx --backend cuda`
+
+## Earlier Demos (Synthetic / `markat.simplify`)
+
+### ResNet-18 Static INT8 QDQ
 
 Simplifies ResNet-18 to static INT8 QDQ, exports ONNX, runs inference in ONNX Runtime, and compares artifact bytes and numerical parity against FP32.
 

@@ -128,7 +128,31 @@ Same GPU (`Tesla T4`), same `input_feed`, same warmup/runs, comparing ORT-CUDA F
 
 ---
 
-## 5. How to Add a Model
+## 5. TensorRT EP FP16 (Myelin) vs Markat FP16 (Tesla T4)
+
+Measured on NVIDIA **Tesla T4** with `onnxruntime-gpu 1.32.0` + TensorRT 10 (`libnvinfer.so.10`, `trt_fp16_enable=True` verified active on all runs). Compares CUDA EP FP32 baseline, native TensorRT EP FP16 (Myelin) baseline, and Markat's `.ponnx` FP16 graph executed on TensorRT EP FP16:
+
+| Model | Sites | CUDA EP Base | TRT EP FP16 (Myelin) Base | Markat FP16 on TRT EP FP16 | vs Myelin FP16 | vs CUDA Base | SQNR | Cosine | Finite |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `facebook/deit-small-patch16-224` | 15 | `9.717 ms` | `3.346 ms` (46.80 dB) | **`2.533 ms`** | **1.32x** | **3.84x** | 46.80 dB | 0.999990 | `True` |
+| `facebook/dinov2-base` | 15 | `18.804 ms` | `6.943 ms` (38.59 dB) | **`5.813 ms`** | **1.19x** | **3.23x** | 35.59 dB | 0.999910 | `True` |
+| `facebook/convnext-tiny-224` | 25 | `9.958 ms` | `3.245 ms` (44.88 dB) | **`2.863 ms`** | **1.13x** | **3.48x** | 45.22 dB | 0.999985 | `True` |
+| `microsoft/swin-tiny-patch4-window7-224` | 21 | `12.176 ms` | `2.503 ms` (48.46 dB) | **`2.234 ms`** | **1.12x** | **5.45x** | 50.49 dB | 0.999996 | `True` |
+| `nvidia/mit-b2` (`512×512`) | 29 | `31.752 ms` | `8.196 ms` (43.33 dB) | **`7.793 ms`** | **1.05x** | **4.07x** | 42.82 dB | 0.999974 | `True` |
+| `timm/poolformerv2_s12.sail_in1k` | 45 | `6.497 ms` | `2.530 ms` (50.80 dB) | **`2.519 ms`** | 1.00x | **2.58x** | 48.20 dB | 0.999994 | `True` |
+| `WayFormer` Perceiver IO (`B=16`, real weights) | 7 | `23.452 ms` | `5.420 ms` (56.68 dB) | `5.600 ms` | 0.97x | **4.19x** | 56.68 dB | 0.999999 | `True` |
+
+*(Reproduce with `python examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep trt-fp16`.)*
+
+### CPU / MLAS (`CPUExecutionProvider`, ORT 1.32.0)
+
+| Model | Baseline `p50` | Markat FP16 `p50` | Speedup | SQNR | Cosine | Finite | Reproduce |
+|---|---:|---:|---:|---:|---:|---|---|
+| `facebook/deit-small-patch16-224` | `67.059 ms` | **`45.960 ms`** | **1.46x** | 53.26 dB | 0.999999 | `True` | `python examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep cpu` |
+
+---
+
+## 6. How to Add a Model
 
 Every PR adding or updating a row in this registry must record **real hardware measurements**:
 
