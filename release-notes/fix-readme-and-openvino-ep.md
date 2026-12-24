@@ -1,0 +1,1 @@
+- Rewrote `README.md` for Markat 1.0 (`.ponnx`-first Quick Start, compiler-not-runtime positioning, TensorRT EP FP16 Myelin, `onnx/optimizer`, AV, OpenVINO EP, and MLAS benchmarks, and updated examples/targets tables) and added verified OpenVINO EP (`openvino 2025.4.1`) + MLAS measurements to `docs/model_registry.md`.

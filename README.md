@@ -4,7 +4,7 @@
 
 <h1 align="center">Markat</h1>
 
-<p align="center"><strong>Target-aware PyTorch-to-ONNX compiler for latency-critical robotics and automotive inference.</strong></p>
+<p align="center"><strong>Target-aware PyTorch/ONNX-to-<code>.ponnx</code> compiler powered by a Rust e-graph engine.</strong></p>
 
 <p align="center">
   <a href="https://github.com/athrva98/markat/actions/workflows/ci.yml"><img src="https://github.com/athrva98/markat/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -16,32 +16,32 @@
 <p align="center">
   <a href="#installation">Install</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#targets-and-precision">Targets & Precision</a> ·
-  <a href="#model-registry">Model Registry</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#examples">Examples</a> ·
-  <a href="https://markat.readthedocs.io/">Docs</a> ·
+  <a href="#targets">Targets</a> ·
+  <a href="docs/model_registry.md">Model Registry</a> ·
   <a href="#contributing">Contributing</a>
 </p>
 
-Markat compiles PyTorch models for specific edge inference targets using the **`.ponnx` ChoiceGraph compiler** as its primary and only forward path. It lifts models into the Rust e-graph (`markat._egraph_rs`), emits Pareto-optimal `ai.markat.choice::ChoiceSite` candidates with zero-duplication weight recipes, resolves target-optimal graphs with hard monotonicity fallback (`L(c*) <= L(c_base)`), and exports verified ONNX artifacts for GPU, CPU, and TPU/XLA targets. Legacy pre-`.ponnx` passes are deprecated and scheduled for removal.
+Markat is a **compiler, not a runtime**. It lifts PyTorch models (or imports existing `.onnx` models) through a pure safe Rust e-graph engine (`crates/markat-egraph`, `markat._egraph_rs`), emits validated **`.ponnx` ChoiceGraphs** with zero weight duplication, and resolves the fastest numerically safe graph on your live target runtime with hard monotonicity (`L(c*) <= L(c_base)`) and finiteness (`check_output_finite=True`) gates.
 
 | | |
 |---|---|
-| **Frontends** | `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, `torch.export.ExportedProgram`, `meta`-device `safetensors` shards |
-| **Outputs** | `.ponnx` ChoiceGraph, resolved ONNX + QDQ, lockfiles, optional `markat::BlockSparseAttention` custom nodes, external `.onnx.data` weights |
-| **Targets** | NVIDIA GPUs (`T4`, `L4`, `A100`, `H100`, `G4`, Jetson Orin `SM87` / Thor `SM100`), Google TPUs (`v5e1`, `v6e1` via JAX/XLA), Qualcomm QNN HTP, OpenVINO / ORT CPU |
-| **Verification** | SQNR & relative-L2 fidelity reports, ORT executed-form diagnostics, Stage-2 unprofiled monotonicity guard, EP & fusion audits, binary-search fault bisection |
+| **Frontends** | `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, `torch.export.ExportedProgram`, `meta`-device `safetensors`, existing `.onnx` (`import_onnx_to_ponnx`) |
+| **Core Engine** | Rust equality-saturation engine (`crates/markat-egraph`, zero `unsafe`): rewrite rules, cost model, slot algebra, lazy weight recipes, Pareto-K DAG extraction |
+| **Outputs** | `.ponnx` ChoiceGraph, resolved `.onnx` + `.ponnx.lock.json`, optional external `.onnx.data` weights (> 1.8 GiB) |
+| **Measured Targets** | NVIDIA Tesla T4 (`TensorrtExecutionProvider` FP16 & `CUDAExecutionProvider`), NVIDIA L4 (`CUDAExecutionProvider`), Google TPU `v5e1` (JAX/XLA), Intel OpenVINO (`OpenVINOExecutionProvider` CPU), CPU (`CPUExecutionProvider` / MLAS) |
+| **Safety Gates** | Default-on `check_output_finite=True`, optional `min_sqnr_db` / `min_cosine` floors, Stage-2 monotonicity fallback, `O(log N)` binary-search fault bisection |
 
-**Status:** v0.5.0 (beta). APIs may change before `1.0.0`.
+**Status:** Pre-`1.0.0` (`0.5.0` on `pyproject.toml` / `Cargo.toml`).
 
 ## Key Capabilities
 
-- **Multi-frontend ingestion:** Normalizes `nn.Module`, `torch.fx.GraphModule`, TorchScript `ScriptModule`, and `torch.export.ExportedProgram` into an eval-mode `GraphModule`. `ingest_from_safetensors` hydrates `meta`-device modules by streaming shards via `safetensors` memory mapping.
-- **Algebraic & e-graph optimization:** Performs constant folding, Conv/ConvTranspose + BatchNorm fusion, LayerNorm/RMSNorm affine absorption, horizontal Linear fusion, CSE, and cost-guarded local e-graph saturation (powered by the Rust `markat._egraph_rs` extension) with hierarchical block-template deduplication and single-payment DAG extraction.
-- **Attention & weight specialization:** Recognizes `nn.MultiheadAttention`, functional SDPA, and decomposed `baddbmm → softmax → bmm` patterns to lower into `BlockSparseAttention`, causal SDPA, or unmasked fast paths; specializes block-diagonal and low-rank Linear layers.
-- **Target-aware mixed-precision quantization:** Selects per-layer precision across `FP32`, `FP16`, `BF16`, `FP8_E4M3_QDQ`, `INT8_STATIC_QDQ`, `INT8_DYNAMIC`, `INT8_WEIGHT_ONLY`, and `INT4_GROUPWISE` using a deterministic byte-savings knapsack under an SQNR budget, with SmoothQuant migration, Hadamard/QuaRot rotations, optional AWQ scaling, and optional GPTQ. Safety-critical module patterns (e.g. `action_head`, `pose_head`, `steer`, `bbox_head`, `depth_head`) stay in floating point by default.
-- **Multi-sensor & diffusion robotics:** `vectorize_isomorphic_streams` packs identical camera/sensor stems into batched execution, and `hoist_loop_invariant_conditioning` splits K-step denoising rollouts into a 1× `scene_encoder.onnx`, K× `denoise_step.onnx`, `markat_schedule.json`, and a C++20 `markat_runner.hpp`.
-- **Provenance, bisection & benchmarking:** Tracks per-node `NodeLineage`, isolates metric regressions in $O(\log N)$ evaluations via `bisect_regression`, and measures real ONNX Runtime CPU latency via `benchmark_onnx_artifact`.
+- **`.ponnx` ChoiceGraph compilation:** Captures Pareto-optimal rewrite and precision candidates (`fp16`, `bf16`, weight-only `int8_qdq`) per fusion-clean choice site with shared base weights and lazy weight recipes (`candidates[0]` is always the unmodified baseline).
+- **Direct ONNX import (`import_onnx_to_ponnx`):** Wraps pre-exported production `.onnx` graphs (such as autonomous-vehicle planners and BEV perception models) into multi-stage `.ponnx` ChoiceGraphs while isolating control-flow, QDQ, and custom-domain plugin ops into singleton chunks.
+- **Hardware-in-the-loop resolution (`resolve_ponnx`):** Screens choice groups with Stage-1 successive halving and runs Stage-2 whole-graph coordinate descent on a live runtime oracle, rejecting non-finite outputs and falling back to baseline if slower.
+- **Fault bisection & diagnostics (`markat bisect`, `markat benchmark`):** Isolates SQNR/parity regressions in $O(\log N)$ evaluations and measures ONNX Runtime latency directly.
+- **Additional utilities (`markat.simplify`):** Calibration-driven static INT8/FP8/INT4 quantization (`SmoothQuant`, `AWQ`, `GPTQ`, `QuaRot`), symbolic dynamic shapes (`torch.export.Dim`), and `meta`-device `safetensors` streaming remain available. Experimental robotics/diffusion helpers (`vectorize_isomorphic_streams`, `hoist_loop_invariant_conditioning`) are synthetic-tested only and not yet benchmarked on real checkpoints.
 
 ## Installation
 
@@ -62,112 +62,101 @@ pip install -e ".[dev]"
 
 ### Rust E-Graph Extension
 
-The e-graph saturation and DAG extraction engine lives in the compiled Rust extension (`markat._egraph_rs`). Without it, `import markat` and all non-e-graph passes still run, while the e-graph pass declines with `egraph_declined_missing_extension` and leaves the graph unchanged.
-
-Build the extension in place with `maturin` (one `abi3` build targets Python 3.10+):
+The e-graph saturation, rewrite rules, cost model, and Pareto-K DAG extraction engine live in the compiled Rust extension (`markat._egraph_rs`). Build it in place with `maturin` (`abi3`, Python 3.10+):
 
 ```shell
 pip install maturin
 maturin develop --release
 ```
 
-CI builds `abi3` wheels as workflow artifacts for `linux-x86_64`, `linux-aarch64` (both requiring glibc >= 2.39), `windows-x86_64`, and `macos-arm64`. On older Linux hosts such as Jetson Orin/Thor (glibc 2.35), build from source with `maturin develop --release`.
-
 ## Quick Start
+
+### 1. PyTorch → `.ponnx` ChoiceGraph → Resolved `.onnx`
 
 ```python
 import torch
-import torch.nn as nn
+from transformers import AutoModelForImageClassification
 import markat
+from markat.ponnx import validate_ponnx
+from markat.resolve import resolve_ponnx
 
-torch.manual_seed(0)
+model = AutoModelForImageClassification.from_pretrained("facebook/deit-small-patch16-224").eval()
+x = torch.randn(1, 3, 224, 224)
 
-model = nn.Sequential(
-    nn.Linear(256, 256),
-    nn.ReLU(),
-    nn.Linear(256, 256),
-).eval()
-calibration = [torch.randn(8, 256) for _ in range(4)]
-
-config = markat.SimplificationConfig(
-    quantization=markat.QuantizationConfig(min_sqnr_db=30.0),
-)
-graph, report = markat.simplify(
+ponnx_model, report = markat.export_ponnx(
     model,
-    example_inputs=calibration[0],
-    calibration_data=calibration,
-    config=config,
+    (x,),
+    enable_precision_choices=True,
+    precision_choices=("fp16",),
+    output_path="deit.ponnx",
 )
-print(report.summary())
+assert validate_ponnx(ponnx_model).valid
 
-proto, export_report = markat.export_onnx(graph, calibration[0])
-print(export_report.summary())
+resolved = resolve_ponnx(
+    ponnx_model,
+    backend="cuda",  # or "cpu"
+    input_feed={"input": x.numpy()},
+    budget=20,
+    check_output_finite=True,
+    output_path="deit.resolved.onnx",
+)
+print(
+    resolved.stage2_result.baseline_stats.p50_ms,
+    "->",
+    resolved.stage2_result.winning_stats.p50_ms,
+)
 ```
 
-For symbolic batch/sequence dimensions (`torch.export.Dim`), `meta`-device `safetensors` hydration, automatic external-data sidecars (> 1.8 GiB), provenance lineage, and fault bisection, see the [Quick Start & User Guide](https://markat.readthedocs.io/).
+### 2. Existing `.onnx` → Multi-Stage `.ponnx` → Resolved `.onnx`
 
-## Targets and Precision
+```python
+from markat.ponnx.onnx_importer import import_onnx_to_ponnx
+from markat.resolve import resolve_ponnx
 
-Hardware targets are passed explicitly via `TargetBackendProfile` (default `None` resolves via `resolve_profile(None)` to generic ONNX Runtime CPU):
-
-| Profile | Runtime | QDQ Dialect | Highlights |
-|---|---|---|---|
-| `TargetBackendProfile.tensorrt_orin()` | TensorRT EP | Symmetric INT8 | 32-element tile alignment, FMHA sparse break-even 65%, bounded static `scan` unrolled |
-| `TargetBackendProfile.tensorrt_thor()` | TensorRT EP | INT8 + FP8 | 64-element tile alignment, `FP8_E4M3_QDQ` and `BF16` matmul admitted |
-| `TargetBackendProfile.qnn_htp()` | QNN EP | Asymmetric UINT8 | 32-element tile alignment, static QDQ only, strict single-partition checks |
-| `TargetBackendProfile.openvino_cpu()` | OpenVINO / ORT CPU | Dynamic + static | 8-element tile alignment, `INT8_DYNAMIC` admitted, ONNX `Scan` preserved |
-| `resolve_profile(None)` | Generic ORT CPU | Dynamic + static | `FP32`/`FP16` compute, portable QDQ export with host-ISA fusion audit |
-
-Supported `QuantScheme` values: `FP32`, `FP16`, `BF16`, `FP8_E4M3_QDQ`, `INT8_STATIC_QDQ`, `INT8_DYNAMIC`, `INT8_WEIGHT_ONLY`, and `INT4_GROUPWISE`.
-
-## Two-Stage `.ponnx` Polymorphic Compilation
-
-For hardware-in-the-loop schedule selection without re-tracing PyTorch, Markat provides a two-stage `.ponnx` workflow:
-
-1. **Export `.ponnx` (`export_ponnx`):** Captures the e-graph Pareto frontier per fusion-clean choice site as `ai.markat.choice::ChoiceSite` nodes with shared base weights (`candidates[0]` is always the unmodified baseline).
-   ```python
-   ponnx_model, report = markat.export_ponnx(model, example_inputs, max_k=4, output_path="model.ponnx")
-   ```
-2. **Validate `.ponnx` (`markat verify-ponnx` / `validate_ponnx`):** Checks `.ponnx` version properties, choice-site candidate IO signatures, and weight-recipe integrity before target deployment.
-   ```python
-   validation = markat.ponnx.validate_ponnx(ponnx_model)
-   assert validation.valid
-   ```
-3. **Resolve on Target (`markat resolve` / `resolve_ponnx` / `resolve_regimes`):** Screens choice groups via Stage-1 successive halving and runs Stage-2 whole-graph coordinate descent against a live runtime oracle (`OrtEpOracle`, `TrtexecOracle`, etc.), enforcing a monotonicity floor (`resolved_p50 <= baseline_p50`) and emitting a locked `.onnx` + `.ponnx.lock.json`.
-   ```shell
-   markat resolve model.ponnx --backend cpu --budget 20 --output model.resolved.onnx
-   ```
-
-> **Note:** The `.ponnx` ChoiceGraph pipeline powered by the stratified Rust e-graph engine (`crates/markat-egraph`) is the single compiler path.
-
-## Examples
-
-Interactive Colab notebooks and standalone scripts live under [`examples/`](examples/):
-
-| Example | Script | Notebook |
-|---|---|---|
-| ResNet-18 Static INT8 QDQ + ORT parity | [`examples/resnet_int8_demo.py`](examples/resnet_int8_demo.py) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/athrva98/markat/blob/main/examples/01_resnet18_int8.ipynb) |
-| ViT Static INT8 + AWQ scaling + GPTQ | [`examples/vit_demo.py`](examples/vit_demo.py) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/athrva98/markat/blob/main/examples/02_vit_awq_gptq.ipynb) |
-| Diffusion policy scene-hoisted multi-rate bundle | [`examples/diffusion_demo.py`](examples/diffusion_demo.py) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/athrva98/markat/blob/main/examples/03_diffusion_bundle.ipynb) |
-
-## Command-Line Interface
-
-```shell
-markat --demo --seq-len 512
-markat --demo-robotics --steps 10
-markat bisect policy.pt --threshold 30 --example-inputs 1,16,7
-markat benchmark model.onnx --warmup 10 --iters 50
-markat verify-ponnx model.ponnx
-markat resolve model.ponnx --backend cpu --budget 20 --output model.resolved.onnx
+ponnx_model, _ = import_onnx_to_ponnx(
+    "bevformer_tiny_fixed.onnx",
+    precision_choices=("fp16",),
+    max_chunk_nodes=64,
+)
+resolved = resolve_ponnx(
+    ponnx_model,
+    backend="cuda",
+    input_feed=feeds,
+    budget=12,
+    check_output_finite=True,
+    output_path="bevformer.resolved.onnx",
+)
 ```
 
-(`python -m markat.cli ...` is equivalent.)
+## Benchmarks
 
-## Model Registry
+All numbers below are **real runtime measurements** recorded in the living **[Model Registry (`docs/model_registry.md`)](docs/model_registry.md)**.
 
-All measured `.ponnx` ChoiceGraph speedups, numerical parity metrics, and known gaps across AV, robotics, and vision models are tracked in the living **[Model Registry (`docs/model_registry.md`)](docs/model_registry.md)**.
+### TensorRT EP FP16 (Myelin) vs Markat FP16 on Tesla T4
 
-### Autonomous Vehicle Perception, Prediction & ML Planning (Tesla T4)
+Measured with `onnxruntime-gpu 1.32.0` + TensorRT 10 (`libnvinfer.so.10`, `trt_fp16_enable=True` verified active on all runs):
+
+| Model | Sites | CUDA EP Base | TRT EP FP16 (Myelin) Base | Markat FP16 on TRT EP FP16 | vs Myelin FP16 | vs CUDA Base | SQNR | Cosine |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `facebook/deit-small-patch16-224` | 15 | `9.717 ms` | `3.346 ms` | **`2.533 ms`** | **1.32x** | **3.84x** | 46.80 dB | 0.999990 |
+| `facebook/dinov2-base` | 15 | `18.804 ms` | `6.943 ms` | **`5.813 ms`** | **1.19x** | **3.23x** | 35.59 dB | 0.999910 |
+| `facebook/convnext-tiny-224` | 25 | `9.958 ms` | `3.245 ms` | **`2.863 ms`** | **1.13x** | **3.48x** | 45.22 dB | 0.999985 |
+| `microsoft/swin-tiny-patch4-window7-224` | 21 | `12.176 ms` | `2.503 ms` | **`2.234 ms`** | **1.12x** | **5.45x** | 50.49 dB | 0.999996 |
+| `nvidia/mit-b2` (`512×512`) | 29 | `31.752 ms` | `8.196 ms` | **`7.793 ms`** | **1.05x** | **4.07x** | 42.82 dB | 0.999974 |
+| `timm/poolformerv2_s12.sail_in1k` | 45 | `6.497 ms` | `2.530 ms` | **`2.519 ms`** | 1.00x | **2.58x** | 48.20 dB | 0.999994 |
+| `WayFormer` Perceiver IO (`B=16`, real weights) | 7 | `23.452 ms` | `5.420 ms` | `5.600 ms` | 0.97x | **4.19x** | 56.68 dB | 0.999999 |
+
+### Head-to-Head vs `onnx/optimizer 0.4.2` (Tesla T4, `CUDAExecutionProvider`)
+
+| Model | Baseline `p50` | `onnx/optimizer` `p50` | Markat `p50` | Markat vs `onnx/optimizer` | SQNR | Cosine |
+|---|---:|---:|---:|---:|---:|---:|
+| `facebook/dinov2-base` | `18.451 ms` | `18.456 ms` (1.00x) | **`6.521 ms`** | **2.83x** | 49.22 dB | 0.999995 |
+| `nvidia/mit-b2` (`512×512`) | `29.947 ms` | `30.047 ms` (1.00x) | **`15.603 ms`** | **1.93x** | 43.03 dB | 0.999975 |
+| `AXERA-TECH/bevformer_tiny_fixed.onnx` (23 sites) | `211.158 ms` | `212.353 ms` (0.99x) | **`134.762 ms`** | **1.58x** | 68.55 dB | 1.000000 |
+| `facebook/convnext-tiny-224` | `10.526 ms` | `7.373 ms` (1.43x) | **`4.636 ms`** | **1.59x** | 45.08 dB | 0.999984 |
+| `microsoft/swin-tiny-patch4-window7-224` | `12.076 ms` | `6.819 ms` (1.77x) | **`5.414 ms`** | **1.26x** | 54.72 dB | 0.999998 |
+
+### Autonomous Vehicle Perception, Prediction & Planning (Tesla T4, `CUDAExecutionProvider`)
 
 | Model / Module | Domain | Baseline → Resolved `p50` | Speedup | SQNR | Cosine | Finite |
 |---|---|---|---:|---:|---:|---|
@@ -180,28 +169,57 @@ All measured `.ponnx` ChoiceGraph speedups, numerical parity metrics, and known 
 | `AXERA-TECH/bevformer/bevformer_tiny_fixed.onnx` *(23 sites)* | BEV Perception | `216.004 → 140.829 ms` | **1.53x** | 68.49 dB | 1.000000 | `True` |
 | `PeterBaker/uniad-trt-model/engines/stage6.onnx` | E2E AV Planning | `41.166 → 30.655 ms` | **1.34x** | 75.50 dB | 1.000000 | `True` |
 
-## Verified `.ponnx` ChoiceGraph Benchmarks
+### OpenVINO EP (CPU) & MLAS (Windows Local CPU)
 
-Measured end-to-end on real pretrained HuggingFace weights (unprofiled `p50` latency and executed numerical parity vs PyTorch FP32 reference, `.ponnx` baseline candidate `0` vs `resolve_ponnx()` winning graph):
+Measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"`, activation verified on every model) comparing baseline candidate `0` (FP32) vs all-FP16 candidate `1` (no Stage-2 fallback):
 
-| Model | Input | Hardware | Baseline → Resolved `p50` | Speedup | SQNR | Cosine | Max Abs Diff | Rel L2 | ORT Opt Nodes (Casts) |
-|---|---|---|---|---|---|---|---|---|---|
-| `facebook/dinov2-base` | 224×224 | Tesla T4 | 18.89 → 6.17 ms | **3.06x** | 39.50 dB | 0.999963 | 6.32e-03 | 1.06e-02 | 526 → 530 (2 casts) |
-| `google/vit-base-patch16-224` | 224×224 | Tesla T4 | 14.46 → 4.98 ms | **2.91x** | 59.86 dB | 0.999999 | 5.24e-03 | 1.02e-03 | 499 → 503 (2 casts) |
-| `timm/eva02_base_patch14_448.mim_in22k_ft_in22k_in1k` | 448×448 | Tesla T4 | 77.71 → 29.84 ms | **2.60x** | 51.93 dB | 0.999997 | 1.28e-02 | 2.53e-03 | 789 → 791 (2 casts) |
-| `nvidia/segformer-b2-finetuned-ade-512-512` | 512×512 | Tesla T4 | 55.89 → 27.07 ms | **2.06x** | 65.69 dB | 1.000000 | 3.56e-02 | 5.19e-04 | 848 → 874 (26 casts) |
-| `depth-anything/Depth-Anything-V2-Small-hf` | 518×518 | Tesla T4 | 60.50 → 31.57 ms | **1.92x** | 65.70 dB | 1.000000 | 6.16e-03 | 5.19e-04 | 600 → 624 (22 casts) |
-| `timm/repvit_m1.dist_in1k` | 224×224 | Tesla T4 | 5.47 → 3.82 ms | **1.43x** | 50.55 dB | 0.999996 | 1.02e-02 | 2.97e-03 | 380 → 414 (34 casts) |
-| `microsoft/swinv2-tiny-patch4-window16-256` | 256×256 | Tesla T4 | 10.88 → 8.38 ms | **1.30x** | 53.50 dB | 0.999998 | 7.48e-04 | 2.11e-03 | 733 → 880 (50 casts) |
-| `timm/fastvit_t8.apple_in1k` | 256×256 | Tesla T4 | 3.48 → 3.29 ms | **1.06x** | 60.50 dB | 1.000000 | 4.08e-03 | 9.44e-04 | 254 → 261 (7 casts) |
+| Model | MLAS Base | MLAS All-FP16 | MLAS Ratio | OpenVINO Base | OpenVINO All-FP16 | OV Ratio | OV SQNR | OV Cosine | Finite |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `microsoft/swin-tiny-patch4-window7-224` | `57.029 ms` | `111.601 ms` | 0.51x | `24.515 ms` | **`21.761 ms`** | **1.13x** | 55.26 dB | 0.999999 | `True` |
+| `facebook/deit-small-patch16-224` | `37.581 ms` | `60.738 ms` | 0.62x | `68.029 ms` | **`67.059 ms`** | **1.01x** | 55.17 dB | 0.999999 | `True` |
+| `facebook/convnext-tiny-224` | `36.711 ms` | `40.895 ms` | 0.90x | `22.609 ms` | `23.035 ms` | 0.98x | 48.35 dB | 0.999993 | `True` |
+| `facebook/dinov2-base` | `252.244 ms` | `286.003 ms` | 0.88x | `107.252 ms` | `115.972 ms` | 0.92x | 59.37 dB | 1.000000 | `True` |
 
-See [`docs/model_registry.md`](docs/model_registry.md) for the single consolidated living registry, including additional vision/dense-prediction rows (`bench_10_matrix_t4.json`, `bench_verify_743.json`), NVIDIA L4, and Google TPU `v5e1` latency measurements.
+*(Unconstrained all-FP16 regresses on MLAS x86 CPU, which is why `resolve_ponnx()` enforces its Stage-2 monotonicity gate `L(c*) <= L(c_base)`. Separately, on ORT `1.32.0` MLAS via `examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep cpu`, Markat measured `67.059 -> 45.960 ms` (`1.46x`, `53.26 dB`, `cos=0.999999`, `True`).)*
+
+See **[`docs/model_registry.md`](docs/model_registry.md)** for the full living registry including the 22+ vision/dense-prediction matrix, NVIDIA L4, Google TPU `v5e1` (JAX/XLA), and known open gaps.
+
+## Examples
+
+Runnable scripts live under [`examples/`](examples/):
+
+| Example | Script | Notes |
+|---|---|---|
+| **`.ponnx` Vision Benchmark** (TensorRT EP FP16, CUDA EP, or CPU/MLAS) | [`examples/ponnx_vision_demo.py`](examples/ponnx_vision_demo.py) | `--model facebook/deit-small-patch16-224 --ep trt-fp16 \| cuda \| cpu` |
+| **`.ponnx` AV ONNX Import & Resolve** (BEVFormer / Diffusion Planner) | [`examples/ponnx_av_onnx_demo.py`](examples/ponnx_av_onnx_demo.py) | `--repo AXERA-TECH/bevformer --file bevformer_tiny_fixed.onnx --backend cuda` |
+| ResNet-18 Static INT8 QDQ (`markat.simplify`) | [`examples/resnet_int8_demo.py`](examples/resnet_int8_demo.py) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/athrva98/markat/blob/main/examples/01_resnet18_int8.ipynb) |
+| ViT Static INT8 + AWQ & GPTQ (`markat.simplify`) | [`examples/vit_demo.py`](examples/vit_demo.py) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/athrva98/markat/blob/main/examples/02_vit_awq_gptq.ipynb) |
+| Diffusion policy hoisting (experimental synthetic demo) | [`examples/diffusion_demo.py`](examples/diffusion_demo.py) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/athrva98/markat/blob/main/examples/03_diffusion_bundle.ipynb) |
+
+## Command-Line Interface
+
+```shell
+markat verify-ponnx model.ponnx
+markat resolve model.ponnx --backend cuda --budget 20 --output model.resolved.onnx
+markat benchmark model.onnx --warmup 10 --iters 50
+markat bisect policy.pt --threshold 30 --example-inputs 1,16,7
+```
+
+(`python -m markat.cli ...` is equivalent.)
+
+## Targets
+
+| Target | Execution Provider | Status |
+|---|---|---|
+| NVIDIA Tesla T4 / L4 | `TensorrtExecutionProvider` FP16 & `CUDAExecutionProvider` | **Measured** (see `docs/model_registry.md`) |
+| Google TPU `v5e1` | JAX / XLA | **Measured** (see `docs/model_registry.md`) |
+| Intel OpenVINO (CPU) | `OpenVINOExecutionProvider` (`openvino 2025.4.1`) | **Measured** (see `docs/model_registry.md`) |
+| CPU | `CPUExecutionProvider` (MLAS) | **Measured** (see `docs/model_registry.md`) |
+| Jetson Orin (`SM87`) / Thor (`SM100`), Qualcomm QNN HTP | `TargetBackendProfile` static priors | Unmeasured on physical hardware |
 
 ## Documentation
 
-Full documentation — including the compilation pipeline, target capability matrix, multi-rate robotics export, API reference, benchmarks, and limitations — is configured for Read the Docs in [`.readthedocs.yaml`](.readthedocs.yaml) and [`docs/`](docs/).
-
-To build the documentation locally:
+Full documentation is configured for Read the Docs in [`.readthedocs.yaml`](.readthedocs.yaml) and [`docs/`](docs/).
 
 ```shell
 pip install -r docs/requirements.txt
@@ -215,13 +233,11 @@ python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 python scripts/policy_check.py
 ```
 
-CI enforces the 95.0% branch coverage floor (`pyproject.toml`), 95% patch coverage (`diff-cover`), policy checks (`scripts/policy_check.py`), Rust `cargo fmt`/`clippy`/`test`, and `abi3` wheel verification across Linux, Windows, and macOS.
+CI enforces the 95.0% branch coverage floor (`pyproject.toml`), 95% patch coverage (`diff-cover`), policy checks (`scripts/policy_check.py`), a mandatory `## Phase 5 Review` PR-body gate, Rust `cargo fmt`/`clippy`/`test`, and `abi3` wheel builds.
 
 ## Contributing
 
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md) before opening a pull request.
-
-If you use Markat in academic work, see [CITATION.cff](CITATION.cff).
+Please read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md) before opening a pull request. If you use Markat in academic work, see [CITATION.cff](CITATION.cff).
 
 ## License
 
