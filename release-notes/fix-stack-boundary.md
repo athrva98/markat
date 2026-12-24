@@ -1,0 +1,2 @@
+### Fixed
+- Prevent `partition_choice_sites` from splitting a tensor-sequence producer node (e.g. `torch.unbind`, `torch.split`, `torch.chunk`, or opaque list builders) across a `ChoiceSite` boundary from a `torch.stack`/`torch.cat`-family consumer receiving that sequence as a single FX node. This fixes the `torch.stack(act_0)` `TypeError` during `.ponnx` export when `val`/`tensor_meta` metadata is absent on the producer node.
