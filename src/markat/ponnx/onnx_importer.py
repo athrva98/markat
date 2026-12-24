@@ -90,17 +90,22 @@ def _value_info_for_tensor(
     return helper.make_tensor_value_info(name, TensorProto.UNDEFINED, None)
 
 
+def _is_standard_onnx_domain(domain: str) -> bool:
+    return domain in ("", "ai.onnx", "ai.onnx.ml")
+
+
 def _partition_onnx_nodes(nodes: Sequence[NodeProto]) -> list[list[NodeProto]]:
     """Partition topologically ordered ONNX nodes into contiguous precision-safe chunks.
 
-    Nodes in ``_PRECISION_UNSAFE_OPS`` (control flow, existing Q/DQ) are isolated
-    in singleton chunks so surrounding compute stages remain eligible for FP16/BF16
-    or weight-only INT8 QDQ candidates.
+    Nodes in ``_PRECISION_UNSAFE_OPS`` (control flow, existing Q/DQ) and custom
+    non-standard domain ops (e.g. TensorRT plugins like ``DeformableAggregationPlugin``)
+    are isolated in singleton chunks so surrounding compute stages remain eligible
+    for FP16/BF16 or weight-only INT8 QDQ candidates.
     """
     chunks: list[list[NodeProto]] = []
     cur: list[NodeProto] = []
     for node in nodes:
-        if node.op_type in _PRECISION_UNSAFE_OPS:
+        if node.op_type in _PRECISION_UNSAFE_OPS or not _is_standard_onnx_domain(node.domain):
             if cur:
                 chunks.append(cur)
                 cur = []
@@ -234,7 +239,13 @@ def import_onnx_to_ponnx(
         candidates: list[GraphProto] = [base_graph]
         candidate_meta: list[dict[str, object]] = [{"is_baseline": True, "precision": "fp32"}]
 
-        if output_names and not any(n.op_type in _PRECISION_UNSAFE_OPS for n in chunk):
+        if (
+            output_names
+            and not any(
+                n.op_type in _PRECISION_UNSAFE_OPS or not _is_standard_onnx_domain(n.domain)
+                for n in chunk
+            )
+        ):
             site_recipes: dict[str, WeightRecipe] = {}
             weight_names_set = set(init_by_name.keys())
             for prec in precision_choices:

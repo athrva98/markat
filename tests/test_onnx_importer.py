@@ -150,3 +150,38 @@ def test_import_onnx_helper_edge_cases() -> None:
     ponnx, report = import_onnx_to_ponnx(m, precision_choices=("fp16",), validate=True)
     assert report is not None and report.valid
     assert any(op.domain == "" for op in ponnx.opset_import)
+
+
+def test_import_onnx_isolates_custom_domain_ops() -> None:
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    w = numpy_helper.from_array(np.eye(4, dtype=np.float32), name="w")
+    custom_node = helper.make_node(
+        "DeformableAggregationPlugin",
+        ["m1"],
+        ["c1"],
+        name="custom_deform",
+        domain="custom_op",
+    )
+    g = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w"], ["m1"], name="m1"),
+            custom_node,
+            helper.make_node("MatMul", ["c1", "w"], ["y"], name="m2"),
+        ],
+        "custom_op_graph",
+        [x_vi],
+        [y_vi],
+        [w],
+    )
+    m = helper.make_model(
+        g,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom_op", 1)],
+    )
+    m.ir_version = 10
+
+    ponnx, report = import_onnx_to_ponnx(m, precision_choices=("fp16",), validate=True)
+    assert report is not None and report.valid
+    sites = [n for n in ponnx.graph.node if n.op_type == CHOICE_SITE_OP]
+    assert len(sites) == 2  # both surrounding MatMul stages remain optimizable
+    assert any(n.op_type == "DeformableAggregationPlugin" and n.domain == "custom_op" for n in ponnx.graph.node)
