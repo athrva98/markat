@@ -97,3 +97,56 @@ def test_import_onnx_isolates_precision_unsafe_ops() -> None:
 def test_import_onnx_invalid_type_raises() -> None:
     with pytest.raises(TypeError, match="Expected onnx.ModelProto or path"):
         import_onnx_to_ponnx(123)  # type: ignore[arg-type]
+
+
+def test_import_onnx_helper_edge_cases() -> None:
+    from markat.ponnx.onnx_importer import _tensor_proto_to_torch, _value_info_for_tensor
+
+    # BFLOAT16 with raw_data, BFLOAT16 without raw_data, unsupported dtype, broken tensor
+    bf16_raw = helper.make_tensor(
+        "bf16",
+        TensorProto.BFLOAT16,
+        [2],
+        np.array([0, 0x3F80], dtype=np.uint16).tobytes(),
+        raw=True,
+    )
+    t_bf16 = _tensor_proto_to_torch(bf16_raw)
+    assert t_bf16 is not None and t_bf16.dtype.is_floating_point
+
+    bf16_empty = TensorProto()
+    bf16_empty.name = "bf16_empty"
+    bf16_empty.data_type = TensorProto.BFLOAT16
+    assert _tensor_proto_to_torch(bf16_empty) is None
+
+    str_tp = TensorProto()
+    str_tp.name = "s"
+    str_tp.data_type = TensorProto.STRING
+    assert _tensor_proto_to_torch(str_tp) is None
+
+    broken_tp = TensorProto()
+    broken_tp.name = "broken"
+    broken_tp.data_type = TensorProto.FLOAT
+    broken_tp.dims.extend([10])
+    broken_tp.raw_data = b"\x00"  # wrong byte length
+    assert _tensor_proto_to_torch(broken_tp) is None
+
+    # _value_info_for_tensor initializer fallback and undefined fallback
+    w_init = numpy_helper.from_array(np.ones((2, 2), dtype=np.float32), name="w_init")
+    vi_init = _value_info_for_tensor("w_init", {}, {"w_init": w_init})
+    assert vi_init.type.tensor_type.elem_type == TensorProto.FLOAT
+    vi_undef = _value_info_for_tensor("unknown_t", {}, {})
+    assert vi_undef.type.tensor_type.elem_type == TensorProto.UNDEFINED
+
+    # Model with missing default opset_import and un-inferable node shape
+    g = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"], name="r0")],
+        "no_opset",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+    )
+    m = helper.make_model(g)
+    del m.opset_import[:]
+    m.ir_version = 10
+    ponnx, report = import_onnx_to_ponnx(m, precision_choices=("fp16",), validate=True)
+    assert report is not None and report.valid
+    assert any(op.domain == "" for op in ponnx.opset_import)
