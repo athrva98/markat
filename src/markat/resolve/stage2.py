@@ -51,27 +51,36 @@ def _run_ort_outputs(
     """Execute *model* once in ONNX Runtime and return outputs, or ``None`` if unusable."""
     if not isinstance(input_feed, Mapping) or not input_feed:
         return None
+    eps = (
+        list(providers)
+        if providers and not isinstance(providers, str)
+        else ["CPUExecutionProvider"]
+    )
+    attempts: list[list[str]] = [eps]
+    if eps != ["CPUExecutionProvider"]:
+        attempts.append(["CPUExecutionProvider"])
     try:
         import onnxruntime as ort
 
-        so = ort.SessionOptions()
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        eps = (
-            list(providers)
-            if providers and not isinstance(providers, str)
-            else ["CPUExecutionProvider"]
-        )
-        sess = ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=eps)
-        feed = {
-            vi.name: np.asarray(input_feed[vi.name])
-            for vi in sess.get_inputs()
-            if vi.name in input_feed
-        }
-        if len(feed) != len(sess.get_inputs()):
-            return None
-        return [np.asarray(out) for out in sess.run(None, feed)]
+        model_bytes = model.SerializeToString()
     except Exception:
         return None
+    for attempt_eps in attempts:
+        try:
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess = ort.InferenceSession(model_bytes, sess_options=so, providers=attempt_eps)
+            feed = {
+                vi.name: np.asarray(input_feed[vi.name])
+                for vi in sess.get_inputs()
+                if vi.name in input_feed
+            }
+            if len(feed) != len(sess.get_inputs()):
+                return None
+            return [np.asarray(out) for out in sess.run(None, feed)]
+        except Exception:
+            continue
+    return None
 
 
 def _outputs_pass_parity_gate(
@@ -368,7 +377,8 @@ def resolve_whole_graph(
             return True
         cand_outputs = _run_ort_outputs(model, input_feed, providers=oracle_providers)
         if cand_outputs is None:
-            return True
+            rejected_for_parity += 1
+            return False
         ok = _outputs_pass_parity_gate(
             base_ref_outputs,
             cand_outputs,
