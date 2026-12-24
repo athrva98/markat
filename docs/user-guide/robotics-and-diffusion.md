@@ -1,41 +1,15 @@
-# Multi-Sensor & Diffusion Robotics
+# Multi-Sensor & Diffusion Graph Utilities (Experimental)
+
+> **Status & Scope:** Markat is a **compiler, not a runtime**. The graph utilities on this page (`vectorize_isomorphic_streams`, `hoist_loop_invariant_conditioning`, and `export_hoisted_bundle`) are **experimental** and currently covered only by **synthetic unit/smoke tests** — they have **not** been benchmarked on real pretrained diffusion/VLA checkpoints or physical Jetson Orin hardware.
+>
+> For **real measured** autonomous-vehicle model results (`WayFormer`, `SparseDrive`, `HiVT`, `QCNet`, `Autoware Diffusion Planner`, `BEVFormer`, `UniAD`), see the Model Registry (measured via the `.ponnx` ChoiceGraph compiler).
 
 ## Multi-Stream Vectorization
 
-`markat.vectorize_isomorphic_streams` detects independent identical sensor or camera stems and packs them into a single batched execution, then splits the batched output back to the downstream consumers. This covers convolutions, `ConvTranspose2d`, `GroupNorm`, `InstanceNorm2d`, `RMSNorm`, `interpolate`, and `grid_sample` (packing both input and grid tensors).
+`markat.vectorize_isomorphic_streams` detects independent identical sensor or camera stems in an FX graph and packs them into a single batched execution, then splits the batched output back to downstream consumers. Covered in synthetic tests for convolutions, `ConvTranspose2d`, `GroupNorm`, `InstanceNorm2d`, `RMSNorm`, `interpolate`, and `grid_sample`.
 
 ## Multi-Rate Loop Hoisting
 
-For diffusion and flow-matching policies whose denoising step has the signature `v_theta(noisy_action, t, *scene)`, `markat.hoist_loop_invariant_conditioning` separates scene-encoding computation (including cross-attention K/V projections) from the per-step denoising loop.
+For diffusion/flow-matching steps of the form `v_theta(noisy_action, t, *scene)`, `markat.hoist_loop_invariant_conditioning` splits scene-encoding computation from the per-step denoising loop into `scene_encoder.onnx` and `denoise_step.onnx`.
 
-```python
-import markat
-
-config = markat.SimplificationConfig(
-    target_backend=markat.TargetBackendProfile.tensorrt_orin(),
-)
-
-rollout, hoist_report = markat.hoist_loop_invariant_conditioning(
-    policy,
-    example_step_inputs=(noisy_action, t, cam0, cam1, cam2, cam3),
-    varying_inputs=(0, 1),  # noisy_action and t
-    num_steps=10,
-    config=config,
-)
-print(hoist_report.summary())
-
-bundle = markat.export_hoisted_bundle(
-    rollout,
-    init_action=noisy_action,
-    invariant_scene_inputs=[cam0, cam1, cam2, cam3],
-    output_dir="orin_bundle",
-    target_backend=config.target_backend,
-)
-```
-
-`export_hoisted_bundle` writes:
-
-- `scene_encoder.onnx` (executed once per control tick)
-- `denoise_step.onnx` (executed `K` times per tick)
-- `markat_schedule.json` (control-loop schedule metadata, including optional `scene_cache_quantization="int8"` or `"fp8"`)
-- `markat_runner.hpp` (C++20 static-arena `ControlLoopSchedule` and `MultiRateDiffusionRunner` header)
+> **Note on C++ header emission:** `export_hoisted_bundle` also writes a small experimental `markat_schedule.json` and `markat_runner.hpp` stub. Markat does **not** ship or support a production C++ runtime — deploy the emitted `.onnx` graphs on your own runtime (ONNX Runtime, TensorRT, etc.).
