@@ -240,6 +240,7 @@ REQUIRED_PR_HEADERS = (
     "## RCA Proof",
     "## Local Verification Output",
     "## Coverage Delta",
+    "## Phase 5 Review",
     "## Governance Checklist",
 )
 
@@ -247,9 +248,15 @@ PR_PLACEHOLDER_PATTERNS = (
     r"<paste raw output",
     r"<1-3 concrete sentences>",
     r"<list of files>",
+    r"<independent reviewer",
+    r"<7-40 hex commit SHA>",
+    r"<concrete findings",
     r"XX\.XX%",
     r"MKT-<xxx>",
 )
+
+REVIEW_FIELD_PLACEHOLDERS = frozenset({"", "tbd", "todo", "n/a", "none", "pending", "self"})
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 ISSUE_LINK_RE = re.compile(r"\b(?:Fixes|Closes|Resolves|Refs)\s+#(\d+)\b", re.IGNORECASE)
 TICKET_RE = re.compile(r"Plan ticket:[*\s]*(MKT-\d+)", re.IGNORECASE)
@@ -552,11 +559,44 @@ def fetch_github_issue(repo: str, issue_number: int, token: str) -> dict[str, ob
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _extract_review_field(section: str, label: str) -> str | None:
+    pattern = re.compile(
+        rf"^\s*-\s*(?:\*\*)?{re.escape(label)}:(?:\*\*)?\s*(.+?)\s*$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    match = pattern.search(section)
+    if not match:
+        return None
+    return match.group(1).strip().strip("`")
+
+
+def _pr_head_sha() -> str | None:
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if not event_path:
+        return None
+    path = Path(event_path)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pr = payload.get("pull_request")
+    if not isinstance(pr, dict):
+        return None
+    head = pr.get("head")
+    if not isinstance(head, dict):
+        return None
+    sha = head.get("sha")
+    return sha.strip() if isinstance(sha, str) and sha.strip() else None
+
+
 def validate_pr_body(
     body: str,
     *,
     repo: str | None = None,
     token: str | None = None,
+    head_sha: str | None = None,
     issue_fetcher: Callable[[str, int, str], dict[str, object]] = fetch_github_issue,
 ) -> list[str]:
     """Validate AGENTS.md Section-4 PR body schema, ticket link, and live GitHub issue."""
@@ -603,6 +643,33 @@ def validate_pr_body(
         ):
             if field.lower() not in rca.lower():
                 errors.append(f"bugfix PR is missing required RCA field '{field}'")
+
+    review = _extract_section(body, "## Phase 5 Review") or ""
+    if review:
+        reviewer = _extract_review_field(review, "Reviewer")
+        if reviewer is None or reviewer.lower() in REVIEW_FIELD_PLACEHOLDERS:
+            errors.append(
+                "PR body '## Phase 5 Review' must specify a non-placeholder '- **Reviewer:**' value"
+            )
+        reviewed_sha = _extract_review_field(review, "Reviewed SHA")
+        if reviewed_sha is None or not HEX_SHA_RE.match(reviewed_sha):
+            errors.append(
+                "PR body '## Phase 5 Review' must specify a valid 7-40 hex '- **Reviewed SHA:**'"
+            )
+        elif head_sha and not head_sha.lower().startswith(reviewed_sha.lower()):
+            errors.append(
+                f"PR body '## Phase 5 Review' Reviewed SHA '{reviewed_sha}' does not match PR head SHA '{head_sha}'"
+            )
+        verdict = _extract_review_field(review, "Verdict")
+        if verdict is None or verdict.lower() != "approve":
+            errors.append(
+                "PR body '## Phase 5 Review' must record '- **Verdict:** approve'"
+            )
+        comments = _extract_review_field(review, "Review comments")
+        if comments is None or comments.lower() in REVIEW_FIELD_PLACEHOLDERS:
+            errors.append(
+                "PR body '## Phase 5 Review' must include concrete '- **Review comments:**' findings"
+            )
 
     errors.extend(check_banned_wording(body, context="PR body"))
 
@@ -857,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
     if body is not None:
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         repo = os.environ.get("GITHUB_REPOSITORY")
-        errors.extend(validate_pr_body(body, repo=repo, token=token))
+        errors.extend(validate_pr_body(body, repo=repo, token=token, head_sha=_pr_head_sha()))
 
     for note in notes:
         print(f"policy note: {note}")

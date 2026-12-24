@@ -1,0 +1,1 @@
+- Enforced a required `## Phase 5 Review` section (Reviewer, Reviewed SHA matching PR head, `Verdict: approve`, and concrete Review comments) in `AGENTS.md` and `scripts/policy_check.py`, with unit tests in `tests/test_policy_check.py`.
