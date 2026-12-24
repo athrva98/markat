@@ -249,6 +249,7 @@ fn symdim_parse_and_exact_divide() {
         }
     );
     assert_eq!(SymDim::parse("12"), Some(SymDim::Int(12)));
+    assert_eq!(SymDim::from(42), SymDim::Int(42));
     assert_eq!(SymDim::parse("12*B*S**2").unwrap().to_string(), "12*B*S**2");
     assert!(SymDim::parse("B+C").is_none());
     assert!(SymDim::parse("B/2").is_none());

@@ -26,6 +26,8 @@ All notable changes to Markat are documented here. This project follows
 - Sequence-boundary partitioning (`torch.stack`/`cat`) in `src/markat/egraph/choice_partitioner.py`.
 - Fail-closed Stage-2 finiteness gate in `src/markat/resolve/stage2.py` and mixed-dtype producer closure in `src/markat/ponnx/materializer.py`.
 
+### Earlier 0.5.x Unreleased Changes (Rolled into 1.0.0)
+
 ### Added
 - Release-note fragment workflow (`release-notes/*.md`, `scripts/assemble_changelog.py`,
   and `.github/workflows/release-notes.yml`), CI path-based skip logic in

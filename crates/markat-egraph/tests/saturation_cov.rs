@@ -187,3 +187,16 @@ fn saturate_step_returns_none_on_budget_exhausted_and_when_saturated() {
     let _ = saturate(&mut eg, &rules, 4, 100);
     assert_eq!(saturate_step(&mut eg, &rules, 100), None);
 }
+
+#[test]
+fn scheduler_expansive_quota_shift_overflow_and_iteration_counter() {
+    use markat_egraph_rs::scheduler::{expansive_quota, SchedulerState};
+
+    assert_eq!(expansive_quota(usize::BITS), 1);
+    assert_eq!(expansive_quota(usize::BITS + 4), 1);
+
+    let mut state = SchedulerState::new();
+    assert_eq!(state.iteration(), 0);
+    assert_eq!(state.begin_iteration(), 1);
+    assert_eq!(state.iteration(), 1);
+}
