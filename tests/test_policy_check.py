@@ -293,6 +293,11 @@ def _valid_pr_body() -> str:
         "## Coverage Delta\n"
         "- **Base:** 98.31%\n"
         "- **PR:** 98.31%\n\n"
+        "## Phase 5 Review\n"
+        "- **Reviewer:** independent-reviewer-01\n"
+        "- **Reviewed SHA:** abc1234\n"
+        "- **Verdict:** approve\n"
+        "- **Review comments:** Checked diff and error paths; no blocking findings.\n\n"
         "## Governance Checklist\n"
         "- [x] Zero HALT conditions\n"
     )
@@ -329,6 +334,35 @@ def test_pr_body_validation_and_live_issue_verification() -> None:
     bugfix_na = _valid_pr_body().replace("**Type:** feature", "**Type:** bugfix")
     errs = policy.validate_pr_body(bugfix_na)
     assert any("bugfix PR cannot mark" in e for e in errs)
+
+
+def test_phase5_review_validation() -> None:
+    full_sha = "abc1234def5678901234567890abcdef12345678"
+    assert policy.validate_pr_body(_valid_pr_body(), head_sha=full_sha) == []
+
+    # Missing section fails.
+    missing = _valid_pr_body().replace("## Phase 5 Review", "## Review Notes")
+    assert any("## Phase 5 Review" in e for e in policy.validate_pr_body(missing))
+
+    # Non-approve verdict fails.
+    changes = _valid_pr_body().replace("**Verdict:** approve", "**Verdict:** changes")
+    assert any("Verdict:** approve" in e for e in policy.validate_pr_body(changes))
+
+    # Placeholder / self reviewer fails.
+    self_rev = _valid_pr_body().replace("**Reviewer:** independent-reviewer-01", "**Reviewer:** self")
+    assert any("Reviewer:**" in e for e in policy.validate_pr_body(self_rev))
+
+    # Invalid hex SHA and mismatched SHA against PR head fail.
+    bad_sha = _valid_pr_body().replace("**Reviewed SHA:** abc1234", "**Reviewed SHA:** not-a-sha")
+    assert any("7-40 hex" in e for e in policy.validate_pr_body(bad_sha))
+    assert any("does not match PR head SHA" in e for e in policy.validate_pr_body(_valid_pr_body(), head_sha="deadbeef1234567"))
+
+    # Placeholder / empty review comments fail.
+    bad_comments = _valid_pr_body().replace(
+        "**Review comments:** Checked diff and error paths; no blocking findings.",
+        "**Review comments:** TBD",
+    )
+    assert any("Review comments:**" in e for e in policy.validate_pr_body(bad_comments))
 
 
 def test_ci_step_guards_live_and_regressions() -> None:
