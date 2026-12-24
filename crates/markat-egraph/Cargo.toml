@@ -7,7 +7,7 @@ name = "markat-egraph"
 version = "0.5.0"
 edition = "2021"
 rust-version = "1.75"
-license = "Apache-2.0"
+license-file = "LICENSE"
 description = "Rust equality-saturation engine for Markat's tensor e-graph rewrites"
 publish = false
 
