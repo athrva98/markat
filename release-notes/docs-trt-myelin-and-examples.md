@@ -1,0 +1,1 @@
+- Added measured TensorRT EP FP16 (Myelin) vs Markat FP16 Tesla T4 results to `docs/model_registry.md` and added reproducible `.ponnx` example scripts (`examples/ponnx_vision_demo.py`, `examples/ponnx_av_onnx_demo.py`) linked from `docs/examples/index.md`.
