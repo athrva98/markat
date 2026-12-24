@@ -23,7 +23,7 @@ def _run_ort(graph: onnx.GraphProto, feeds: dict[str, np.ndarray], inits: dict[s
         outputs=list(graph.output),
         initializer=[numpy_helper.from_array(v, name=k) for k, v in inits.items()],
     )
-    model = helper.make_model(full, opset_imports=[helper.make_opsetid("", 17)])
+    model = helper.make_model(full, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
     sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
     return sess.run(None, feeds)
 
