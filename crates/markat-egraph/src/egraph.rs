@@ -1278,3 +1278,22 @@ impl EGraph {
         self.hashcons.get(node).copied()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eager_simplify_flags_and_num_ids_and_protected_patterns() {
+        let mut eg = EGraph::new().with_eager_simplify(true);
+        assert!(eg.eager_simplify);
+        eg.set_eager_simplify(false);
+        assert!(!eg.eager_simplify);
+        eg.set_protected_patterns(vec!["head".to_string()]);
+        assert_eq!(eg.protected_patterns(), &["head".to_string()]);
+        let a = eg.add(ENode::new("leaf", vec![], vec![]), None);
+        let b = eg.add(ENode::new("leaf", vec![], vec![]), None);
+        assert_eq!(a, b);
+        assert!(eg.num_ids() >= 1);
+    }
+}
