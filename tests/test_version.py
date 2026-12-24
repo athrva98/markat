@@ -63,7 +63,7 @@ def test_readme_status_matches_package_version() -> None:
     current, so it is pinned mechanically like the CHANGELOG section above.
     """
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert f"**Status:** v{markat.__version__} (beta)" in readme, (
+    assert f"**Status:** v{markat.__version__} (stable)" in readme, (
         f"README status line is stale for package version {markat.__version__} "
-        f"(expected '**Status:** v{markat.__version__} (beta)')"
+        f"(expected '**Status:** v{markat.__version__} (stable)')"
     )

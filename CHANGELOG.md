@@ -6,6 +6,26 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-24
+
+### Added
+- `.ponnx` ChoiceGraph compiler pipeline (`export_ponnx`, `import_onnx_to_ponnx`, `resolve_ponnx`, `validate_ponnx`) powered by the pure safe Rust e-graph engine (`crates/markat-egraph` / `markat._egraph_rs`).
+- Hardware-in-the-loop Stage-1/Stage-2 target resolution with default-on `check_output_finite=True`, optional `min_sqnr_db` / `min_cosine` floors, and monotonicity fallback (`L(c*) <= L(c_base)`).
+- Living `docs/model_registry.md` with verified real-hardware measurements across NVIDIA Tesla T4 (`TensorrtExecutionProvider` FP16/Myelin and `CUDAExecutionProvider`), NVIDIA L4, Google TPU `v5e1` (JAX/XLA), Intel OpenVINO (`OpenVINOExecutionProvider`, `openvino 2025.4.1`), and CPU/MLAS (`CPUExecutionProvider`), plus head-to-head comparisons against `onnx/optimizer 0.4.2`.
+- Runnable `.ponnx` example scripts (`examples/ponnx_vision_demo.py`, `examples/ponnx_av_onnx_demo.py`).
+- Mechanical `## Phase 5 Review` and `## Docs & README Check` PR-body gates in `AGENTS.md` and `scripts/policy_check.py`, including the `examples/` → `README.md` sync invariant.
+- **No-Claude Addendum (Version 1.0)** appended to Apache-2.0 `LICENSE` (`LicenseRef-Apache-2.0-No-Claude`).
+
+### Changed
+- Rewrote `README.md`, `docs/getting-started/quickstart.md`, `docs/user-guide/targets-and-precision.md`, and `docs/user-guide/robotics-and-diffusion.md` for honest compiler-only `1.0.0` positioning (Markat is a compiler, not a runtime).
+- Removed legacy pre-`.ponnx` code and tests; bumped `pyproject.toml`, `src/markat/__init__.py`, `crates/markat-egraph/Cargo.toml`, `crates/markat-egraph/Cargo.lock`, and `docs/conf.py` to `1.0.0`.
+- Recalibrated `coverage_baseline.json` `python_branch_coverage` from `98.3` to the measured `main` value `97.89` (still above the `95.0%` hard floor; `rust_line_coverage` `95.0`, `rust_region_coverage` `95.0`).
+
+### Fixed
+- Internal output remap in `src/markat/ponnx/exporter.py` (unlocking multi-stage `BEVFormer` 23-site compilation).
+- Sequence-boundary partitioning (`torch.stack`/`cat`) in `src/markat/egraph/choice_partitioner.py`.
+- Fail-closed Stage-2 finiteness gate in `src/markat/resolve/stage2.py` and mixed-dtype producer closure in `src/markat/ponnx/materializer.py`.
+
 ### Added
 - Release-note fragment workflow (`release-notes/*.md`, `scripts/assemble_changelog.py`,
   and `.github/workflows/release-notes.yml`), CI path-based skip logic in
