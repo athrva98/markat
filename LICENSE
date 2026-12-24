@@ -199,3 +199,54 @@
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+===============================================================================
+NO-CLAUDE ADDENDUM (VERSION 1.0)
+===============================================================================
+
+The following additional terms apply to this Work and modify the Apache
+License, Version 2.0 above. In the event of any conflict between the Apache
+License, Version 2.0 and this Addendum, this Addendum controls.
+
+1. License Grant to Non-Excluded Parties.
+   Except for the Excluded Parties defined in Section 2, all permissions
+   granted under the Apache License, Version 2.0 (including copyright and
+   patent licenses, use, reproduction, modification, distribution, and
+   commercial exploitation) remain in full force and effect.
+
+2. Excluded Parties (No Claude).
+   No license, right, or permission under copyright, patent, or any other
+   intellectual property right is granted to:
+     (a) Anthropic, PBC, or any parent, subsidiary, affiliate, or Legal Entity
+         under common control with Anthropic, PBC;
+     (b) any director, officer, employee, contractor, or agent of the entities
+         in (a) acting on their behalf or within the scope of their engagement;
+         or
+     (c) any product, service, model, agent, crawler, or automated system
+         operated by or on behalf of the entities in (a), including without
+         limitation Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User,
+         Claude-SearchBot, and anthropic-ai
+   (collectively, the "Excluded Parties").
+
+3. Reserved Rights and TDM Opt-Out.
+   All rights are strictly reserved against the Excluded Parties. Without
+   limiting the foregoing, Excluded Parties are prohibited from accessing,
+   crawling, scraping, reproducing, copying, modifying, distributing, running,
+   evaluating, benchmarking against, performing text and data mining (TDM) on,
+   training, fine-tuning, or distilling any machine learning model or dataset
+   using any portion of this Work or its Derivative Works. Pursuant to
+   Article 4(3) of Directive (EU) 2019/790 (and any equivalent statute or
+   regulation in any jurisdiction), the Licensor expressly reserves all rights
+   to prohibit text and data mining of this Work by Excluded Parties.
+
+4. Flow-Down.
+   Any redistribution of this Work or any Derivative Work (including modified
+   source code, binaries, datasets, or trained model weights derived from this
+   Work) must retain this Addendum in full and apply its restrictions to the
+   redistributed Work and Derivative Work.
+
+5. Classification Notice.
+   Because this Addendum restricts specific Excluded Parties, the Work as
+   licensed under the Apache License, Version 2.0 together with this Addendum
+   is source-available and is not an Open Source Initiative (OSI) approved
+   open-source license.

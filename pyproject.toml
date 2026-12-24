@@ -9,7 +9,7 @@ description = "Algebraic, symbolic, structural, and target-aware PyTorch-to-ONNX
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Athrva Pandhare", email = "athrva98@gmail.com" }]
-license = "Apache-2.0"
+license = "LicenseRef-Apache-2.0-No-Claude"
 license-files = ["LICENSE", "NOTICE"]
 keywords = [
     "pytorch",
