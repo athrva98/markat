@@ -553,11 +553,13 @@ def resolve_whole_graph(
             best_model = top_model
             best_stats = top_stats
 
-    # 3. Hard monotonicity floor: emit c_star only if L(c_star) <= L(c_base)
+    # 3. Hard monotonicity & parity floor: emit c_star only if L(c_star) <= L(c_base)
+    # and the selected graph satisfies the active parity gate.
     fell_back_to_baseline = fell_back_from_init and best_choices == c_base
     if best_choices != c_base and (
         best_stats.p50_ms > baseline_stats.p50_ms
         or _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
+        or not _passes_parity(best_model, best_choices)
     ):
         best_choices = dict(c_base)
         best_model = base_model
