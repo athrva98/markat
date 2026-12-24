@@ -2395,7 +2395,9 @@ def _build_whole_site_precision_candidate(
                 cloned.input[i] = cast_out
         for i, out in enumerate(cloned.output):
             if out in out_set:
-                cloned.output[i] = f"{site_id}_c{cand_idx}_{out}_{precision}_out"
+                fp_out = f"{site_id}_c{cand_idx}_{out}_{precision}_out"
+                cloned.output[i] = fp_out
+                remap[out] = fp_out
         body_nodes.append(cloned)
 
     exit_casts: list[NodeProto] = []

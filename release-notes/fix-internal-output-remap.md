@@ -1,0 +1,1 @@
+- Fixed `_build_whole_site_precision_candidate()` to remap internal consumers of float graph-output tensors directly to the reduced-precision tensor before the site exit `Cast`, eliminating mixed `(float, float16)` errors on multi-output AV graphs (`commaai/openpilot_driving_models`, `AXERA-TECH/bevformer`).
