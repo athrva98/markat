@@ -13,8 +13,8 @@ sys.path.insert(0, os.path.abspath("../src"))
 project = "Markat"
 author = "Athrva Pandhare"
 copyright = "2026, Athrva Pandhare"
-version = "1.0.0"
-release = "1.0.0"
+version = "1.0.1"
+release = "1.0.1"
 
 extensions = [
     "sphinx.ext.autodoc",
@@ -57,7 +57,7 @@ intersphinx_mapping = {
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
 html_theme = "furo"
-html_title = "Markat 1.0.0"
+html_title = "Markat 1.0.1"
 html_logo = "assets/markat-mark.png"
 
 html_theme_options = {

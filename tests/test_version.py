@@ -41,6 +41,7 @@ def test_extension_crate_version_matches_package() -> None:
 
 def test_version_is_a_valid_semver_release() -> None:
     assert re.fullmatch(r"\d+\.\d+\.\d+", markat.__version__), markat.__version__
+    assert tuple(int(p) for p in markat.__version__.split(".")) >= (1, 0, 1)
 
 def test_changelog_documents_the_current_release() -> None:
     """The CHANGELOG's newest dated section must match the package version.
