@@ -2,7 +2,21 @@
 
 Hardware targets are explicit compiler inputs via `TargetBackendProfile`. Leaving `target_backend=None` resolves through `resolve_profile(None)` to generic ONNX Runtime CPU.
 
-> **Verification status:** Markat's **measured** target results (Tesla T4, NVIDIA L4, Google TPU `v5e1`, and CPU) are tracked in the Model Registry. Profiles for **Qualcomm QNN HTP**, **Jetson Orin (`SM87`)**, **Jetson Thor (`SM100`)**, and **Intel OpenVINO** are **static configuration priors** — they have **not** yet been benchmarked on physical hardware.
+> **Verification status:** Markat's **measured** target results (Tesla T4, NVIDIA L4, Google TPU `v5e1`, OpenVINO EP CPU, and ORT MLAS CPU) are tracked in the Model Registry. Profiles for **Qualcomm QNN HTP**, **Jetson Orin (`SM87`)**, and **Jetson Thor (`SM100`)** are **static configuration priors** — they have **not** yet been benchmarked on physical hardware.
+
+## Declarative YAML Capability Descriptors & Live EP Micro-Probe
+
+Built-in target legality and candidate-menu descriptors live under `src/markat/backends/targets/*.yaml` (`mlas_cpu`, `openvino_cpu`, `cuda_gpu`, `tensorrt_gpu`, `tpu_xla`, `qnn_htp`). They declare **legality and candidate menus only** (no latency priors) — runtime speed decisions stay with live measurement in `resolve_ponnx()`:
+
+```python
+from markat.backends import TargetBackendProfile, probe_ep_capabilities
+
+profile = TargetBackendProfile.from_yaml("openvino_cpu")  # or TargetBackendProfile.mlas_cpu()
+probe = probe_ep_capabilities("CPUExecutionProvider")
+print(profile.ponnx_precision_candidates, probe.supported_precision_candidates)
+```
+
+`probe_ep_capabilities()` executes cached 1-op ONNX micro-probes (`ir_version=10`, opset 17) checking `fp16`, `bf16`, `int8_dynamic` (`DynamicQuantizeLinear + MatMulInteger`), and `int8_static_qdq` (`QuantizeLinear + DequantizeLinear + MatMul`) directly on the attached execution provider.
 
 ## Target Backend Profiles
 

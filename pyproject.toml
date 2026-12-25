@@ -39,6 +39,7 @@ dependencies = [
     "onnx>=1.16.0",
     "onnxscript>=0.1.0",
     "onnxruntime>=1.18.0",
+    "pyyaml>=6.0",
     "safetensors>=0.4.0",
 ]
 
@@ -63,6 +64,9 @@ markat = "markat.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"markat.backends" = ["targets/*.yaml"]
 
 # Optional Rust acceleration. The setuptools backend above stays authoritative
 # for a pure-Python install; `maturin develop` / `maturin build` produce the

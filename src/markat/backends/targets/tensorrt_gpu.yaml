@@ -1,0 +1,18 @@
+# Declarative legality and candidate-menu descriptor for TensorRT EP (GPU).
+# No latency priors: live probing and Stage-1/Stage-2 ChoiceGraph resolution pick winners.
+name: tensorrt_gpu
+ep_name: TensorrtExecutionProvider
+qdq_dialect: trt_static_symmetric_int8
+tile_alignment: 32
+fmha_min_block_sparsity: 0.65
+allow_dynamic_quant: false
+prefer_custom_sparse_plugin: true
+unroll_fixed_scan: true
+opset_version: 19
+quant_format: qdq
+qdq_symmetry: symmetric_per_channel
+int8_kernels: true
+conv_dtypes: [float32, float16]
+matmul_dtypes: [float32, float16, bfloat16]
+ponnx_precision_candidates: [fp16, int8_static_qdq]
+allowed_schemes: [fp32, fp16, int8_static_qdq]

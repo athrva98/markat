@@ -8,11 +8,47 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
 import torch
+import yaml
 
 from markat.config import HardwareProfile, QuantScheme
+
+_TARGETS_DIR: Path = Path(__file__).resolve().parent / "targets"
+_ALLOWED_DTYPE_NAMES: dict[str, torch.dtype] = {
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+}
+_VALID_PONNX_PRECISIONS: frozenset[str] = frozenset(
+    {"fp16", "bf16", "int8_qdq", "int8_dynamic", "int8_static_qdq"}
+)
+_VALID_QDQ_SYMMETRIES: frozenset[str] = frozenset(
+    {"symmetric_per_channel", "symmetric_weight_asymmetric_act", "asymmetric_static"}
+)
+_VALID_YAML_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "ep_name",
+        "qdq_dialect",
+        "tile_alignment",
+        "fmha_min_block_sparsity",
+        "allow_dynamic_quant",
+        "prefer_custom_sparse_plugin",
+        "unroll_fixed_scan",
+        "opset_version",
+        "quant_format",
+        "qdq_symmetry",
+        "int8_kernels",
+        "conv_dtypes",
+        "matmul_dtypes",
+        "ponnx_precision_candidates",
+        "allowed_schemes",
+    }
+)
+_REQUIRED_YAML_KEYS: frozenset[str] = frozenset({"name", "ep_name", "qdq_dialect"})
 
 
 class QDQDialect(str, Enum):
@@ -214,6 +250,64 @@ class TargetBackendProfile:
     #: Optional peak live activation memory budget (bytes) for e-graph DAG
     #: extraction (MKT-332). ``None`` leaves extraction unconstrained.
     max_peak_memory_bytes: float | None = None
+    #: Default reduced-precision candidate menu emitted by ``export_ponnx()``
+    #: when callers do not pass explicit ``precision_choices``.
+    ponnx_precision_candidates: tuple[str, ...] = ("fp16",)
+    #: Symmetry convention expected for static QDQ candidates on this EP.
+    qdq_symmetry: str = "symmetric_per_channel"
+
+    @classmethod
+    def from_yaml(cls, target: str | Path) -> TargetBackendProfile:
+        """Load a declarative target legality/candidate profile from a built-in name or YAML path."""
+        data = load_target_capability_yaml(target)
+        conv_dtypes = frozenset(_ALLOWED_DTYPE_NAMES[d] for d in data["conv_dtypes"])
+        matmul_dtypes = frozenset(_ALLOWED_DTYPE_NAMES[d] for d in data["matmul_dtypes"])
+        allowed_schemes = [QuantScheme(s) for s in data["allowed_schemes"]]
+        ep_name = str(data["ep_name"])
+        ops = (
+            _STANDARD_ACCELERATOR_ONNX_OPS
+            if ep_name == "QnnExecutionProvider"
+            else _STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF
+        )
+        return cls(
+            name=str(data["name"]),
+            ep_name=ep_name,
+            qdq_dialect=QDQDialect(str(data["qdq_dialect"])),
+            tile_alignment=int(data["tile_alignment"]),
+            fmha_min_block_sparsity=float(data["fmha_min_block_sparsity"]),
+            allow_dynamic_quant=bool(data["allow_dynamic_quant"]),
+            prefer_custom_sparse_plugin=bool(data["prefer_custom_sparse_plugin"]),
+            unroll_fixed_scan=bool(data["unroll_fixed_scan"]),
+            opset_version=int(data["opset_version"]),
+            supported_onnx_ops=ops,
+            allowed_schemes=allowed_schemes,
+            conv_dtypes=conv_dtypes,
+            matmul_dtypes=matmul_dtypes,
+            quant_format=data["quant_format"],
+            int8_kernels=bool(data["int8_kernels"]),
+            ponnx_precision_candidates=tuple(data["ponnx_precision_candidates"]),
+            qdq_symmetry=str(data["qdq_symmetry"]),
+        )
+
+    @classmethod
+    def mlas_cpu(cls) -> TargetBackendProfile:
+        """ORT MLAS CPU profile backed by ``targets/mlas_cpu.yaml``."""
+        return cls.from_yaml("mlas_cpu")
+
+    @classmethod
+    def openvino_ep_cpu(cls) -> TargetBackendProfile:
+        """OpenVINO EP CPU profile backed by ``targets/openvino_cpu.yaml``."""
+        return cls.from_yaml("openvino_cpu")
+
+    @classmethod
+    def cuda_gpu(cls) -> TargetBackendProfile:
+        """ORT CUDA EP GPU profile backed by ``targets/cuda_gpu.yaml``."""
+        return cls.from_yaml("cuda_gpu")
+
+    @classmethod
+    def tpu_xla(cls) -> TargetBackendProfile:
+        """TPU / XLA profile backed by ``targets/tpu_xla.yaml``."""
+        return cls.from_yaml("tpu_xla")
 
     @classmethod
     def tensorrt_orin(cls, enable_nvdla_stems: bool = False) -> TargetBackendProfile:
@@ -429,6 +523,82 @@ _GENERIC_ORT_CPU_PROFILE = TargetBackendProfile(
         QuantScheme.INT4_GROUPWISE,
     ],
 )
+
+
+def list_builtin_target_yamls() -> tuple[str, ...]:
+    """Return sorted stems of bundled declarative target capability YAML files."""
+    if not _TARGETS_DIR.is_dir():
+        return ()
+    return tuple(sorted(p.stem for p in _TARGETS_DIR.glob("*.yaml")))
+
+
+def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
+    """Load and strictly validate a declarative target capability YAML descriptor."""
+    raw_target = Path(target)
+    if raw_target.suffix.lower() in (".yaml", ".yml") or raw_target.is_file():
+        path = raw_target
+    else:
+        path = _TARGETS_DIR / f"{target}.yaml"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Unknown target capability profile {target!r}; "
+            f"expected a YAML path or one of {list_builtin_target_yamls()}"
+        )
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Target capability YAML {path} must define a mapping at top level")
+
+    unknown = sorted(set(loaded.keys()) - _VALID_YAML_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown key(s) in {path}: {unknown}")
+    missing = sorted(_REQUIRED_YAML_KEYS - set(loaded.keys()))
+    if missing:
+        raise ValueError(f"Missing required key(s) in {path}: {missing}")
+
+    # Validate enums and element lists strictly.
+    QDQDialect(str(loaded["qdq_dialect"]))
+    quant_format = str(loaded.get("quant_format", "qdq"))
+    if quant_format not in ("qdq", "qoperator", "both"):
+        raise ValueError(f"Invalid quant_format {quant_format!r} in {path}")
+    qdq_symmetry = str(loaded.get("qdq_symmetry", "symmetric_per_channel"))
+    if qdq_symmetry not in _VALID_QDQ_SYMMETRIES:
+        raise ValueError(f"Invalid qdq_symmetry {qdq_symmetry!r} in {path}")
+
+    conv_dtypes = list(loaded.get("conv_dtypes", ["float32"]))
+    matmul_dtypes = list(loaded.get("matmul_dtypes", ["float32"]))
+    for dtype_name in (*conv_dtypes, *matmul_dtypes):
+        if dtype_name not in _ALLOWED_DTYPE_NAMES:
+            raise ValueError(f"Invalid dtype {dtype_name!r} in {path}")
+    if "bfloat16" in conv_dtypes:
+        raise ValueError(f"ONNX Conv does not admit bfloat16 in {path}")
+
+    ponnx_precs = list(loaded.get("ponnx_precision_candidates", ["fp16"]))
+    for prec in ponnx_precs:
+        if prec not in _VALID_PONNX_PRECISIONS:
+            raise ValueError(f"Invalid ponnx precision candidate {prec!r} in {path}")
+
+    allowed_schemes = list(loaded.get("allowed_schemes", ["fp32"]))
+    for scheme in allowed_schemes:
+        QuantScheme(str(scheme))
+
+    return {
+        "name": str(loaded["name"]),
+        "ep_name": str(loaded["ep_name"]),
+        "qdq_dialect": str(loaded["qdq_dialect"]),
+        "tile_alignment": int(loaded.get("tile_alignment", 1)),
+        "fmha_min_block_sparsity": float(loaded.get("fmha_min_block_sparsity", 0.25)),
+        "allow_dynamic_quant": bool(loaded.get("allow_dynamic_quant", True)),
+        "prefer_custom_sparse_plugin": bool(loaded.get("prefer_custom_sparse_plugin", False)),
+        "unroll_fixed_scan": bool(loaded.get("unroll_fixed_scan", False)),
+        "opset_version": int(loaded.get("opset_version", 19)),
+        "quant_format": quant_format,
+        "qdq_symmetry": qdq_symmetry,
+        "int8_kernels": bool(loaded.get("int8_kernels", False)),
+        "conv_dtypes": conv_dtypes,
+        "matmul_dtypes": matmul_dtypes,
+        "ponnx_precision_candidates": ponnx_precs,
+        "allowed_schemes": allowed_schemes,
+    }
 
 
 def resolve_profile(
