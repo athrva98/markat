@@ -165,7 +165,35 @@ Measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`Open
 
 ---
 
-## 6. How to Add a Model
+## 6. Parallel E-Graph & `.ponnx` Compilation (`1.0.1`, Local 24-Thread CPU)
+
+All rows below verify **exact determinism** (`deterministic_match=True` / SHA-256 byte-identical `.ponnx` output) across thread and worker counts with zero `unsafe` Rust.
+
+### Tuned Rust E-Graph Micro-Benchmarks (`scratch/pyd_101_tuned`, commit `50eb4c5`)
+
+| Benchmark | Workload | `1T` | `2T` | `4T` | `8T` | Exact Match |
+|---|---|---:|---:|---:|---:|---|
+| Intra-rule saturation | `10k_nodes` (`double_neg`) | `17.175 ms` (1.00x) | `21.337 ms` (0.80x) | `21.006 ms` (0.82x) | `28.187 ms` (0.61x) | `True` |
+| Intra-rule saturation | `25k_nodes` (`double_neg`) | `56.235 ms` (1.00x) | `61.139 ms` (0.92x) | `59.072 ms` (0.95x) | `66.712 ms` (0.84x) | `True` |
+| Pareto-K tree | `depth=10`, 41 nodes, frontier=4 | `0.813 ms` (1.00x) | — | **`0.745 ms` (1.09x)** | **`0.740 ms` (1.10x)** | `True` |
+| Pareto-K shared DAG | 57 classes, 165 nodes, 3 roots, frontier=3 | `4.957 ms` (1.00x) | `4.884 ms` (1.01x) | **`4.665 ms` (1.06x)** | `6.165 ms` (0.80x) | `True` |
+
+*(Gating Pareto parallelism on `has_sharing && nodes >= 64 || nodes >= 128` capped at 8 threads eliminated the pre-tune `depth=10` tree thread-spawn regression of `1.02 → 6.98 ms` / `0.15x`.)*
+
+### Real Hugging Face `export_ponnx()` Byte-Identity & Wall Time
+
+| Model | Repo | Build | Sites (Groups / Cands) | `1w` | `4w` | `8w` | Best vs `1w` | SHA-256 (16 hex) | Byte-Identical |
+|---|---|---|---:|---:|---:|---:|---:|---|---|
+| `mit_b2_512` | `nvidia/mit-b2` | Tuned (`50eb4c5`) | 29 (13 / 58) | `36.918 s` | `35.895 s` (1.03x) | **`30.999 s`** | **1.19x** | `a050d7e959fcd09a` | `True` |
+| `swin_tiny_224` | `microsoft/swin-tiny-patch4-window7-224` | Tuned (`50eb4c5`) | 21 (18 / 42) | `75.652 s` | **`73.434 s`** (1.03x) | `74.585 s` (1.01x) | **1.03x** | `85b708c9db5d5349` | `True` |
+| `convnext_tiny_224` | `facebook/convnext-tiny-224` | Pre-tune | 25 (13 / 50) | `23.706 s` | `25.351 s` (0.94x) | **`22.201 s`** | **1.07x** | `7804b41037ea0c3f` | `True` |
+| `deit_small_224` | `facebook/deit-small-patch16-224` | Pre-tune | 15 (4 / 30) | `25.811 s` | `25.070 s` (1.03x) | **`24.998 s`** | **1.03x** | `7fa24857abf23cbb` | `True` |
+
+*(Note: End-to-end `export_ponnx()` wall time is dominated by sequential PyTorch FX lifting and ONNX tracing (~22s on `deit-small`), while the GIL-released Rust e-graph search accounts for ~1–2s. The Pareto thread-gating fix in PR #759 (`50eb4c5`) turned `swin_tiny_224` from a pre-tune `0.93x/0.91x` regression into `1.03x/1.01x` and lifted `mit_b2_512` from `1.05x` to `1.19x` at 8 workers, with 100% byte-identical `.ponnx` output across all tested worker counts.)*
+
+---
+
+## 7. How to Add a Model
 
 Every PR adding or updating a row in this registry must record **real hardware measurements**:
 

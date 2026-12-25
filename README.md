@@ -23,7 +23,7 @@
   <a href="#contributing">Contributing</a>
 </p>
 
-Markat is a **compiler, not a runtime**. It lifts PyTorch models (or imports existing `.onnx` models) through a pure safe Rust e-graph engine (`crates/markat-egraph`, `markat._egraph_rs`), emits validated **`.ponnx` ChoiceGraphs** with zero weight duplication, and resolves the fastest numerically safe graph on your live target runtime with hard monotonicity (`L(c*) <= L(c_base)`) and finiteness (`check_output_finite=True`) gates.
+Markat lifts PyTorch models (or imports existing `.onnx` models) through a pure safe Rust e-graph engine (`crates/markat-egraph`, `markat._egraph_rs`), emits validated **`.ponnx` ChoiceGraphs** with zero weight duplication, and resolves the fastest numerically safe graph on your live target runtime with hard monotonicity (`L(c*) <= L(c_base)`) and finiteness (`check_output_finite=True`) gates.
 
 | | |
 |---|---|
@@ -37,7 +37,7 @@ Markat is a **compiler, not a runtime**. It lifts PyTorch models (or imports exi
 
 ## Key Capabilities
 
-- **`.ponnx` ChoiceGraph compilation:** Captures Pareto-optimal rewrite and precision candidates (`fp16`, `bf16`, weight-only `int8_qdq`) per fusion-clean choice site with shared base weights and lazy weight recipes (`candidates[0]` is always the unmodified baseline).
+- **`.ponnx` ChoiceGraph compilation:** Captures Pareto-optimal rewrite and precision candidates (`fp16`, `bf16`, weight-only `int8_qdq`) per fusion-clean choice site with shared base weights and lazy weight recipes (`candidates[0]` is always the unmodified baseline). Supports deterministic parallel per-site Rust e-graph search via `export_ponnx(..., num_workers=...)` or `MARKAT_EGRAPH_THREADS`, emitting byte-identical `.ponnx` artifacts across worker counts.
 - **Direct ONNX import (`import_onnx_to_ponnx`):** Wraps pre-exported production `.onnx` graphs (such as autonomous-vehicle planners and BEV perception models) into multi-stage `.ponnx` ChoiceGraphs while isolating control-flow, QDQ, and custom-domain plugin ops into singleton chunks.
 - **Hardware-in-the-loop resolution (`resolve_ponnx`):** Screens choice groups with Stage-1 successive halving and runs Stage-2 whole-graph coordinate descent on a live runtime oracle, rejecting non-finite outputs and falling back to baseline if slower.
 - **Fault bisection & diagnostics (`markat bisect`, `markat benchmark`):** Isolates SQNR/parity regressions in $O(\log N)$ evaluations and measures ONNX Runtime latency directly.

@@ -1,6 +1,6 @@
 # Quick Start
 
-Markat is a **target-aware compiler** (not a runtime). Its primary pipeline exports a PyTorch model (or imports an existing `.onnx` model) into a **`.ponnx` ChoiceGraph** with zero weight duplication, then resolves the fastest numerically safe graph on your target runtime via live measurement.
+Markat exports PyTorch models (or imports existing `.onnx` models) into **`.ponnx` ChoiceGraphs** with zero weight duplication, then resolves the fastest numerically safe graph on your target runtime via live measurement.
 
 ## 1. Compile a PyTorch Model (`.ponnx` ChoiceGraph)
 

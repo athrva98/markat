@@ -625,6 +625,7 @@ def extract_pareto_k(
     class_bytes: Sequence[float] | None = None,
     baseline_selection: Sequence[int | None] | None = None,
     backend: Any = None,
+    num_threads: int | None = None,
 ) -> list[ParetoCandidate]:
     """Extract up to ``max_k`` Pareto-undominated acyclic DAGs for ``island``.
 
@@ -652,7 +653,7 @@ def extract_pareto_k(
             "markat._egraph_rs is not installed; build it with "
             "`maturin develop --release` to use the e-graph engine"
         )
-    raw = module.extract_pareto_k(
+    args: tuple[Any, ...] = (
         island.num_classes,
         [node.owner for node in island.nodes],
         [tuple(float(x) for x in cv) for cv in node_costs],
@@ -664,6 +665,11 @@ def extract_pareto_k(
         list(class_bytes) if class_bytes is not None else None,
         list(baseline_selection) if baseline_selection is not None else None,
         [(node.enode.op, node.enode.attrs) for node in island.nodes],
+    )
+    raw = (
+        module.extract_pareto_k(*args)
+        if num_threads is None
+        else module.extract_pareto_k(*args, max(1, int(num_threads)))
     )
     return [
         ParetoCandidate(

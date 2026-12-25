@@ -1,6 +1,6 @@
 # Multi-Sensor & Diffusion Graph Utilities (Experimental)
 
-> **Status & Scope:** Markat is a **compiler, not a runtime**. The graph utilities on this page (`vectorize_isomorphic_streams`, `hoist_loop_invariant_conditioning`, and `export_hoisted_bundle`) are **experimental** and currently covered only by **synthetic unit/smoke tests** — they have **not** been benchmarked on real pretrained diffusion/VLA checkpoints or physical Jetson Orin hardware.
+> **Status & Scope:** The graph utilities on this page (`vectorize_isomorphic_streams`, `hoist_loop_invariant_conditioning`, and `export_hoisted_bundle`) are **experimental** and currently covered only by **synthetic unit/smoke tests** — they have **not** been benchmarked on real pretrained diffusion/VLA checkpoints or physical Jetson Orin hardware.
 >
 > For **real measured** autonomous-vehicle model results (`WayFormer`, `SparseDrive`, `HiVT`, `QCNet`, `Autoware Diffusion Planner`, `BEVFormer`, `UniAD`), see the Model Registry (measured via the `.ponnx` ChoiceGraph compiler).
 
