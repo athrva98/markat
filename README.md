@@ -33,7 +33,7 @@ Markat lifts PyTorch models (or imports existing `.onnx` models) through a pure 
 | **Measured Targets** | NVIDIA Tesla T4 (`TensorrtExecutionProvider` FP16 & `CUDAExecutionProvider`), NVIDIA L4 (`CUDAExecutionProvider`), Google TPU `v5e1` (JAX/XLA), Intel OpenVINO (`OpenVINOExecutionProvider` CPU), CPU (`CPUExecutionProvider` / MLAS) |
 | **Safety Gates** | Default-on `check_output_finite=True`, optional `min_sqnr_db` / `min_cosine` floors, Stage-2 monotonicity fallback, `O(log N)` binary-search fault bisection |
 
-**Status:** v1.0.0 (stable)
+**Status:** v1.0.1 (stable)
 
 ## Key Capabilities
 

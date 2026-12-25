@@ -6,6 +6,20 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-25
+
+### Added
+- Deterministic, zero-dependency, safe Rust parallelism in `crates/markat-egraph` (#759): `std::thread::scope` `par_map_indexed`, read-only `UnionFind::find_ro`, intra-rule parallel candidate-class e-matching (`PAR_CANDIDATE_MIN = 1024`, `PAR_CANDIDATES_PER_THREAD = 512`), work-size-gated portfolio `extract_pareto_k_with_threads`, and optional PyO3 `num_threads` + `default_num_threads()`.
+- Parallel GIL-released per-site `.ponnx` search in `export_ponnx(..., num_workers=...)` / `MARKAT_EGRAPH_THREADS` (#761), keeping FX lifting and ONNX emission sequential for SHA-256 byte-identical artifacts across worker counts (`nvidia/mit-b2` `36.918 s -> 30.999 s` / `1.19x` at 8w; `swin-tiny` `75.652 s -> 73.434 s` / `1.03x` at 4w).
+- `benchmarks/bench_parallel_egraph.py` and real measured parallel benchmark tables in `docs/model_registry.md` (Section 6).
+
+### Changed
+- Led `README.md` and `docs/getting-started/installation.md` with `pip install markat-compiler` for PyPI installation (#760), keeping source/`maturin` build instructions under development / older-glibc platforms.
+- Updated `docs/user-guide/pipeline.md` (replacing stale `0.5.0` prose with `1.0.1` parallelism documentation) and removed `"not a runtime"` phrasing across `README.md`, `docs/getting-started/quickstart.md`, and `docs/user-guide/robotics-and-diffusion.md`.
+
+### Fixed
+- Fixed `_materialize_candidate_fx` in `src/markat/ponnx/exporter.py` (#759) to lower e-graph `slice` unconditionally via `torch.narrow` instead of treating `attrs[3]` (the `0/1` prunable guard) as a step, eliminating the `slice(..., 0)` crash on `slice_matmul` candidates.
+
 ## [1.0.0] - 2026-12-24
 
 ### Added
