@@ -1709,13 +1709,9 @@ def _materialize_candidate_fx(
             dim_s = int(enode.attrs[0])
             start_s = int(enode.attrs[1])
             end_s = int(enode.attrs[2])
-            step_s = int(enode.attrs[3]) if len(enode.attrs) >= 4 else 1
-            if step_s == 1:
-                res = sub_graph.call_function(torch.narrow, (x_v, dim_s, start_s, end_s - start_s))
-            else:
-                slices = [slice(None)] * max(dim_s + 1, 1)
-                slices[dim_s] = slice(start_s, end_s, step_s)
-                res = sub_graph.call_function(operator.getitem, (x_v, tuple(slices)))
+            # E-graph ``slice`` attrs are ``(axis, start, end, prunable_guard)``;
+            # contiguous slices always lower to ``torch.narrow`` (matching pass_runner.py).
+            res = sub_graph.call_function(torch.narrow, (x_v, dim_s, start_s, end_s - start_s))
         else:
             raise ValueError(f"Unsupported e-node op {op!r} in candidate materialization")
 
