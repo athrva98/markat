@@ -54,6 +54,24 @@ impl UnionFind {
         root
     }
 
+    /// Resolve `id` to its representative without mutating parent links.
+    ///
+    /// Safe to share across read-only threads after [`UnionFind::compress_all`].
+    pub fn find_ro(&self, id: usize) -> usize {
+        let mut root = id;
+        while self.parents[root] != root {
+            root = self.parents[root];
+        }
+        root
+    }
+
+    /// Fully compress every identifier to point directly at its root.
+    pub fn compress_all(&mut self) {
+        for id in 0..self.parents.len() {
+            self.find(id);
+        }
+    }
+
     /// Point `child` at `parent`, which must already be a representative.
     pub fn set_parent(&mut self, child: usize, parent: usize) {
         self.parents[child] = parent;

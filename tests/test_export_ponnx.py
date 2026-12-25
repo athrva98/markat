@@ -998,5 +998,45 @@ def test_export_ponnx_whole_site_fp16_stacks_with_bn_fold_and_elides_casts() -> 
     assert float(np.max(np.abs(y0 - y1))) < 5e-3
 
 
+def test_materialize_candidate_fx_slice_non_prunable_guard_zero() -> None:
+    """E-graph ``slice`` attrs are ``(axis, start, end, guard)`` where guard=0 is NOT step=0."""
+    from types import SimpleNamespace
+    import torch.fx as fx
+    from markat.egraph.core import ClassMeta, ENode
+    from markat.egraph.extract import Island, ParetoCandidate, _Node
+    from markat.ponnx.exporter import _materialize_candidate_fx
+
+    g = fx.Graph()
+    x_ph = g.placeholder("x")
+    x_ph.meta["tensor_meta"] = SimpleNamespace(shape=(2, 6), dtype=torch.float32)
+
+    class _FakeEg:
+        def __init__(self) -> None:
+            self.classes = [
+                SimpleNamespace(meta=ClassMeta(shape=(2, 6), dtype=torch.float32)),
+                SimpleNamespace(meta=ClassMeta(shape=(2, 2), dtype=torch.float32)),
+            ]
+
+    island = Island(
+        class_ids=(0, 1),
+        nodes=(
+            _Node(owner=0, cost=0.0, refs=(), children=(), enode=ENode("leaf", (), ("x",))),
+            _Node(owner=1, cost=0.0, refs=(0,), children=(0,), enode=ENode("slice", (0,), (1, 1, 3, 0))),
+        ),
+        nodes_of=((0,), (1,)),
+        roots=(1,),
+        shared=False,
+    )
+    cand = ParetoCandidate(selection=(0, 1), cost_vec=(0.0, 0.0, 0.0, 0.0, 0.0), exact=True, expansions=0)
+    sub_gm, w_names, _, _ = _materialize_candidate_fx(
+        cand, island, _FakeEg(), [x_ph], 1, {}, {}, "slice_g", 1
+    )
+    assert w_names == []
+    narrow_nodes = [n for n in sub_gm.graph.nodes if n.op == "call_function" and n.target is torch.narrow]
+    assert len(narrow_nodes) == 1
+    x = torch.arange(12, dtype=torch.float32).reshape(2, 6)
+    torch.testing.assert_close(sub_gm(x), x[:, 1:3])
+
+
 
 
