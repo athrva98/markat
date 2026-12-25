@@ -471,6 +471,9 @@ def _evaluate_recipe_entry(
             attrs = (int(params["rank"]),)
         elif op == "w_reshape":
             attrs = (tuple(int(d) for d in params["shape"]),)
+        elif op == "w_transpose":
+            perm = params.get("perm")
+            attrs = (tuple(int(d) for d in perm),) if perm is not None else ()
         elif op in ("w_quant_int8", "w_quant_int8_scale"):
             attrs = (
                 int(params.get("axis", 0)),

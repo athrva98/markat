@@ -10,7 +10,7 @@ prefer_custom_sparse_plugin: false
 unroll_fixed_scan: false
 opset_version: 19
 quant_format: qdq
-qdq_symmetry: symmetric_per_channel
+qdq_symmetry: symmetric_weight_asymmetric_act
 int8_kernels: true
 conv_dtypes: [float32, float16]
 matmul_dtypes: [float32, float16]

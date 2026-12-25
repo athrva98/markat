@@ -157,6 +157,21 @@ Measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`Open
 
 *(Note: Pinning all sites to FP16 without monotonicity fallback regresses on x86 MLAS — reinforcing why `resolve_ponnx()` enforces `L(c*) <= L(c_base)`. OpenVINO EP is 1.6x–2.3x faster than MLAS on `convnext_tiny`, `swin_tiny`, and `dinov2_base`. Separately, on ORT `1.32.0` MLAS below:)*
 
+### CPU-Native `.ponnx` INT8 Candidates (`1.1.0`, Local Windows CPU)
+
+Measured locally comparing baseline candidate `0` (FP32) against pinned `int8_dynamic` (`DynamicQuantizeLinear + MatMulInteger`, targeting ORT MLAS) and calibrated `int8_static_qdq` (`uint8` asymmetric activations + `int8` per-channel weights, depthwise `Conv` `group > 1` kept FP32, targeting OpenVINO LPT) with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"` verified active):
+
+| Model | Sites (`MMI` / `QL`) | MLAS Base | MLAS `int8_dynamic` | MLAS `dyn` SQNR / Cos | OV Base | OV `int8_static_qdq` | OV `sqdq` SQNR / Cos | Finite |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `facebook/deit-small-patch16-224` | 14 (73 / 50) | `38.815 ms` | `47.318 ms` (0.82x) | 18.25 dB / 0.992493 | `65.500 ms` | **`45.162 ms` (1.45x)** | 18.37 dB / 0.992925 | `True` |
+| `facebook/convnext-tiny-224` | 23 (37 / 41) | `35.177 ms` | **`20.975 ms` (1.68x)** | 16.58 dB / 0.989462 | `21.040 ms` | **`9.530 ms` (2.21x)** | 17.36 dB / 0.991054 | `True` |
+| `microsoft/swin-tiny-patch4-window7-224` | 18 (76 / 53) | `76.921 ms` | **`60.699 ms` (1.27x)** | 13.41 dB / 0.980714 | `19.859 ms` | **`10.751 ms` (1.85x)** | 13.79 dB / 0.980671 | `True` |
+| `facebook/dinov2-base`* | 13 (72 / 49) | `183.856 ms` | **`171.697 ms` (1.07x)** | 0.71 dB / 0.549911 | `516.991 ms` | **`131.569 ms` (3.93x)** | 0.57 dB / 0.533053 | `True` |
+
+*(Cross-dialect check on the same artifacts: `int8_static_qdq` regresses on MLAS at `0.47x–0.52x` (`deit_small` `19.10 dB`, `convnext_tiny` `17.95 dB`, `swin_tiny` `13.22 dB`), while `int8_dynamic` regresses on OpenVINO EP for `deit_small` (`0.36x`, `18.57 dB`), `convnext_tiny` (`0.52x`, `17.03 dB`), and `swin_tiny` (`0.42x`, `13.54 dB`), with `dinov2_base` at `1.91x` (`0.60 dB`). This directly confirms why EP capability YAMLs declare distinct candidate menus for `mlas_cpu` vs `openvino_cpu`.)*
+
+\* **`dinov2-base` outlier note:** The `0.71 dB` `int8_dynamic` parity was verified bit-exact against float-simulated `MatMulInteger` (`357.45 dB`, `cos = 1.000000`) — it reflects inherent per-tensor activation quantization loss on DINOv2's high-magnitude outlier channels rather than an arithmetic or kernel bug. Pass `min_sqnr_db` / `min_cosine` to `resolve_ponnx()` to fall back to FP32 when strict accuracy floors apply.
+
 ### CPU / MLAS (`CPUExecutionProvider`, ORT 1.32.0)
 
 | Model | Baseline `p50` | Markat FP16 `p50` | Speedup | SQNR | Cosine | Finite | Reproduce |

@@ -37,7 +37,7 @@ Markat lifts PyTorch models (or imports existing `.onnx` models) through a pure 
 
 ## Key Capabilities
 
-- **`.ponnx` ChoiceGraph compilation:** Captures Pareto-optimal rewrite and precision candidates (`fp16`, `bf16`, weight-only `int8_qdq`) per fusion-clean choice site with shared base weights and lazy weight recipes (`candidates[0]` is always the unmodified baseline). Supports deterministic parallel per-site Rust e-graph search via `export_ponnx(..., num_workers=...)` or `MARKAT_EGRAPH_THREADS`, emitting byte-identical `.ponnx` artifacts across worker counts.
+- **`.ponnx` ChoiceGraph compilation:** Captures Pareto-optimal rewrite and precision candidates (`fp16`, `bf16`, weight-only `int8_qdq`, CPU-native `int8_dynamic`, and calibrated `int8_static_qdq`) per fusion-clean choice site driven by declarative EP capability YAMLs (`src/markat/backends/targets/*.yaml`) and optional live micro-probing (`probe_ep=True`), with shared base weights and lazy weight recipes (`w_transpose`, `w_quant_int8`, `w_quant_int8_scale`; `candidates[0]` is always the unmodified baseline). Supports deterministic parallel per-site Rust e-graph search via `export_ponnx(..., num_workers=...)` or `MARKAT_EGRAPH_THREADS`, emitting byte-identical `.ponnx` artifacts across worker counts.
 - **Direct ONNX import (`import_onnx_to_ponnx`):** Wraps pre-exported production `.onnx` graphs (such as autonomous-vehicle planners and BEV perception models) into multi-stage `.ponnx` ChoiceGraphs while isolating control-flow, QDQ, and custom-domain plugin ops into singleton chunks.
 - **Hardware-in-the-loop resolution (`resolve_ponnx`):** Screens choice groups with Stage-1 successive halving and runs Stage-2 whole-graph coordinate descent on a live runtime oracle, rejecting non-finite outputs and falling back to baseline if slower.
 - **Fault bisection & diagnostics (`markat bisect`, `markat benchmark`):** Isolates SQNR/parity regressions in $O(\log N)$ evaluations and measures ONNX Runtime latency directly.
@@ -183,16 +183,16 @@ Measured with `onnxruntime-gpu 1.32.0` + TensorRT 10 (`libnvinfer.so.10`, `trt_f
 
 ### OpenVINO EP (CPU) & MLAS (Windows Local CPU)
 
-Measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"`, activation verified on every model) comparing baseline candidate `0` (FP32) vs all-FP16 candidate `1` (no Stage-2 fallback):
+**CPU-native INT8 candidates (`1.1.0`)** measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"` verified active), comparing FP32 baseline candidate `0` against `int8_dynamic` (`DynamicQuantizeLinear + MatMulInteger`) on ORT MLAS and calibrated `int8_static_qdq` (`uint8` asymmetric activation + `int8` per-channel weight, depthwise `Conv` kept FP32) on OpenVINO EP:
 
-| Model | MLAS Base | MLAS All-FP16 | MLAS Ratio | OpenVINO Base | OpenVINO All-FP16 | OV Ratio | OV SQNR | OV Cosine | Finite |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `microsoft/swin-tiny-patch4-window7-224` | `57.029 ms` | `111.601 ms` | 0.51x | `24.515 ms` | **`21.761 ms`** | **1.13x** | 55.26 dB | 0.999999 | `True` |
-| `facebook/deit-small-patch16-224` | `37.581 ms` | `60.738 ms` | 0.62x | `68.029 ms` | **`67.059 ms`** | **1.01x** | 55.17 dB | 0.999999 | `True` |
-| `facebook/convnext-tiny-224` | `36.711 ms` | `40.895 ms` | 0.90x | `22.609 ms` | `23.035 ms` | 0.98x | 48.35 dB | 0.999993 | `True` |
-| `facebook/dinov2-base` | `252.244 ms` | `286.003 ms` | 0.88x | `107.252 ms` | `115.972 ms` | 0.92x | 59.37 dB | 1.000000 | `True` |
+| Model | MLAS Base | MLAS `int8_dynamic` | MLAS SQNR | OpenVINO Base | OpenVINO `int8_static_qdq` | OV SQNR | OV Cosine | Finite |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `facebook/convnext-tiny-224` | `35.177 ms` | **`20.975 ms` (1.68x)** | 16.58 dB | `21.040 ms` | **`9.530 ms` (2.21x)** | 17.36 dB | 0.991054 | `True` |
+| `microsoft/swin-tiny-patch4-window7-224` | `76.921 ms` | **`60.699 ms` (1.27x)** | 13.41 dB | `19.859 ms` | **`10.751 ms` (1.85x)** | 13.79 dB | 0.980671 | `True` |
+| `facebook/deit-small-patch16-224` | `38.815 ms` | `47.318 ms` (0.82x) | 18.25 dB | `65.500 ms` | **`45.162 ms` (1.45x)** | 18.37 dB | 0.992925 | `True` |
+| `facebook/dinov2-base`* | `183.856 ms` | **`171.697 ms` (1.07x)** | 0.71 dB | `516.991 ms` | **`131.569 ms` (3.93x)** | 0.57 dB | 0.533053 | `True` |
 
-*(Unconstrained all-FP16 regresses on MLAS x86 CPU, which is why `resolve_ponnx()` enforces its Stage-2 monotonicity gate `L(c*) <= L(c_base)`. Separately, on ORT `1.32.0` MLAS via `examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep cpu`, Markat measured `67.059 -> 45.960 ms` (`1.46x`, `53.26 dB`, `cos=0.999999`, `True`).)*
+*(For reference, unconstrained all-FP16 regresses on MLAS x86 CPU at `0.51x–0.90x`; on OpenVINO EP it reached `1.13x` on `swin-tiny` and `0.92x–1.01x` on the other three. \*`dinov2-base` `0.71 dB` is inherent to per-tensor activation quantization on outlier channels — verified bit-exact vs float-simulated `MatMulInteger` at `357.45 dB`; enforce `min_sqnr_db` in `resolve_ponnx()` to fall back to FP32. On ORT `1.32.0` MLAS via `examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep cpu`, Markat FP16 measured `67.059 -> 45.960 ms` (`1.46x`, `53.26 dB`, `cos=0.999999`, `True`).)*
 
 See **[`docs/model_registry.md`](docs/model_registry.md)** for the full living registry including the 22+ vision/dense-prediction matrix, NVIDIA L4, Google TPU `v5e1` (JAX/XLA), and known open gaps.
 
