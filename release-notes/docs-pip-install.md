@@ -1,0 +1,1 @@
+- Lead `README.md` and `docs/getting-started/installation.md` with `pip install markat-compiler` for PyPI installation, group source/`maturin` build steps under development, and note that `.ponnx` / e-graph compilation requires `markat._egraph_rs`.
