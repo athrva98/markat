@@ -1,0 +1,18 @@
+# Declarative legality and candidate-menu descriptor for ORT MLAS (CPU).
+# No latency priors: live probing and Stage-1/Stage-2 ChoiceGraph resolution pick winners.
+name: mlas_cpu
+ep_name: CPUExecutionProvider
+qdq_dialect: ort_dynamic_and_static
+tile_alignment: 8
+fmha_min_block_sparsity: 0.25
+allow_dynamic_quant: true
+prefer_custom_sparse_plugin: false
+unroll_fixed_scan: false
+opset_version: 19
+quant_format: qdq
+qdq_symmetry: symmetric_weight_asymmetric_act
+int8_kernels: true
+conv_dtypes: [float32]
+matmul_dtypes: [float32]
+ponnx_precision_candidates: [int8_dynamic]
+allowed_schemes: [fp32, int8_static_qdq, int8_dynamic]

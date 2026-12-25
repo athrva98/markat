@@ -1,0 +1,18 @@
+# Declarative legality and candidate-menu descriptor for TPU / XLA.
+# No latency priors: live probing and Stage-1/Stage-2 ChoiceGraph resolution pick winners.
+name: tpu_xla
+ep_name: XlaExecutionProvider
+qdq_dialect: ort_dynamic_and_static
+tile_alignment: 128
+fmha_min_block_sparsity: 0.65
+allow_dynamic_quant: false
+prefer_custom_sparse_plugin: false
+unroll_fixed_scan: true
+opset_version: 19
+quant_format: qdq
+qdq_symmetry: symmetric_per_channel
+int8_kernels: false
+conv_dtypes: [float32]
+matmul_dtypes: [float32, bfloat16]
+ponnx_precision_candidates: [bf16]
+allowed_schemes: [fp32, bf16]

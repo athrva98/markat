@@ -1,0 +1,1 @@
+- Add declarative target capability YAML descriptors (`src/markat/backends/targets/{mlas_cpu,openvino_cpu,cuda_gpu,tensorrt_gpu,tpu_xla,qnn_htp}.yaml`), `TargetBackendProfile.from_yaml()`, `ponnx_precision_candidates`, `qdq_symmetry`, convenience constructors (`mlas_cpu`, `openvino_ep_cpu`, `cuda_gpu`, `tpu_xla`), and cached live 1-op EP micro-probing (`probe_ep_capabilities`).
