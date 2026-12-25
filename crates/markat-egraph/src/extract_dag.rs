@@ -2554,6 +2554,26 @@ pub fn extract_pareto_k_with_threads(
     let mut baseline_pruned_selection: Option<Vec<Option<usize>>> = None;
 
     let schedule = pareto_scalar_schedule();
+    // Gate thread spawning so tiny tree islands avoid OS thread-spawn overhead
+    // while hard shared-DAG branch-and-bound islands exploit multi-core search.
+    let has_sharing = {
+        let mut ref_count = vec![0usize; pruned_island.num_classes];
+        for node in &pruned_island.nodes {
+            for &ch in &node.children {
+                if let Some(slot) = ref_count.get_mut(ch) {
+                    *slot += 1;
+                }
+            }
+        }
+        ref_count.iter().any(|&c| c > 1)
+    };
+    let pareto_threads = if num_threads > 1
+        && ((has_sharing && pruned_island.nodes.len() >= 64) || pruned_island.nodes.len() >= 128)
+    {
+        num_threads.min(schedule.len()).min(8)
+    } else {
+        1
+    };
     let phase_a_results = if max_expansions == 0 {
         vec![solve_scalar_pass(
             &pruned_island,
@@ -2566,7 +2586,7 @@ pub fn extract_pareto_k_with_threads(
             0,
         )]
     } else {
-        crate::parallel::par_map_indexed(&schedule, num_threads, |_idx, &(mode, weights, _)| {
+        crate::parallel::par_map_indexed(&schedule, pareto_threads, |_idx, &(mode, weights, _)| {
             solve_scalar_pass(
                 &pruned_island,
                 &normed,
@@ -2651,9 +2671,10 @@ pub fn extract_pareto_k_with_threads(
                 }
             }
         }
+        let div_threads = pareto_threads.min(div_weights.len());
         let batch_results = crate::parallel::par_map_indexed(
             &div_weights,
-            num_threads,
+            div_threads,
             |_idx, &(mode, weights)| {
                 solve_scalar_pass(
                     &pruned_island,

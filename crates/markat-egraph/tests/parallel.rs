@@ -23,11 +23,11 @@ fn meta(shape: &[i64], is_const: bool) -> ClassMeta {
     }
 }
 
-/// Build an e-graph with >= 70 candidate classes per hot op so parallel
-/// within-rule candidate-class matching (`candidates.len() >= 64`) executes.
+/// Build an e-graph with >= 1050 candidate classes per hot op so parallel
+/// within-rule candidate-class matching (`candidates.len() >= 1024`) executes.
 fn build_multi_rule_graph() -> EGraph {
     let mut eg = EGraph::new();
-    for i in 0..70 {
+    for i in 0..550 {
         let a = eg.add(
             ENode::new("leaf", vec![], vec![Attr::Str(format!("a{i}"))]),
             Some(meta(&[2, 3], false)),

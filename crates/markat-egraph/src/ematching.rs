@@ -65,7 +65,9 @@ fn collect_op_depths<'a>(pattern: &'a Pattern, depth: usize, out: &mut Vec<(&'a 
 }
 
 /// Minimum candidate class count before spawning worker threads within one rule.
-const PAR_CANDIDATE_MIN: usize = 64;
+const PAR_CANDIDATE_MIN: usize = 1024;
+/// Minimum candidates assigned per worker thread to amortize thread-spawn cost.
+const PAR_CANDIDATES_PER_THREAD: usize = 512;
 
 /// Find every `(class id, substitution)` match of `pattern` that involves at
 /// least one e-node with `epoch > since_epoch`, returning `(matches, inspected_nodes)`.
@@ -153,6 +155,8 @@ fn match_candidates_ro(
 
     let effective_threads = if num_threads > 1 && candidates.len() >= PAR_CANDIDATE_MIN {
         num_threads
+            .min(candidates.len() / PAR_CANDIDATES_PER_THREAD)
+            .max(1)
     } else {
         1
     };
