@@ -2513,4 +2513,28 @@ mod tests {
         assert!(res[6] > 0.0);
         assert!(res[7] > 0.0);
     }
+
+    #[test]
+    fn ortho_mul_price_one_inner_covers_distortion_and_default() {
+        let mut context = CostContext::new(vec![], 1.0, 1e-6, 0.5);
+        context.ortho_distortion.insert(0, 1.5);
+        let c0 = CostClass {
+            shape: Some(vec![CostDim::Int(4)]),
+            dtype_tag: Some("torch.float32".into()),
+            dtype_known: true,
+            is_const: false,
+            candidate_ops: vec![],
+            consumer_owners: 0,
+        };
+        let classes = vec![c0.clone(), c0];
+        let o_in = node("ortho_mul_in", &[0], vec![]);
+        let o_out = node("ortho_mul_out", &[1], vec![]);
+        let (v_in, s_in) = price_one_inner(&o_in, &classes, &context).expect("ortho_mul_in priced");
+        let (v_out, s_out) =
+            price_one_inner(&o_out, &classes, &context).expect("ortho_mul_out priced");
+        assert_eq!(v_in, CostVec::zero());
+        assert_eq!(v_out, CostVec::zero());
+        assert!((s_in.unwrap() - 2.0).abs() < 1e-12);
+        assert!((s_out.unwrap() - 0.5).abs() < 1e-12);
+    }
 }

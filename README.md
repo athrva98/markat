@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/athrva98/markat/actions/workflows/ci.yml"><img src="https://github.com/athrva98/markat/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://markat.readthedocs.io/en/latest/"><img src="https://readthedocs.org/projects/markat/badge/?version=latest" alt="Documentation"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20No--Claude-orange.svg" alt="License"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10+">
 </p>
 
@@ -33,7 +33,7 @@ Markat is a **compiler, not a runtime**. It lifts PyTorch models (or imports exi
 | **Measured Targets** | NVIDIA Tesla T4 (`TensorrtExecutionProvider` FP16 & `CUDAExecutionProvider`), NVIDIA L4 (`CUDAExecutionProvider`), Google TPU `v5e1` (JAX/XLA), Intel OpenVINO (`OpenVINOExecutionProvider` CPU), CPU (`CPUExecutionProvider` / MLAS) |
 | **Safety Gates** | Default-on `check_output_finite=True`, optional `min_sqnr_db` / `min_cosine` floors, Stage-2 monotonicity fallback, `O(log N)` binary-search fault bisection |
 
-**Status:** v0.5.0 (beta) — preparing `1.0.0` release.
+**Status:** v1.0.0 (stable)
 
 ## Key Capabilities
 
@@ -233,7 +233,7 @@ python -m pytest -q --cov=markat --cov-branch --cov-report=term-missing
 python scripts/policy_check.py
 ```
 
-CI enforces the 95.0% branch coverage floor (`pyproject.toml`), 95% patch coverage (`diff-cover`), policy checks (`scripts/policy_check.py`), a mandatory `## Phase 5 Review` PR-body gate, Rust `cargo fmt`/`clippy`/`test`, and `abi3` wheel builds.
+CI enforces the 95.0% branch coverage floor (`pyproject.toml`), 95% patch coverage (`diff-cover`), policy checks (`scripts/policy_check.py`), mandatory `## Docs & README Check` and `## Phase 5 Review` PR-body gates, Rust `cargo fmt`/`clippy`/`test`, and `abi3` wheel builds.
 
 ## Contributing
 
@@ -241,6 +241,6 @@ Please read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CON
 
 ## License
 
-Markat is licensed under the [Apache License, Version 2.0](LICENSE). Attribution notices are in [NOTICE](NOTICE).
+Markat is licensed under **Apache-2.0 for everyone except Anthropic, PBC / Claude** (see the **No-Claude Addendum (Version 1.0)** in [LICENSE](LICENSE); source-available, not OSI-approved). Attribution notices are in [NOTICE](NOTICE).
 
 Copyright 2026 Athrva Pandhare.
