@@ -187,12 +187,12 @@ Measured with `onnxruntime-gpu 1.32.0` + TensorRT 10 (`libnvinfer.so.10`, `trt_f
 
 | Model | MLAS Base | MLAS `int8_dynamic` | MLAS SQNR | OpenVINO Base | OpenVINO `int8_static_qdq` | OV SQNR | OV Cosine | Finite |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `facebook/convnext-tiny-224` | `35.177 ms` | **`20.975 ms` (1.68x)** | 16.58 dB | `21.040 ms` | **`9.530 ms` (2.21x)** | 17.36 dB | 0.991054 | `True` |
-| `microsoft/swin-tiny-patch4-window7-224` | `76.921 ms` | **`60.699 ms` (1.27x)** | 13.41 dB | `19.859 ms` | **`10.751 ms` (1.85x)** | 13.79 dB | 0.980671 | `True` |
-| `facebook/deit-small-patch16-224` | `38.815 ms` | `47.318 ms` (0.82x) | 18.25 dB | `65.500 ms` | **`45.162 ms` (1.45x)** | 18.37 dB | 0.992925 | `True` |
-| `facebook/dinov2-base`* | `183.856 ms` | **`171.697 ms` (1.07x)** | 0.71 dB | `516.991 ms` | **`131.569 ms` (3.93x)** | 0.57 dB | 0.533053 | `True` |
+| `facebook/convnext-tiny-224` | `40.574 ms` | **`35.817 ms` (1.13x)** | 16.87 dB | `21.040 ms` | **`9.530 ms` (2.21x)** | 17.36 dB | 0.991054 | `True` |
+| `microsoft/swin-tiny-patch4-window7-224` | `56.523 ms` | **`34.992 ms` (1.62x)** | 13.26 dB | `19.859 ms` | **`10.751 ms` (1.85x)** | 13.79 dB | 0.980671 | `True` |
+| `facebook/deit-small-patch16-224` | `32.315 ms` | `38.857 ms` (0.83x) | 17.22 dB | `65.500 ms` | **`45.162 ms` (1.45x)** | 18.37 dB | 0.992925 | `True` |
+| `facebook/dinov2-base`* | `145.951 ms` | **`76.969 ms` (1.90x)** | 0.54 dB | `516.991 ms` | **`131.569 ms` (3.93x)** | 0.57 dB | 0.533053 | `True` |
 
-*(For reference, unconstrained all-FP16 regresses on MLAS x86 CPU at `0.51x–0.90x`; on OpenVINO EP it reached `1.13x` on `swin-tiny` and `0.92x–1.01x` on the other three. \*`dinov2-base` `0.71 dB` is inherent to per-tensor activation quantization on outlier channels — verified bit-exact vs float-simulated `MatMulInteger` at `357.45 dB`; enforce `min_sqnr_db` in `resolve_ponnx()` to fall back to FP32. On ORT `1.32.0` MLAS via `examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep cpu`, Markat FP16 measured `67.059 -> 45.960 ms` (`1.46x`, `53.26 dB`, `cos=0.999999`, `True`).)*
+*(For reference, unconstrained all-FP16 regresses on MLAS x86 CPU at `0.51x–0.90x`; on OpenVINO EP it reached `1.13x` on `swin-tiny` and `0.92x–1.01x` on the other three. `int8_dynamic` enforces `qdq_safe=True` so adjacent weight pairs satisfy `|w_q[2k]|+|w_q[2k+1]| <= 128` for AVX2 `vpmaddubsw` safety. \*`dinov2-base` low SQNR is inherent to per-tensor activation quantization on outlier channels; enforce `min_sqnr_db` in `resolve_ponnx()` to fall back to FP32. On ORT `1.32.0` MLAS via `examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep cpu`, Markat FP16 measured `67.059 -> 45.960 ms` (`1.46x`, `53.26 dB`, `cos=0.999999`, `True`).)*
 
 See **[`docs/model_registry.md`](docs/model_registry.md)** for the full living registry including the 22+ vision/dense-prediction matrix, NVIDIA L4, Google TPU `v5e1` (JAX/XLA), and known open gaps.
 

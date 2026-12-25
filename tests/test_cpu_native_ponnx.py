@@ -469,3 +469,68 @@ def test_int8_static_qdq_shared_transposed_weight_unique_ssa() -> None:
     y = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x_np})[0]
     assert np.isfinite(y).all()
     assert y.shape == (2, 3, 4)
+
+
+def test_int8_dynamic_vpmaddubsw_pair_bound_and_screener_attrs() -> None:
+    """int8_dynamic must enforce |w_q[2k]|+|w_q[2k+1]| <= 128 for AVX2 vpmaddubsw safety."""
+    from onnx import numpy_helper
+    from markat.ponnx.exporter import _build_whole_site_int8_dynamic_candidate
+    from markat.resolve.screener import _recipe_to_enode_and_inputs
+
+    # Same-sign worst-case weights: without qdq_safe=True, adjacent pairs hit 127+127=254.
+    torch.manual_seed(0)
+    model = _TransformerMLP(dim=64).eval()
+    with torch.no_grad():
+        model.fc1.weight.fill_(1.0)
+        model.fc2.weight.fill_(1.0)
+    x = torch.randn(2, 8, 64)
+    pm, _ = export_ponnx(
+        model,
+        (x,),
+        target_profile=TargetBackendProfile.mlas_cpu(),
+        enable_precision_choices=True,
+    )
+    _, last_c = _site_group_last_choices(pm)
+    m_dyn, _ = materialize_onnx(pm, last_c)
+    inits = {i.name: numpy_helper.to_array(i) for i in m_dyn.graph.initializer}
+    mmi_nodes = [n for n in m_dyn.graph.node if n.op_type == "MatMulInteger"]
+    assert mmi_nodes
+    for node in mmi_nodes:
+        w_q = inits[node.input[1]].astype(np.int32)
+        pair_sum = np.abs(w_q[0::2, :]) + np.abs(w_q[1::2, :])
+        assert int(pair_sum.max()) <= 128
+
+    # Verify Stage-1 screener forwards w_transpose and w_quant_int8/scale recipe attrs.
+    w_t = torch.randn(4, 4)
+    en_t, _ = _recipe_to_enode_and_inputs(
+        WeightRecipe(op="w_transpose", inputs=("w",), params={"perm": [1, 0]}), [w_t]
+    )
+    assert en_t.attrs == ((1, 0),)
+    en_t_default, _ = _recipe_to_enode_and_inputs(
+        WeightRecipe(op="w_transpose", inputs=("w",)), [w_t]
+    )
+    assert en_t_default.attrs == ()
+    en_q, _ = _recipe_to_enode_and_inputs(
+        WeightRecipe(op="w_quant_int8", inputs=("w",), params={"axis": 1, "qdq_safe": True}), [w_t]
+    )
+    assert en_q.attrs == (1, True)
+    en_s, _ = _recipe_to_enode_and_inputs(
+        WeightRecipe(op="w_quant_int8_scale", inputs=("w",), params={"axis": 0, "qdq_safe": False}), [w_t]
+    )
+    assert en_s.attrs == (0, False)
+
+    # Guard also holds on direct builder invocation.
+    from onnx import TensorProto, helper
+
+    g_mm = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "mm_adv",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 8])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 8])],
+    )
+    sr: dict[str, WeightRecipe] = {}
+    cand = _build_whole_site_int8_dynamic_candidate(
+        g_mm, base_weights={"w": torch.ones(8, 8)}, recipe_table={}, site_recipes=sr, site_id="s0", cand_idx=1
+    )
+    assert cand is not None
+    assert all(r.params["qdq_safe"] is True for r in sr.values() if r.op in ("w_quant_int8", "w_quant_int8_scale"))

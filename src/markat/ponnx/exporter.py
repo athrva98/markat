@@ -2344,7 +2344,7 @@ def _build_whole_site_int8_dynamic_candidate(
 
         w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_q_{idx}"
         w_s_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_s_{idx}"
-        params = {"axis": 1, "qdq_safe": False}
+        params = {"axis": 1, "qdq_safe": True}
         q_recipe = WeightRecipe(op="w_quant_int8", inputs=(src_w,), params=params)
         s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(src_w,), params=params)
         recipe_table[w_q_name] = q_recipe
