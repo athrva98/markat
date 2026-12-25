@@ -2446,6 +2446,7 @@ def _build_whole_site_int8_static_qdq_candidate(
     }
 
     dq_cache: dict[tuple[str, int], str] = {}
+    t_cache: dict[tuple[str, tuple[int, ...]], str] = {}
     act_qdq_cache: dict[str, str] = {}
     dq_nodes: list[NodeProto] = []
     body_nodes: list[NodeProto] = []
@@ -2565,16 +2566,22 @@ def _build_whole_site_int8_static_qdq_candidate(
                         )
                         dq_cache[key] = dq_out_name
                     if trans_entry is not None:
-                        t_out_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_t"
-                        dq_nodes.append(
-                            helper.make_node(
-                                "Transpose",
-                                inputs=[dq_out_name],
-                                outputs=[t_out_name],
-                                name=f"{site_id}_c{cand_idx}_w{idx}_sqdq_transpose",
-                                perm=trans_entry[1],
+                        t_perm = tuple(trans_entry[1])
+                        t_key = (dq_out_name, t_perm)
+                        t_out_name = t_cache.get(t_key)
+                        if t_out_name is None:
+                            t_idx = len(t_cache)
+                            t_out_name = f"{site_id}_c{cand_idx}_w{t_idx}_sqdq_t"
+                            dq_nodes.append(
+                                helper.make_node(
+                                    "Transpose",
+                                    inputs=[dq_out_name],
+                                    outputs=[t_out_name],
+                                    name=f"{site_id}_c{cand_idx}_w{t_idx}_sqdq_transpose",
+                                    perm=trans_entry[1],
+                                )
                             )
-                        )
+                            t_cache[t_key] = t_out_name
                         cloned.input[1] = t_out_name
                     else:
                         cloned.input[1] = dq_out_name

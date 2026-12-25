@@ -414,3 +414,58 @@ def test_int8_static_qdq_symmetry_dialects() -> None:
         ]
         assert w_dq_zps
         assert all(zp.dtype == np.int8 and zp.ndim == 1 for zp in w_dq_zps)
+
+
+def test_int8_static_qdq_shared_transposed_weight_unique_ssa() -> None:
+    """Shared weight feeding two Transpose(w, [1, 0]) -> MatMul nodes must reuse one DQ+Transpose with unique SSA outputs."""
+    from onnx import TensorProto, checker, helper
+
+    g_shared = helper.make_graph(
+        [
+            helper.make_node("Transpose", ["w"], ["wt1"], perm=[1, 0]),
+            helper.make_node("MatMul", ["x", "wt1"], ["y1"]),
+            helper.make_node("Transpose", ["w"], ["wt2"], perm=[1, 0]),
+            helper.make_node("MatMul", ["x", "wt2"], ["y2"]),
+            helper.make_node("Add", ["y1", "y2"], ["out"]),
+        ],
+        "shared_w_trans",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3, 4])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [2, 3, 4])],
+    )
+    w = torch.randn(4, 4)
+    recipe_table: dict[str, WeightRecipe] = {}
+    site_recipes: dict[str, WeightRecipe] = {}
+    cand = _build_whole_site_int8_static_qdq_candidate(
+        g_shared,
+        base_weights={"w": w},
+        recipe_table=recipe_table,
+        site_recipes=site_recipes,
+        site_id="s0",
+        cand_idx=1,
+        act_input_names=("x",),
+        act_ranges={"x": (-2.0, 2.0)},
+    )
+    assert cand is not None
+    all_outputs = [o for n in cand.node for o in n.output if o]
+    assert len(all_outputs) == len(set(all_outputs))
+    t_nodes = [n for n in cand.node if n.op_type == "Transpose" and n.name.endswith("_sqdq_transpose")]
+    assert len(t_nodes) == 1
+    assert len({n.name for n in cand.node if n.name}) == len([n.name for n in cand.node if n.name])
+
+    # Materialize recipes and validate full ONNX graph + ORT execution.
+    ev = WeightRecipeEvaluator({"w": w})
+    from onnx import numpy_helper
+
+    cand.initializer.append(numpy_helper.from_array(w.numpy(), name="w"))
+    for r_name, recipe in site_recipes.items():
+        val = ev.evaluate_node(
+            ENode(recipe.op, tuple(range(len(recipe.inputs))), (int(recipe.params.get("axis", 0)), bool(recipe.params.get("qdq_safe", True)))),
+            lambda i, _r=recipe: w if _r.inputs[i] == "w" else None,
+        )
+        cand.initializer.append(numpy_helper.from_array(val.numpy(), name=r_name))
+    model = helper.make_model(cand, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    checker.check_model(model)
+    x_np = np.random.default_rng(0).standard_normal((2, 3, 4), dtype=np.float32)
+    y = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x_np})[0]
+    assert np.isfinite(y).all()
+    assert y.shape == (2, 3, 4)
