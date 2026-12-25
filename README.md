@@ -48,6 +48,20 @@ Markat is a **compiler, not a runtime**. It lifts PyTorch models (or imports exi
 **Requirements:** Python 3.10+, PyTorch 2.4+, ONNX 1.16+, and ONNX Runtime 1.18+.
 
 ```shell
+pip install markat-compiler
+```
+
+PyPI publishes prebuilt `abi3` wheels bundling the compiled Rust e-graph extension (`markat._egraph_rs`) for `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, and `macos-arm64`. Verify the install:
+
+```shell
+python -c "import markat; from markat.egraph._rs_bridge import rust_extension_available; print(markat.__version__, rust_extension_available())"
+```
+
+### Install from Source (Development)
+
+For development or older Linux distributions without matching prebuilt wheels (e.g., Jetson Orin / Thor on glibc 2.35):
+
+```shell
 git clone https://github.com/athrva98/markat.git
 cd markat
 python -m venv .venv
@@ -60,9 +74,7 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-### Rust E-Graph Extension
-
-The e-graph saturation, rewrite rules, cost model, and Pareto-K DAG extraction engine live in the compiled Rust extension (`markat._egraph_rs`). Build it in place with `maturin` (`abi3`, Python 3.10+):
+The e-graph saturation, rewrite rules, cost model, and Pareto-K DAG extraction engine live in the compiled Rust extension (`markat._egraph_rs`). When installing from source, build it in place with `maturin` (`abi3`, Python 3.10+):
 
 ```shell
 pip install maturin
