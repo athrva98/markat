@@ -573,6 +573,16 @@ impl EGraph {
         self.uf.find(id)
     }
 
+    /// Resolve an e-class identifier to its representative without mutation.
+    pub fn find_ro(&self, id: usize) -> usize {
+        self.uf.find_ro(id)
+    }
+
+    /// Fully compress union-find parent pointers before a read-only parallel phase.
+    pub fn compress_uf(&mut self) {
+        self.uf.compress_all();
+    }
+
     /// Borrow a live class, or `None` when the identifier was merged away.
     pub fn class(&self, id: usize) -> Option<&EClass> {
         self.classes.get(id).and_then(Option::as_ref)
@@ -1239,6 +1249,17 @@ impl EGraph {
         roots
     }
 
+    /// Read-only live representative class identifiers, ascending.
+    pub fn root_ids_ro(&self) -> Vec<usize> {
+        let mut roots = Vec::new();
+        for index in 0..self.classes.len() {
+            if self.classes[index].is_some() && self.uf.find_ro(index) == index {
+                roots.push(index);
+            }
+        }
+        roots
+    }
+
     /// Class ids that contain at least one e-node with `op`, ascending.
     ///
     /// The index may retain merged-away identifiers; callers must check that a
@@ -1285,6 +1306,9 @@ mod tests {
 
     #[test]
     fn eager_simplify_flags_and_num_ids_and_protected_patterns() {
+        fn assert_sync<T: Sync>() {}
+        assert_sync::<EGraph>();
+
         let mut eg = EGraph::new().with_eager_simplify(true);
         assert!(eg.eager_simplify);
         eg.set_eager_simplify(false);
@@ -1295,5 +1319,19 @@ mod tests {
         let b = eg.add(ENode::new("leaf", vec![], vec![]), None);
         assert_eq!(a, b);
         assert!(eg.num_ids() >= 1);
+
+        let c = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("c".into())]),
+            None,
+        );
+        let d = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("d".into())]),
+            None,
+        );
+        let merged = eg.merge(c, d);
+        eg.compress_uf();
+        assert_eq!(eg.find_ro(c), merged);
+        assert_eq!(eg.find_ro(d), merged);
+        assert_eq!(eg.root_ids_ro(), eg.root_ids());
     }
 }

@@ -34,8 +34,9 @@
 //! one-shot runs agree under pressure too.
 
 use crate::egraph::EGraph;
-use crate::ematching::{ematch_delta, Subst};
+use crate::ematching::{ematch_delta_with_threads, Subst};
 use crate::fastmap::FastMap;
+use crate::parallel::resolve_num_threads;
 use crate::rules::{apply_rule, pattern_for};
 use crate::scheduler::{self, RuleClass};
 
@@ -43,8 +44,20 @@ type PendingMerges = Vec<(usize, usize, String)>;
 
 /// Collect the merges one saturation iteration would perform.
 pub fn pending_merges(eg: &mut EGraph, names: &[String], node_limit: usize) -> PendingMerges {
+    pending_merges_with_threads(eg, names, node_limit, resolve_num_threads(None))
+}
+
+/// Collect the merges one saturation iteration would perform using up to
+/// `num_threads` worker threads for within-rule parallel candidate-class
+/// e-matching (preserving exact intra-iteration rule semantics).
+pub fn pending_merges_with_threads(
+    eg: &mut EGraph,
+    names: &[String],
+    node_limit: usize,
+    num_threads: usize,
+) -> PendingMerges {
     if !scheduler::is_pressured(eg.num_nodes(), node_limit) {
-        return pending_merges_delta(eg, names, node_limit);
+        return pending_merges_delta_with_threads(eg, names, node_limit, num_threads);
     }
     eg.scheduler.begin_iteration();
     let match_epoch = eg.advance_epoch();
@@ -55,7 +68,8 @@ pub fn pending_merges(eg: &mut EGraph, names: &[String], node_limit: usize) -> P
             continue;
         };
         let since_epoch = eg.rule_last_epoch(name);
-        let (matches, _inspected) = ematch_delta(eg, &pattern, since_epoch);
+        let (matches, _inspected) =
+            ematch_delta_with_threads(eg, &pattern, since_epoch, num_threads);
         let fully_processed = if scheduler::classify_rule(name) == RuleClass::Expansive {
             collect_scheduled_expansive(eg, name, matches, node_limit, &mut pending)
         } else {
@@ -71,11 +85,16 @@ pub fn pending_merges(eg: &mut EGraph, names: &[String], node_limit: usize) -> P
     pending
 }
 
-/// Semi-naive delta collection in caller order (MKT-1384): each rule scans
-/// only matches involving classes changed since its last completed scan; a
-/// rule interrupted by the node budget keeps its epoch so the unscanned
-/// remainder is revisited next iteration.
-fn pending_merges_delta(eg: &mut EGraph, names: &[String], node_limit: usize) -> PendingMerges {
+/// Semi-naive delta collection in caller order (MKT-1384): each rule matches
+/// its candidate classes in parallel when large enough, then applies matches
+/// sequentially in exact caller order so intra-iteration semantics and rule
+/// order stay bit-for-bit identical across thread counts.
+fn pending_merges_delta_with_threads(
+    eg: &mut EGraph,
+    names: &[String],
+    node_limit: usize,
+    num_threads: usize,
+) -> PendingMerges {
     let match_epoch = eg.advance_epoch();
     let mut pending: Vec<(usize, usize, usize)> = Vec::new();
     for (rule_idx, name) in names.iter().enumerate() {
@@ -83,7 +102,8 @@ fn pending_merges_delta(eg: &mut EGraph, names: &[String], node_limit: usize) ->
             continue;
         };
         let since_epoch = eg.rule_last_epoch(name);
-        let (matches, _inspected) = ematch_delta(eg, &pattern, since_epoch);
+        let (matches, _inspected) =
+            ematch_delta_with_threads(eg, &pattern, since_epoch, num_threads);
         let mut hit_limit = false;
         for (cid, subst) in matches {
             let Some(new_cid) = apply_rule(eg, name, cid, &subst) else {
@@ -239,6 +259,7 @@ fn saturate_phase(
     names: &[String],
     max_iterations: usize,
     node_limit: usize,
+    num_threads: usize,
 ) -> (Vec<String>, usize) {
     let mut triggered: Vec<String> = Vec::new();
     let mut iterations = 0usize;
@@ -247,7 +268,7 @@ fn saturate_phase(
             break;
         }
         iterations += 1;
-        let pending = pending_merges(eg, names, node_limit);
+        let pending = pending_merges_with_threads(eg, names, node_limit, num_threads);
         if pending.is_empty() {
             break;
         }
@@ -290,7 +311,25 @@ pub fn saturate(
     max_iterations: usize,
     node_limit: usize,
 ) -> Vec<String> {
-    saturate_phase(eg, names, max_iterations, node_limit).0
+    saturate_with_threads(
+        eg,
+        names,
+        max_iterations,
+        node_limit,
+        resolve_num_threads(None),
+    )
+}
+
+/// Run equality saturation using up to `num_threads` worker threads for
+/// read-only rule e-matching.
+pub fn saturate_with_threads(
+    eg: &mut EGraph,
+    names: &[String],
+    max_iterations: usize,
+    node_limit: usize,
+    num_threads: usize,
+) -> Vec<String> {
+    saturate_phase(eg, names, max_iterations, node_limit, num_threads).0
 }
 
 /// Run two-phase stratified equality saturation with isolated tier budgets (MKT-1802).
@@ -306,21 +345,60 @@ pub fn saturate_stratified_report(
     tier2_max_iterations: usize,
     tier2_node_limit: usize,
 ) -> StratifiedReport {
+    saturate_stratified_report_with_threads(
+        eg,
+        names,
+        tier1_max_iterations,
+        tier1_node_limit,
+        tier2_max_iterations,
+        tier2_node_limit,
+        resolve_num_threads(None),
+    )
+}
+
+/// Run two-phase stratified equality saturation using up to `num_threads`
+/// worker threads for read-only rule e-matching.
+pub fn saturate_stratified_report_with_threads(
+    eg: &mut EGraph,
+    names: &[String],
+    tier1_max_iterations: usize,
+    tier1_node_limit: usize,
+    tier2_max_iterations: usize,
+    tier2_node_limit: usize,
+    num_threads: usize,
+) -> StratifiedReport {
     let (tier1_names, tier2_names) = scheduler::partition_rules_by_tier(names);
     let (mut tier1_triggered, mut tier1_iterations) = if tier1_names.is_empty() {
         (Vec::new(), 0)
     } else {
-        saturate_phase(eg, &tier1_names, tier1_max_iterations, tier1_node_limit)
+        saturate_phase(
+            eg,
+            &tier1_names,
+            tier1_max_iterations,
+            tier1_node_limit,
+            num_threads,
+        )
     };
     let tier1_nodes = eg.num_nodes();
     let (tier2_triggered, tier2_iterations) = if tier2_names.is_empty() {
         (Vec::new(), 0)
     } else {
-        saturate_phase(eg, &tier2_names, tier2_max_iterations, tier2_node_limit)
+        saturate_phase(
+            eg,
+            &tier2_names,
+            tier2_max_iterations,
+            tier2_node_limit,
+            num_threads,
+        )
     };
     if !tier2_triggered.is_empty() && !tier1_names.is_empty() {
-        let (post_t1_triggered, post_t1_iterations) =
-            saturate_phase(eg, &tier1_names, tier1_max_iterations, tier1_node_limit);
+        let (post_t1_triggered, post_t1_iterations) = saturate_phase(
+            eg,
+            &tier1_names,
+            tier1_max_iterations,
+            tier1_node_limit,
+            num_threads,
+        );
         tier1_iterations += post_t1_iterations;
         for rule in post_t1_triggered {
             if !tier1_triggered.contains(&rule) {
@@ -355,13 +433,36 @@ pub fn saturate_stratified(
     tier2_max_iterations: usize,
     tier2_node_limit: usize,
 ) -> Vec<String> {
-    saturate_stratified_report(
+    saturate_stratified_with_threads(
         eg,
         names,
         tier1_max_iterations,
         tier1_node_limit,
         tier2_max_iterations,
         tier2_node_limit,
+        resolve_num_threads(None),
+    )
+}
+
+/// Run two-phase stratified equality saturation using up to `num_threads`
+/// worker threads for read-only rule e-matching.
+pub fn saturate_stratified_with_threads(
+    eg: &mut EGraph,
+    names: &[String],
+    tier1_max_iterations: usize,
+    tier1_node_limit: usize,
+    tier2_max_iterations: usize,
+    tier2_node_limit: usize,
+    num_threads: usize,
+) -> Vec<String> {
+    saturate_stratified_report_with_threads(
+        eg,
+        names,
+        tier1_max_iterations,
+        tier1_node_limit,
+        tier2_max_iterations,
+        tier2_node_limit,
+        num_threads,
     )
     .triggered
 }
@@ -372,10 +473,21 @@ pub fn saturate_stratified(
 /// when the loop would stop (budget exhausted, nothing pending, or every
 /// pending pair was already equivalent).
 pub fn saturate_step(eg: &mut EGraph, names: &[String], node_limit: usize) -> Option<Vec<String>> {
+    saturate_step_with_threads(eg, names, node_limit, resolve_num_threads(None))
+}
+
+/// Execute exactly one saturation iteration using up to `num_threads` worker
+/// threads for read-only rule e-matching.
+pub fn saturate_step_with_threads(
+    eg: &mut EGraph,
+    names: &[String],
+    node_limit: usize,
+    num_threads: usize,
+) -> Option<Vec<String>> {
     if eg.num_nodes() >= node_limit {
         return None;
     }
-    let pending = pending_merges(eg, names, node_limit);
+    let pending = pending_merges_with_threads(eg, names, node_limit, num_threads);
     if pending.is_empty() {
         return None;
     }

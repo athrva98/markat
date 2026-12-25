@@ -54,6 +54,7 @@ pub mod ematching;
 pub mod extract_dag;
 pub mod fastmap;
 pub mod lazy_weights;
+pub mod parallel;
 pub mod rules;
 pub mod saturation;
 pub mod scheduler;
@@ -78,7 +79,6 @@ mod python_api {
         HORIZONTAL_FUSION_RULE_NAMES, IDIOM_STRUCTURED_RULE_NAMES, MULTISTREAM_ZIPPER_RULE_NAMES,
         RULE_NAMES, SDPA_HEAD_RULE_NAMES, UNIFIED_PORTED_RULE_NAMES,
     };
-    use crate::saturation::{saturate, saturate_step, saturate_stratified};
 
     /// Python-facing class metadata tuple: `(shape, dtype, is_const,
     /// scalar_val, bounds_max, bounds_min_nonzero, bounds_has_zero,
@@ -504,32 +504,53 @@ mod python_api {
         }
 
         /// Run the native saturation loop over the named rules.
-        #[pyo3(signature = (names, max_iterations=16, node_limit=25_000))]
+        #[pyo3(signature = (names, max_iterations=16, node_limit=25_000, num_threads=None))]
         fn saturate(
             &mut self,
             py: Python<'_>,
             names: Vec<String>,
             max_iterations: usize,
             node_limit: usize,
+            num_threads: Option<usize>,
         ) -> Vec<String> {
             // The saturation loop never calls back into Python, so release the
             // GIL for its whole duration; a 100k-node run must not block other
             // Python threads.
-            py.allow_threads(|| saturate(&mut self.inner, &names, max_iterations, node_limit))
+            let threads = crate::parallel::resolve_num_threads(num_threads);
+            py.allow_threads(|| {
+                crate::saturation::saturate_with_threads(
+                    &mut self.inner,
+                    &names,
+                    max_iterations,
+                    node_limit,
+                    threads,
+                )
+            })
         }
 
         /// Run exactly one native saturation iteration.
+        #[pyo3(signature = (names, node_limit, num_threads=None))]
         fn saturate_step(
             &mut self,
             py: Python<'_>,
             names: Vec<String>,
             node_limit: usize,
+            num_threads: Option<usize>,
         ) -> Option<Vec<String>> {
-            py.allow_threads(|| saturate_step(&mut self.inner, &names, node_limit))
+            let threads = crate::parallel::resolve_num_threads(num_threads);
+            py.allow_threads(|| {
+                crate::saturation::saturate_step_with_threads(
+                    &mut self.inner,
+                    &names,
+                    node_limit,
+                    threads,
+                )
+            })
         }
 
         /// Run two-phase stratified saturation with isolated tier budgets (MKT-1802).
-        #[pyo3(signature = (names, tier1_max_iterations=16, tier1_node_limit=25_000, tier2_max_iterations=16, tier2_node_limit=25_000))]
+        #[pyo3(signature = (names, tier1_max_iterations=16, tier1_node_limit=25_000, tier2_max_iterations=16, tier2_node_limit=25_000, num_threads=None))]
+        #[allow(clippy::too_many_arguments)]
         fn saturate_stratified(
             &mut self,
             py: Python<'_>,
@@ -538,15 +559,18 @@ mod python_api {
             tier1_node_limit: usize,
             tier2_max_iterations: usize,
             tier2_node_limit: usize,
+            num_threads: Option<usize>,
         ) -> Vec<String> {
+            let threads = crate::parallel::resolve_num_threads(num_threads);
             py.allow_threads(|| {
-                saturate_stratified(
+                crate::saturation::saturate_stratified_with_threads(
                     &mut self.inner,
                     &names,
                     tier1_max_iterations,
                     tier1_node_limit,
                     tier2_max_iterations,
                     tier2_node_limit,
+                    threads,
                 )
             })
         }
@@ -1537,7 +1561,7 @@ mod python_api {
 
     /// Extract up to `max_k` Pareto-undominated acyclic DAGs under 5-axis CostVec (MKT-1808, MKT-1809).
     #[pyfunction]
-    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_k, max_expansions, class_bytes=None, baseline_selection=None, node_ops=None))]
+    #[pyo3(signature = (num_classes, node_classes, node_costs, node_children, node_refs, roots, max_k, max_expansions, class_bytes=None, baseline_selection=None, node_ops=None, num_threads=None))]
     #[allow(clippy::too_many_arguments)]
     fn extract_pareto_k(
         py: Python<'_>,
@@ -1552,6 +1576,7 @@ mod python_api {
         class_bytes: Option<Vec<f64>>,
         baseline_selection: Option<Vec<Option<usize>>>,
         node_ops: Option<&Bound<'_, PyAny>>,
+        num_threads: Option<usize>,
     ) -> PyResult<Vec<PyParetoCandidate>> {
         let count = node_classes.len();
         if node_costs.len() != count {
@@ -1585,14 +1610,16 @@ mod python_api {
                 },
             )
             .collect();
+        let threads = crate::parallel::resolve_num_threads(num_threads);
         let frontier = py.allow_threads(move || {
-            crate::extract_dag::extract_pareto_k(
+            crate::extract_dag::extract_pareto_k_with_threads(
                 &island,
                 &cost_vecs,
                 max_k,
                 max_expansions,
                 baseline_selection.as_deref(),
                 decoded_ops.as_deref(),
+                threads,
             )
         });
         Ok(frontier
@@ -1614,6 +1641,12 @@ mod python_api {
             .collect())
     }
 
+    /// Return the default worker thread count for parallel Rust e-graph phases.
+    #[pyfunction]
+    fn default_num_threads() -> usize {
+        crate::parallel::resolve_num_threads(None)
+    }
+
     /// Python extension module entry point.
     #[pymodule]
     fn _egraph_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1624,6 +1657,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(canonical_dag_hash, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes, module)?)?;
         module.add_function(wrap_pyfunction!(price_enodes_vec, module)?)?;
+        module.add_function(wrap_pyfunction!(default_num_threads, module)?)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
         Ok(())
     }
@@ -1977,11 +2011,12 @@ mod python_api {
                 let sdpa_names = RustEGraph::sdpa_head_rule_names();
                 assert!(!sdpa_names.is_empty());
 
-                let step_fired = eg.saturate_step(py, vec!["double_neg".to_string()], 1000);
+                let step_fired = eg.saturate_step(py, vec!["double_neg".to_string()], 1000, None);
                 assert_eq!(step_fired, Some(vec!["double_neg".to_string()]));
                 assert_eq!(eg.find(dneg).unwrap(), eg.find(x).unwrap());
 
-                let fired = eg.saturate(py, vec!["redundant_contiguous".to_string()], 4, 1000);
+                let fired =
+                    eg.saturate(py, vec!["redundant_contiguous".to_string()], 4, 1000, None);
                 assert_eq!(fired, vec!["redundant_contiguous".to_string()]);
                 assert_eq!(eg.find(contig).unwrap(), eg.find(x).unwrap());
 
@@ -2068,6 +2103,7 @@ mod python_api {
                     1000,
                     4,
                     1000,
+                    None,
                 );
                 assert_eq!(strat_fired, vec!["double_neg".to_string()]);
                 assert_eq!(strat_eg.find(sdneg).unwrap(), strat_eg.find(sx).unwrap());
@@ -2496,7 +2532,7 @@ mod python_api {
                         None,
                     )
                     .unwrap();
-                eg.saturate(py, vec!["double_neg".to_string()], 4, 1000);
+                eg.saturate(py, vec!["double_neg".to_string()], 4, 1000, None);
 
                 // Invalid root raises ValueError.
                 assert!(eg

@@ -2410,19 +2410,8 @@ fn try_insert_pareto_candidate(
 }
 
 /// Extract up to `max_k` structurally distinct, Pareto-undominated acyclic
-/// DAGs under 5-axis [`crate::cost::CostVec`] within `max_expansions`
+/// DAGs under 5-axis [`crate::cost::CostVec`] using the default thread count
 /// (MKT-1808, MKT-1809).
-///
-/// 1. When `baseline_selection` is provided, unconditionally pins it as
-///    `candidates[0]` even if later candidates strictly dominate it on all 5
-///    proxy axes.
-/// 2. Prunes strictly dominated candidate e-nodes within each e-class (same
-///    child signature and `CostVec::dominates`).
-/// 3. Runs deterministic corner-weight and Chebyshev scalarizations over
-///    normalized 5-axis `CostVec`, followed by exclusion-penalized passes on
-///    already-selected non-baseline choice nodes.
-/// 4. Deduplicates candidates by [`canonical_dag_hash`] before enforcing
-///    `max_k`, so `1..K-1` hold genuinely distinct alternatives.
 pub fn extract_pareto_k(
     island: &Island,
     node_costs: &[crate::cost::CostVec],
@@ -2430,6 +2419,80 @@ pub fn extract_pareto_k(
     max_expansions: usize,
     baseline_selection: Option<&[Option<usize>]>,
     node_ops: Option<&[(String, Vec<crate::egraph::Attr>)]>,
+) -> Vec<ParetoCandidate> {
+    extract_pareto_k_with_threads(
+        island,
+        node_costs,
+        max_k,
+        max_expansions,
+        baseline_selection,
+        node_ops,
+        crate::parallel::resolve_num_threads(None),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_scalar_pass(
+    pruned_island: &Island,
+    normed: &[[f64; 5]],
+    is_choice_class: &[bool],
+    kept_orig_indices: &[usize],
+    mode: ScalarMode,
+    weights: [f64; 5],
+    penalties: Option<&[usize]>,
+    pass_budget: usize,
+) -> (Vec<Option<usize>>, Vec<Option<usize>>, bool, usize) {
+    let mut weighted_island = pruned_island.clone();
+    for (p, node) in weighted_island.nodes.iter_mut().enumerate() {
+        let row = &normed[p];
+        let sum_norm: f64 = row.iter().sum();
+        let base = match mode {
+            ScalarMode::WeightedSum => row
+                .iter()
+                .zip(weights.iter())
+                .map(|(&r, &w)| r * w)
+                .sum::<f64>(),
+            ScalarMode::Chebyshev => {
+                let max_term = row
+                    .iter()
+                    .zip(weights.iter())
+                    .map(|(&r, &w)| r * w)
+                    .fold(0.0_f64, f64::max);
+                max_term + 1e-4 * sum_norm
+            }
+        };
+        let penalty = match penalties {
+            Some(counts) if is_choice_class[node.class] && counts[p] > 0 => {
+                0.5 * (counts[p] as f64)
+            }
+            _ => 0.0,
+        };
+        node.cost = (base + penalty).max(0.0);
+    }
+    let sol = solve_island(&weighted_island, MAX_EXACT_NODES, pass_budget);
+    let orig_selection: Vec<Option<usize>> = sol
+        .selection
+        .iter()
+        .map(|opt| opt.map(|p| kept_orig_indices[p]))
+        .collect();
+    (sol.selection, orig_selection, sol.exact, sol.expansions)
+}
+
+/// Parallel portfolio variant of [`extract_pareto_k`] using up to `num_threads`
+/// scoped threads.
+///
+/// Each scalarization direction receives an independent deterministic
+/// `max_expansions` budget so later Chebyshev / non-convex directions are never
+/// starved by earlier passes, and results are folded in exact canonical
+/// schedule order so `1T` and `NT` produce bit-for-bit identical frontiers.
+pub fn extract_pareto_k_with_threads(
+    island: &Island,
+    node_costs: &[crate::cost::CostVec],
+    max_k: usize,
+    max_expansions: usize,
+    baseline_selection: Option<&[Option<usize>]>,
+    node_ops: Option<&[(String, Vec<crate::egraph::Attr>)]>,
+    num_threads: usize,
 ) -> Vec<ParetoCandidate> {
     assert_eq!(
         node_costs.len(),
@@ -2489,61 +2552,38 @@ pub fn extract_pareto_k(
 
     let mut non_baseline_penalties = vec![0usize; pruned_island.nodes.len()];
     let mut baseline_pruned_selection: Option<Vec<Option<usize>>> = None;
-    let mut remaining_expansions = max_expansions;
-    let mut ran_baseline = false;
 
-    let run_pass = |mode: ScalarMode,
-                    weights: [f64; 5],
-                    penalties: Option<&[usize]>,
-                    remaining: &mut usize|
-     -> (Vec<Option<usize>>, Vec<Option<usize>>, bool, usize) {
-        let mut weighted_island = pruned_island.clone();
-        for (p, node) in weighted_island.nodes.iter_mut().enumerate() {
-            let row = &normed[p];
-            let sum_norm: f64 = row.iter().sum();
-            let base = match mode {
-                ScalarMode::WeightedSum => row
-                    .iter()
-                    .zip(weights.iter())
-                    .map(|(&r, &w)| r * w)
-                    .sum::<f64>(),
-                ScalarMode::Chebyshev => {
-                    let max_term = row
-                        .iter()
-                        .zip(weights.iter())
-                        .map(|(&r, &w)| r * w)
-                        .fold(0.0_f64, f64::max);
-                    max_term + 1e-4 * sum_norm
-                }
-            };
-            let penalty = match penalties {
-                Some(counts) if is_choice_class[node.class] && counts[p] > 0 => {
-                    0.5 * (counts[p] as f64)
-                }
-                _ => 0.0,
-            };
-            node.cost = (base + penalty).max(0.0);
-        }
-        let sol = solve_island(&weighted_island, MAX_EXACT_NODES, *remaining);
-        *remaining = remaining.saturating_sub(sol.expansions);
-        let orig_selection: Vec<Option<usize>> = sol
-            .selection
-            .iter()
-            .map(|opt| opt.map(|p| kept_orig_indices[p]))
-            .collect();
-        (sol.selection, orig_selection, sol.exact, sol.expansions)
+    let schedule = pareto_scalar_schedule();
+    let phase_a_results = if max_expansions == 0 {
+        vec![solve_scalar_pass(
+            &pruned_island,
+            &normed,
+            &is_choice_class,
+            &kept_orig_indices,
+            schedule[0].0,
+            schedule[0].1,
+            None,
+            0,
+        )]
+    } else {
+        crate::parallel::par_map_indexed(&schedule, num_threads, |_idx, &(mode, weights, _)| {
+            solve_scalar_pass(
+                &pruned_island,
+                &normed,
+                &is_choice_class,
+                &kept_orig_indices,
+                mode,
+                weights,
+                None,
+                max_expansions,
+            )
+        })
     };
 
-    for (mode, weights, _) in pareto_scalar_schedule() {
+    for (pruned_sel, orig_sel, exact, expansions) in phase_a_results {
         if frontier.len() >= max_k {
             break;
         }
-        if ran_baseline && remaining_expansions == 0 {
-            break;
-        }
-        let (pruned_sel, orig_sel, exact, expansions) =
-            run_pass(mode, weights, None, &mut remaining_expansions);
-        ran_baseline = true;
         if baseline_pruned_selection.is_none() {
             baseline_pruned_selection = Some(pruned_sel.clone());
         } else {
@@ -2580,7 +2620,8 @@ pub fn extract_pareto_k(
         );
     }
 
-    // Exclusion-penalized diversification passes on choice-class nodes.
+    // Exclusion-penalized diversification passes on choice-class nodes,
+    // executed in deterministic parallel batches over the 6 directions.
     let div_weights: [(ScalarMode, [f64; 5]); 6] = [
         (ScalarMode::Chebyshev, [0.2; 5]),
         (ScalarMode::Chebyshev, [1.0, 1e-4, 1e-4, 1e-4, 1e-4]),
@@ -2589,9 +2630,13 @@ pub fn extract_pareto_k(
         (ScalarMode::Chebyshev, [1e-4, 1e-4, 1e-4, 1.0, 1e-4]),
         (ScalarMode::Chebyshev, [1e-4, 1e-4, 1e-4, 1e-4, 1.0]),
     ];
-    let max_div_rounds = max_k.saturating_mul(2).min(12);
-    for round in 0..max_div_rounds {
-        if frontier.len() >= max_k || remaining_expansions == 0 {
+    let max_div_batches = if max_expansions == 0 {
+        0
+    } else {
+        max_k.saturating_mul(2).clamp(3, 6)
+    };
+    for _batch in 0..max_div_batches {
+        if frontier.len() >= max_k {
             break;
         }
         let mut active_penalties = non_baseline_penalties.clone();
@@ -2606,39 +2651,53 @@ pub fn extract_pareto_k(
                 }
             }
         }
-        let (mode, weights) = div_weights[round % div_weights.len()];
-        let (pruned_sel, orig_sel, exact, expansions) = run_pass(
-            mode,
-            weights,
-            Some(&active_penalties),
-            &mut remaining_expansions,
+        let batch_results = crate::parallel::par_map_indexed(
+            &div_weights,
+            num_threads,
+            |_idx, &(mode, weights)| {
+                solve_scalar_pass(
+                    &pruned_island,
+                    &normed,
+                    &is_choice_class,
+                    &kept_orig_indices,
+                    mode,
+                    weights,
+                    Some(&active_penalties),
+                    max_expansions,
+                )
+            },
         );
-        for (c, opt) in pruned_sel.iter().enumerate() {
-            if let Some(p) = *opt {
-                if is_choice_class[c] {
-                    non_baseline_penalties[p] += 1;
+        for (pruned_sel, orig_sel, exact, expansions) in batch_results {
+            if frontier.len() >= max_k {
+                break;
+            }
+            for (c, opt) in pruned_sel.iter().enumerate() {
+                if let Some(p) = *opt {
+                    if is_choice_class[c] {
+                        non_baseline_penalties[p] += 1;
+                    }
                 }
             }
+            if seen_selections.iter().any(|s| s == &orig_sel) {
+                continue;
+            }
+            seen_selections.push(orig_sel.clone());
+            let dag_hash = canonical_dag_hash(island, &orig_sel, node_ops);
+            if !seen_hashes.insert(dag_hash) {
+                continue;
+            }
+            let cost_vec = crate::cost::dag_cost_vec(island, &orig_sel, node_costs);
+            try_insert_pareto_candidate(
+                &mut frontier,
+                ParetoCandidate {
+                    selection: orig_sel,
+                    cost_vec,
+                    exact,
+                    expansions,
+                },
+                pin_baseline,
+            );
         }
-        if seen_selections.iter().any(|s| s == &orig_sel) {
-            continue;
-        }
-        seen_selections.push(orig_sel.clone());
-        let dag_hash = canonical_dag_hash(island, &orig_sel, node_ops);
-        if !seen_hashes.insert(dag_hash) {
-            continue;
-        }
-        let cost_vec = crate::cost::dag_cost_vec(island, &orig_sel, node_costs);
-        try_insert_pareto_candidate(
-            &mut frontier,
-            ParetoCandidate {
-                selection: orig_sel,
-                cost_vec,
-                exact,
-                expansions,
-            },
-            pin_baseline,
-        );
     }
 
     debug_assert!(frontier.len() <= max_k);

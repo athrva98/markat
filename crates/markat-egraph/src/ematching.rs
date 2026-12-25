@@ -64,6 +64,9 @@ fn collect_op_depths<'a>(pattern: &'a Pattern, depth: usize, out: &mut Vec<(&'a 
     }
 }
 
+/// Minimum candidate class count before spawning worker threads within one rule.
+const PAR_CANDIDATE_MIN: usize = 64;
+
 /// Find every `(class id, substitution)` match of `pattern` that involves at
 /// least one e-node with `epoch > since_epoch`, returning `(matches, inspected_nodes)`.
 ///
@@ -75,43 +78,129 @@ pub fn ematch_delta(
     pattern: &Pattern,
     since_epoch: u64,
 ) -> (Vec<(usize, Subst)>, usize) {
-    if since_epoch == 0 {
-        let candidates = match pattern {
-            Pattern::Op(op, _) => eg.classes_with_op(op),
-            Pattern::Var(_) => eg.root_ids(),
-        };
+    ematch_delta_with_threads(eg, pattern, since_epoch, 1)
+}
+
+/// Thread-aware variant of [`ematch_delta`] that compresses union-find links
+/// and matches candidate classes in parallel when beneficial.
+pub fn ematch_delta_with_threads(
+    eg: &mut EGraph,
+    pattern: &Pattern,
+    since_epoch: u64,
+    num_threads: usize,
+) -> (Vec<(usize, Subst)>, usize) {
+    eg.compress_uf();
+    ematch_delta_ro_with_threads(eg, pattern, since_epoch, num_threads)
+}
+
+/// Read-only variant of [`ematch_delta`] suitable for parallel rule matching
+/// over a shared `&EGraph` snapshot.
+///
+/// Call [`EGraph::compress_uf`] before spawning parallel readers so every
+/// [`UnionFind::find_ro`] resolves in O(1).
+pub fn ematch_delta_ro(
+    eg: &EGraph,
+    pattern: &Pattern,
+    since_epoch: u64,
+) -> (Vec<(usize, Subst)>, usize) {
+    ematch_delta_ro_with_threads(eg, pattern, since_epoch, 1)
+}
+
+/// Match `candidates` against `pattern` in parallel over up to `num_threads`
+/// scoped threads, returning `(matches, inspected)` in exact canonical
+/// candidate index order.
+fn match_candidates_ro(
+    eg: &EGraph,
+    pattern: &Pattern,
+    candidates: &[usize],
+    since_epoch: u64,
+    initial_has_delta: bool,
+    filter_delta: bool,
+    num_threads: usize,
+) -> (Vec<(usize, Subst)>, usize) {
+    let eval_one = |cid: usize| -> (Vec<(usize, Subst)>, usize) {
+        if eg.uf.find_ro(cid) != cid {
+            return (Vec::new(), 0);
+        }
+        if eg.classes.get(cid).and_then(Option::as_ref).is_none() {
+            return (Vec::new(), 0);
+        }
+        let mut found: Vec<(Subst, bool)> = Vec::new();
+        let mut local_inspected = 0usize;
+        match_in_class_delta(
+            &eg.classes,
+            &eg.uf,
+            pattern,
+            cid,
+            &Subst::new(),
+            since_epoch,
+            initial_has_delta,
+            &mut local_inspected,
+            &mut found,
+        );
+        let local_matches: Vec<(usize, Subst)> = found
+            .into_iter()
+            .filter_map(|(subst, has_delta)| {
+                if !filter_delta || has_delta {
+                    Some((cid, subst))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (local_matches, local_inspected)
+    };
+
+    let effective_threads = if num_threads > 1 && candidates.len() >= PAR_CANDIDATE_MIN {
+        num_threads
+    } else {
+        1
+    };
+    if effective_threads <= 1 {
         let mut matches = Vec::new();
         let mut inspected = 0usize;
-        for cid in candidates {
-            let EGraph { classes, uf, .. } = eg;
-            if uf.find(cid) != cid {
-                continue;
-            }
-            if classes.get(cid).and_then(Option::as_ref).is_none() {
-                continue;
-            }
-            let mut found: Vec<(Subst, bool)> = Vec::new();
-            match_in_class_delta(
-                classes,
-                uf,
-                pattern,
-                cid,
-                &Subst::new(),
-                0,
-                true,
-                &mut inspected,
-                &mut found,
-            );
-            for (subst, _) in found {
-                matches.push((cid, subst));
-            }
+        for &cid in candidates {
+            let (local_matches, local_inspected) = eval_one(cid);
+            matches.extend(local_matches);
+            inspected += local_inspected;
         }
         return (matches, inspected);
     }
 
+    let chunks =
+        crate::parallel::par_map_indexed(candidates, effective_threads, |_idx, &cid| eval_one(cid));
+    let mut matches = Vec::new();
+    let mut inspected = 0usize;
+    for (local_matches, local_inspected) in chunks {
+        matches.extend(local_matches);
+        inspected += local_inspected;
+    }
+    (matches, inspected)
+}
+
+/// Parallel candidate-class variant of [`ematch_delta_ro`].
+///
+/// Candidate roots are collected in ascending class-id order and fanned out
+/// across scoped threads when `num_threads > 1` and `candidates.len() >= 64`.
+/// Results are flattened in exact candidate order, guaranteeing bit-for-bit
+/// identical matches and intra-iteration rule semantics across thread counts.
+pub fn ematch_delta_ro_with_threads(
+    eg: &EGraph,
+    pattern: &Pattern,
+    since_epoch: u64,
+    num_threads: usize,
+) -> (Vec<(usize, Subst)>, usize) {
+    if since_epoch == 0 {
+        let candidates = match pattern {
+            Pattern::Op(op, _) => eg.classes_with_op(op),
+            Pattern::Var(_) => eg.root_ids_ro(),
+        };
+        return match_candidates_ro(eg, pattern, &candidates, 0, true, false, num_threads);
+    }
+
     let root_op = match pattern {
         Pattern::Op(op, _) => op.as_str(),
-        Pattern::Var(_) => return ematch_delta(eg, pattern, 0),
+        Pattern::Var(_) => return ematch_delta_ro_with_threads(eg, pattern, 0, num_threads),
     };
 
     let mut op_depths = Vec::new();
@@ -133,18 +222,11 @@ pub fn ematch_delta(
                 let is_last = step + 1 == depth;
                 let mut next_frontier: FastSet<usize> = FastSet::default();
                 for cid in frontier {
-                    let root = eg.uf.find(cid);
-                    let len = eg
-                        .classes
-                        .get(root)
-                        .and_then(Option::as_ref)
-                        .map(|c| c.parents.len())
-                        .unwrap_or(0);
-                    for i in 0..len {
-                        if let Some(cls) = eg.classes[root].as_ref() {
-                            let (ref p_node, p_cid) = cls.parents[i];
+                    let root = eg.uf.find_ro(cid);
+                    if let Some(cls) = eg.classes.get(root).and_then(Option::as_ref) {
+                        for (p_node, p_cid) in &cls.parents {
                             if !is_last || p_node.op == root_op {
-                                next_frontier.insert(eg.uf.find(p_cid));
+                                next_frontier.insert(eg.uf.find_ro(*p_cid));
                             }
                         }
                     }
@@ -166,43 +248,22 @@ pub fn ematch_delta(
 
     let mut candidates: Vec<usize> = candidate_set.into_iter().collect();
     candidates.sort_unstable();
-
-    let mut matches = Vec::new();
-    let mut inspected = 0usize;
-    for cid in candidates {
-        let EGraph { classes, uf, .. } = eg;
-        if uf.find(cid) != cid {
-            continue;
-        }
-        if classes.get(cid).and_then(Option::as_ref).is_none() {
-            continue;
-        }
-        let mut found: Vec<(Subst, bool)> = Vec::new();
-        match_in_class_delta(
-            classes,
-            uf,
-            pattern,
-            cid,
-            &Subst::new(),
-            since_epoch,
-            false,
-            &mut inspected,
-            &mut found,
-        );
-        for (subst, has_delta) in found {
-            if has_delta {
-                matches.push((cid, subst));
-            }
-        }
-    }
-    (matches, inspected)
+    match_candidates_ro(
+        eg,
+        pattern,
+        &candidates,
+        since_epoch,
+        false,
+        true,
+        num_threads,
+    )
 }
 
 /// Match `pattern` against a single class, appending each `(substitution, has_delta)`.
 #[allow(clippy::too_many_arguments)]
 fn match_in_class_delta(
     classes: &[Option<EClass>],
-    uf: &mut UnionFind,
+    uf: &UnionFind,
     pattern: &Pattern,
     cid: usize,
     subst: &Subst,
@@ -211,11 +272,11 @@ fn match_in_class_delta(
     inspected: &mut usize,
     out: &mut Vec<(Subst, bool)>,
 ) {
-    let cid = uf.find(cid);
+    let cid = uf.find_ro(cid);
     match pattern {
         Pattern::Var(name) => match subst_get(subst, name) {
             Some(bound) => {
-                if uf.find(bound) == cid {
+                if uf.find_ro(bound) == cid {
                     out.push((subst.clone(), has_delta));
                 }
             }
