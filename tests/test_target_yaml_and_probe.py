@@ -46,7 +46,7 @@ def test_builtin_target_yamls_load_and_validate() -> None:
     ov = TargetBackendProfile.openvino_ep_cpu()
     assert ov.ep_name == "OpenVINOExecutionProvider"
     assert ov.ponnx_precision_candidates == ("int8_static_qdq", "int8_dynamic")
-    assert ov.qdq_symmetry == "symmetric_per_channel"
+    assert ov.qdq_symmetry == "symmetric_weight_asymmetric_act"
 
     cuda = TargetBackendProfile.cuda_gpu()
     assert cuda.ep_name == "CUDAExecutionProvider"

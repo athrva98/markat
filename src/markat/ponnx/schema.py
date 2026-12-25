@@ -39,6 +39,7 @@ WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
         "w_svd_v",
         "w_block_diag",
         "w_reshape",
+        "w_transpose",
         "w_add",
         "w_sub",
         "w_mul",
@@ -60,6 +61,7 @@ _MIN_RECIPE_INPUTS: dict[str, int] = {
     "w_svd_v": 1,
     "w_block_diag": 1,
     "w_reshape": 1,
+    "w_transpose": 1,
     "w_add": 2,
     "w_sub": 2,
     "w_mul": 2,
@@ -73,6 +75,7 @@ _MIN_RECIPE_INPUTS: dict[str, int] = {
 _EXACT_RECIPE_INPUTS: dict[str, int] = {
     "w_ref": 1,
     "w_reshape": 1,
+    "w_transpose": 1,
     "w_cast_fp16": 1,
     "w_cast_bf16": 1,
     "w_quant_int8": 1,
@@ -180,6 +183,12 @@ def _validate_recipe_fields(op: str, inputs: tuple[str, ...], params: dict[str, 
             raise ValueError("w_reshape requires params['shape'] as a non-empty list of ints >= -1")
         if shape.count(-1) > 1:
             raise ValueError("w_reshape params['shape'] may contain at most one -1 dimension")
+    elif op == "w_transpose":
+        perm = params.get("perm")
+        if perm is not None and (
+            not isinstance(perm, list) or not perm or not all(_is_strict_int(d) and d >= 0 for d in perm)
+        ):
+            raise ValueError("w_transpose params['perm'] must be a non-empty list of non-negative ints")
     elif op == "w_cat" and "axis" in params:
         if not _is_strict_int(params["axis"]):
             raise ValueError("w_cat params['axis'] must be an integer")

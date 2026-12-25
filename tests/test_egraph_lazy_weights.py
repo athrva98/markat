@@ -45,6 +45,7 @@ def test_symbolic_weight_ops_vocabulary() -> None:
         "w_svd_v",
         "w_block_diag",
         "w_reshape",
+        "w_transpose",
         "w_add",
         "w_sub",
         "w_mul",

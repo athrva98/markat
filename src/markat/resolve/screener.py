@@ -118,6 +118,14 @@ def _recipe_to_enode_and_inputs(
         attrs = (int(recipe.params["rank"]),)
     elif op == "w_reshape":
         attrs = (tuple(int(d) for d in recipe.params["shape"]),)
+    elif op == "w_transpose":
+        perm = recipe.params.get("perm")
+        attrs = (tuple(int(d) for d in perm),) if perm is not None else ()
+    elif op in ("w_quant_int8", "w_quant_int8_scale"):
+        attrs = (
+            int(recipe.params.get("axis", 0)),
+            bool(recipe.params.get("qdq_safe", True)),
+        )
     elif op == "w_scale" and "axis" in recipe.params and len(tensors) == 2:
         w, s = tensors
         axis = int(recipe.params["axis"])

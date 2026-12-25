@@ -38,6 +38,7 @@ SYMBOLIC_WEIGHT_OPS: frozenset[str] = frozenset(
         "w_svd_v",
         "w_block_diag",
         "w_reshape",
+        "w_transpose",
         "w_add",
         "w_sub",
         "w_mul",
@@ -580,6 +581,15 @@ class WeightRecipeEvaluator:
                 raise ValueError("w_reshape requires a shape tuple attribute")
             shape = tuple(int(d) for d in node.attrs[0])
             return eval_child(node.args[0]).reshape(shape)
+
+        if op == "w_transpose":
+            if len(node.args) != 1:
+                raise ValueError("w_transpose requires exactly 1 operand")
+            w = eval_child(node.args[0])
+            if node.attrs and isinstance(node.attrs[0], (tuple, list)):
+                perm = tuple(int(d) for d in node.attrs[0])
+                return w.permute(perm).contiguous()
+            return w.transpose(-1, -2).contiguous()
 
         if op == "w_cast_fp16":
             if len(node.args) != 1:
