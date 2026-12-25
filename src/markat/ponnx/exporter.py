@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import dataclass, field
 import json
 import math
 import operator
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +28,7 @@ from markat.backends.profiles import TargetBackendProfile, resolve_profile
 from markat.cost_model import RooflineCostModel, _dtype_bytes, _numel_from_shape, extract_node_shape_dtype
 from markat.egraph._rs_bridge import (
     affine_fold_rule_names,
+    default_egraph_threads,
     idiom_structured_rule_names,
     make_egraph,
     multistream_zipper_rule_names,
@@ -2442,6 +2445,57 @@ def _bind_optional_sdpa_placeholders(gm: fx.GraphModule, example_inputs: Sequenc
         gm.recompile()
 
 
+def _resolve_site_workers(num_workers: int | None, unique_sites: int) -> int:
+    """Resolve worker count for parallel per-site Rust e-graph search."""
+    if unique_sites <= 1:
+        return 1
+    if num_workers is not None:
+        return max(1, min(int(num_workers), unique_sites))
+    env_raw = os.environ.get("MARKAT_EGRAPH_THREADS", "").strip()
+    if env_raw:
+        try:
+            parsed = int(env_raw)
+            if parsed > 0:
+                return max(1, min(parsed, unique_sites))
+        except ValueError:
+            pass
+    return max(1, min(os.cpu_count() or 1, 8, unique_sites))
+
+
+def _search_lifted_site(
+    lifted: _LiftedSite,
+    rules: list[str],
+    cost_model: RooflineCostModel,
+    *,
+    egraph_max_iterations: int,
+    egraph_node_limit: int,
+    max_k: int,
+    max_expansions: int,
+    inner_threads: int,
+) -> tuple[Island | None, list[ParetoCandidate]]:
+    """Run GIL-released Rust e-graph saturation + Pareto-K extraction for one site."""
+    lifted.eg.saturate(
+        rules,
+        max_iterations=egraph_max_iterations,
+        node_limit=egraph_node_limit,
+        num_threads=inner_threads,
+    )
+    island = build_island(lifted.eg, lambda _en, _m: 1.0, roots=lifted.sink_cids)
+    if not (island.nodes and island.roots):
+        return None, []
+    node_costs = _compute_island_node_costs(island, lifted.eg, cost_model)
+    baseline_sel = _build_baseline_selection(island, lifted.baseline_enodes)
+    pareto = extract_pareto_k(
+        island,
+        node_costs,
+        max_k=max_k,
+        max_expansions=max_expansions,
+        baseline_selection=baseline_sel,
+        num_threads=inner_threads,
+    )
+    return island, pareto
+
+
 def export_ponnx(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -2458,6 +2512,7 @@ def export_ponnx(
     fingerprint: Any | None = None,
     enable_precision_choices: bool = False,
     precision_choices: Sequence[str] | None = None,
+    num_workers: int | None = None,
 ) -> tuple[ModelProto, ExportPonnXReport]:
     """Export a PyTorch model's e-graph Pareto frontier to a validated ``.ponnx`` ``ModelProto``.
 
@@ -2502,6 +2557,12 @@ def export_ponnx(
     ] = {}
     site_results: dict[str, _SiteExportResult] = {}
 
+    # Phase 1: Sequential FX extraction, structural grouping, and e-graph lifting.
+    prepared_sites: list[tuple[Any, tuple[str, ...], tuple[str, ...], Any, list[str], tuple[Any, ...], list[Any], tuple[str, tuple[Any, ...]]]] = []
+    seen_cache_keys: set[tuple[str, tuple[Any, ...]]] = set()
+    lifted_by_site: dict[str, _LiftedSite] = {}
+    search_jobs: list[tuple[str, _LiftedSite]] = []
+
     for site in site_specs:
         act_inputs = _site_act_inputs(site)
         act_input_names = _expand_node_edge_names(act_inputs)
@@ -2515,7 +2576,64 @@ def export_ponnx(
                 gm, site, act_inputs, base_w_names, base_weights, modules=modules
             ),
         )
+        prepared_sites.append(
+            (site, act_input_names, outer_output_names, base_gm, base_w_names, act_ex, base_w_ex, cache_key)
+        )
+        if cache_key not in seen_cache_keys:
+            seen_cache_keys.add(cache_key)
+            lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
+            lifted_by_site[site.site_id] = lifted
+            if max_k > 1 and lifted.sink_cids:
+                search_jobs.append((site.site_id, lifted))
 
+    # Phase 2: Parallel GIL-released Rust e-graph saturation + Pareto-K search
+    # across unique sites (keeping thread budget partitioned to avoid oversubscription).
+    search_results: dict[str, tuple[Island | None, list[ParetoCandidate]]] = {}
+    workers = _resolve_site_workers(num_workers, len(search_jobs))
+    inner_threads = max(1, default_egraph_threads() // workers)
+    if workers > 1 and len(search_jobs) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                site_id: pool.submit(
+                    _search_lifted_site,
+                    lifted,
+                    rules,
+                    cost_model,
+                    egraph_max_iterations=egraph_max_iterations,
+                    egraph_node_limit=egraph_node_limit,
+                    max_k=max_k,
+                    max_expansions=max_expansions,
+                    inner_threads=inner_threads,
+                )
+                for site_id, lifted in search_jobs
+            }
+            for site_id, fut in futures.items():
+                search_results[site_id] = fut.result()
+    else:
+        for site_id, lifted in search_jobs:
+            search_results[site_id] = _search_lifted_site(
+                lifted,
+                rules,
+                cost_model,
+                egraph_max_iterations=egraph_max_iterations,
+                egraph_node_limit=egraph_node_limit,
+                max_k=max_k,
+                max_expansions=max_expansions,
+                inner_threads=inner_threads,
+            )
+
+    # Phase 3: Sequential ONNX export, recipe registration, and group_cache remap
+    # in original site order (guarantees byte-identical .ponnx output).
+    for (
+        site,
+        act_input_names,
+        outer_output_names,
+        base_gm,
+        base_w_names,
+        act_ex,
+        base_w_ex,
+        cache_key,
+    ) in prepared_sites:
         if cache_key in group_cache:
             tmpl_graphs, tmpl_meta, tmpl_weights, tmpl_recipes = group_cache[cache_key]
             if len(tmpl_weights) == len(base_w_names):
@@ -2543,7 +2661,9 @@ def export_ponnx(
                 )
                 continue
 
-        lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
+        lifted = lifted_by_site.get(site.site_id)
+        if lifted is None:
+            lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
 
         base_graph = _export_subgraph_to_onnx(
             base_gm,
@@ -2561,23 +2681,9 @@ def export_ponnx(
         ]
 
         site_recipes: dict[str, WeightRecipe] = {}
-        if max_k > 1 and lifted.sink_cids:
-            lifted.eg.saturate(
-                rules,
-                max_iterations=egraph_max_iterations,
-                node_limit=egraph_node_limit,
-            )
-            island = build_island(lifted.eg, lambda _en, _m: 1.0, roots=lifted.sink_cids)
-            if island.nodes and island.roots:
-                node_costs = _compute_island_node_costs(island, lifted.eg, cost_model)
-                baseline_sel = _build_baseline_selection(island, lifted.baseline_enodes)
-                pareto = extract_pareto_k(
-                    island,
-                    node_costs,
-                    max_k=max_k,
-                    max_expansions=max_expansions,
-                    baseline_selection=baseline_sel,
-                )
+        if site.site_id in search_results:
+            island, pareto = search_results[site.site_id]
+            if island is not None and island.nodes and island.roots:
                 if pareto:
                     candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
                 alt_candidates = list(pareto[1:])

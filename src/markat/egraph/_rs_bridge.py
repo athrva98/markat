@@ -58,6 +58,15 @@ def rust_extension_available() -> bool:
     return _rs is not None
 
 
+def default_egraph_threads(backend: Any = None) -> int:
+    """Return the default worker thread count reported by the Rust extension."""
+    module = _rs if backend is None else backend
+    fn = getattr(module, "default_num_threads", None)
+    if callable(fn):
+        return max(1, int(fn()))
+    return 1
+
+
 # Name prefixes of the slot-algebra rule families (section 10 of the standard
 # rule set: seven ``layout_canonical_*`` rules and eighteen
 # ``layout_pushdown_*`` rules). ``MARKAT_SLOT_ALGEBRA=0`` excludes exactly
@@ -626,6 +635,8 @@ class EGraphEngine:
         rules: list[Any],
         max_iterations: int = 16,
         node_limit: int = 25_000,
+        *,
+        num_threads: int | None = None,
     ) -> list[str]:
         names = _rule_names(rules)
         # Drive saturation one native step at a time so the iteration
@@ -640,7 +651,11 @@ class EGraphEngine:
             if self.num_nodes >= node_limit:
                 break
             self.saturation_iterations += 1
-            step_rules = self._graph.saturate_step(names, node_limit)
+            step_rules = (
+                self._graph.saturate_step(names, node_limit)
+                if num_threads is None
+                else self._graph.saturate_step(names, node_limit, max(1, int(num_threads)))
+            )
             if step_rules is None:
                 break
             for rule_name in step_rules:
@@ -654,9 +669,15 @@ class EGraphEngine:
         self,
         rules: list[Any],
         node_limit: int = 25_000,
+        *,
+        num_threads: int | None = None,
     ) -> list[str] | None:
         names = _rule_names(rules)
-        triggered = self._graph.saturate_step(names, node_limit)
+        triggered = (
+            self._graph.saturate_step(names, node_limit)
+            if num_threads is None
+            else self._graph.saturate_step(names, node_limit, max(1, int(num_threads)))
+        )
         self._identity = False
         self._stale = True
         return triggered
@@ -668,6 +689,8 @@ class EGraphEngine:
         tier1_node_limit: int = 25_000,
         tier2_max_iterations: int = 16,
         tier2_node_limit: int = 25_000,
+        *,
+        num_threads: int | None = None,
     ) -> list[str]:
         """Run two-phase stratified saturation with isolated tier budgets (MKT-1802)."""
         names = _rule_names(rules)
@@ -682,7 +705,11 @@ class EGraphEngine:
                 if self.num_nodes >= limit:
                     break
                 self.saturation_iterations += 1
-                step_rules = self._graph.saturate_step(phase_names, limit)
+                step_rules = (
+                    self._graph.saturate_step(phase_names, limit)
+                    if num_threads is None
+                    else self._graph.saturate_step(phase_names, limit, max(1, int(num_threads)))
+                )
                 if step_rules is None:
                     break
                 phase_triggered = True
