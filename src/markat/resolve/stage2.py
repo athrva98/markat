@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import copy
 from dataclasses import dataclass
+from pathlib import Path
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -17,8 +19,10 @@ from onnx import GraphProto, ModelProto
 from markat.benchmark.oracle import LatencyStats, RuntimeOracle, compare_latencies
 from markat.benchmark.profiler_attribution import rank_groups_with_optional_profile
 from markat.ponnx.materializer import (
+    EXTERNAL_DATA_THRESHOLD_BYTES,
     PonnXLockfile,
     _extract_base_weights,
+    estimate_proto_bytes,
     materialize_onnx,
 )
 from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN, read_weight_recipes
@@ -47,6 +51,8 @@ def _run_ort_outputs(
     model: ModelProto,
     input_feed: Any,
     providers: Sequence[str] | None = None,
+    *,
+    external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
 ) -> list[np.ndarray] | None:
     """Execute *model* once in ONNX Runtime and return outputs, or ``None`` if unusable."""
     if not isinstance(input_feed, Mapping) or not input_feed:
@@ -61,7 +67,44 @@ def _run_ort_outputs(
         attempts.append(["CPUExecutionProvider"])
     try:
         import onnxruntime as ort
+    except Exception:
+        return None
 
+    use_external = estimate_proto_bytes(model) >= external_data_threshold_bytes
+    if use_external:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_onnx = Path(tmpdir) / "model.onnx"
+            clone = ModelProto()
+            clone.CopyFrom(model)
+            try:
+                onnx.save_model(
+                    clone,
+                    str(tmp_onnx),
+                    save_as_external_data=True,
+                    all_tensors_to_one_file=True,
+                    location="model.onnx.data",
+                    size_threshold=1024,
+                )
+            except Exception:
+                return None
+            for attempt_eps in attempts:
+                try:
+                    so = ort.SessionOptions()
+                    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    sess = ort.InferenceSession(str(tmp_onnx), sess_options=so, providers=attempt_eps)
+                    feed = {
+                        vi.name: np.asarray(input_feed[vi.name])
+                        for vi in sess.get_inputs()
+                        if vi.name in input_feed
+                    }
+                    if len(feed) != len(sess.get_inputs()):
+                        return None
+                    return [np.asarray(out) for out in sess.run(None, feed)]
+                except Exception:
+                    continue
+        return None
+
+    try:
         model_bytes = model.SerializeToString()
     except Exception:
         return None

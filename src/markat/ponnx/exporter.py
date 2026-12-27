@@ -40,6 +40,10 @@ from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.extract import CostVec5, Island, ParetoCandidate, build_island, extract_pareto_k
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, resolve_attr
+from markat.ponnx.materializer import (
+    EXTERNAL_DATA_THRESHOLD_BYTES,
+    estimate_proto_bytes,
+)
 from markat.ponnx.schema import (
     PONNX_DOMAIN,
     PONNX_OPSET_VERSION,
@@ -2611,6 +2615,75 @@ def _build_whole_site_int8_static_qdq_candidate(
     )
 
 
+def _collect_fp16_norm_fp32_subgraph(
+    nodes: Sequence[NodeProto],
+) -> tuple[set[int], set[str]]:
+    """Identify RMSNorm variance-reduction subgraphs that must stay FP32 inside FP16 sites.
+
+    Matches ``Pow(x, 2) -> ReduceMean -> [Add(eps)] -> Sqrt -> [Reciprocal]`` (and
+    the ``Mul`` pairing ``x`` with ``Reciprocal`` when present). On LLMs such as
+    SmolLM2-135M (residual peaks > 25,000), squaring ``x`` in IEEE FP16 overflows
+    65,504 to ``Inf``. Returning ``(fp32_node_indices, fp32_const_outputs)`` lets
+    ``_build_whole_site_precision_candidate`` fence only those ops in FP32 while
+    keeping all ``MatMul``/``Conv``/``SDPA`` compute in FP16.
+    """
+    consumers: dict[str, list[int]] = {}
+    producer_idx: dict[str, int] = {}
+    for idx, node in enumerate(nodes):
+        for out in node.output:
+            if out:
+                producer_idx[out] = idx
+        for inp in node.input:
+            if inp:
+                consumers.setdefault(inp, []).append(idx)
+
+    fp32_indices: set[int] = set()
+    for idx, node in enumerate(nodes):
+        if node.op_type != "Pow" or not node.output:
+            continue
+        rm_hits = [ci for ci in consumers.get(node.output[0], ()) if nodes[ci].op_type == "ReduceMean"]
+        if not rm_hits:
+            continue
+        chain: list[int] = [idx]
+        matched_norm = False
+        for rm_idx in rm_hits:
+            chain.append(rm_idx)
+            rm_out = nodes[rm_idx].output[0] if nodes[rm_idx].output else ""
+            next_nodes = consumers.get(rm_out, ())
+            for nxt in next_nodes:
+                if nodes[nxt].op_type == "Sqrt":
+                    chain.append(nxt)
+                    matched_norm = True
+                    sq_out = nodes[nxt].output[0] if nodes[nxt].output else ""
+                    for r_idx in consumers.get(sq_out, ()):
+                        if nodes[r_idx].op_type == "Reciprocal":
+                            chain.append(r_idx)
+                elif nodes[nxt].op_type == "Add" and nodes[nxt].output:
+                    add_out = nodes[nxt].output[0]
+                    sq_hits = [
+                        si for si in consumers.get(add_out, ()) if nodes[si].op_type == "Sqrt"
+                    ]
+                    if sq_hits:
+                        chain.append(nxt)
+                        matched_norm = True
+                        for si in sq_hits:
+                            chain.append(si)
+                            sq_out = nodes[si].output[0] if nodes[si].output else ""
+                            for r_idx in consumers.get(sq_out, ()):
+                                if nodes[r_idx].op_type == "Reciprocal":
+                                    chain.append(r_idx)
+        if matched_norm:
+            fp32_indices.update(chain)
+
+    fp32_consts: set[str] = set()
+    for idx in fp32_indices:
+        for inp in nodes[idx].input:
+            pi = producer_idx.get(inp)
+            if pi is not None and nodes[pi].op_type == "Constant":
+                fp32_consts.add(inp)
+    return fp32_indices, fp32_consts
+
+
 def _build_whole_site_precision_candidate(
     src_graph: GraphProto,
     *,
@@ -2829,7 +2902,8 @@ def _build_whole_site_precision_candidate(
                 site_recipes[r_name] = recipe
                 remap[inp] = r_name
 
-    # Collect tensor names that must remain FLOAT32 (e.g., Resize roi/scales inputs).
+    # Collect tensor names that must remain FLOAT32 (e.g., Resize roi/scales inputs
+    # and RMSNorm variance-reduction constants under FP16).
     keep_fp32_names: set[str] = set()
     for orig in src_graph.node:
         if orig.op_type == "Resize":
@@ -2837,14 +2911,23 @@ def _build_whole_site_precision_candidate(
                 if idx_in < len(orig.input) and orig.input[idx_in]:
                     keep_fp32_names.add(orig.input[idx_in])
 
+    fp32_norm_node_idxs: set[int] = set()
+    if precision == "fp16":
+        fp32_norm_node_idxs, fp32_norm_consts = _collect_fp16_norm_fp32_subgraph(src_graph.node)
+        keep_fp32_names.update(fp32_norm_consts)
+
     # Also rewrite Constant nodes with FLOAT tensor payloads.
     out_set = set(float_outputs)
     body_nodes: list[NodeProto] = []
     fp32_const_cast_outputs: dict[str, str] = {}
+    fp32_norm_outputs: set[str] = set()
+    fp16_to_fp32_cache: dict[str, str] = {}
+    fp32_to_fp16_cache: dict[str, str] = {}
     for n_idx, orig in enumerate(src_graph.node):
         cloned = NodeProto()
         cloned.CopyFrom(orig)
         cloned.name = f"{site_id}_c{cand_idx}_{orig.name or f'op_{n_idx}'}_{precision}"
+        is_fp32_norm = n_idx in fp32_norm_node_idxs
         if cloned.op_type == "Cast":
             for attr in cloned.attribute:
                 if attr.name == "to" and attr.i == TensorProto.FLOAT:
@@ -2869,28 +2952,74 @@ def _build_whole_site_precision_candidate(
                 )
             elif value_attr.t.data_type == TensorProto.FLOAT:
                 value_attr.t.CopyFrom(_cast_fp32_tensor_proto(value_attr.t))
-        for i, inp in enumerate(cloned.input):
-            if inp in remap:
-                cloned.input[i] = remap[inp]
-            elif (
-                _is_float_operand(cloned.op_type, i)
-                and inp in keep_fp32_names
-                and const_elem_types.get(inp) == TensorProto.FLOAT
-            ):
-                cast_out = fp32_const_cast_outputs.get(inp)
-                if cast_out is None:
-                    cast_out = f"{site_id}_c{cand_idx}_{inp}_const_{precision}"
-                    fp32_const_cast_outputs[inp] = cast_out
+        if is_fp32_norm:
+            for i, inp in enumerate(cloned.input):
+                if not inp:
+                    continue
+                if inp in fp32_norm_outputs or inp in keep_fp32_names:
+                    continue
+                if _is_non_float_tensor(inp):
+                    continue
+                if inp in remap and inp not in weight_names_set and inp not in base_weights:
+                    # Original graph input is already FP32; bypass its entry cast.
+                    if input_elem_types.get(inp) == TensorProto.FLOAT:
+                        continue
+                src_name = remap.get(inp, inp)
+                up_out = fp16_to_fp32_cache.get(src_name)
+                if up_out is None:
+                    up_out = f"{site_id}_c{cand_idx}_{src_name}_norm_fp32"
+                    fp16_to_fp32_cache[src_name] = up_out
                     body_nodes.append(
                         helper.make_node(
                             "Cast",
-                            inputs=[inp],
-                            outputs=[cast_out],
-                            name=f"{site_id}_c{cand_idx}_{inp}_const_cast_fp32_to_{precision}",
-                            to=target_onnx_dtype,
+                            inputs=[src_name],
+                            outputs=[up_out],
+                            name=f"{site_id}_c{cand_idx}_{src_name}_norm_upcast_fp32",
+                            to=TensorProto.FLOAT,
                         )
                     )
-                cloned.input[i] = cast_out
+                cloned.input[i] = up_out
+            for out in cloned.output:
+                if out:
+                    fp32_norm_outputs.add(out)
+        else:
+            for i, inp in enumerate(cloned.input):
+                if inp in fp32_norm_outputs:
+                    dn_out = fp32_to_fp16_cache.get(inp)
+                    if dn_out is None:
+                        dn_out = f"{site_id}_c{cand_idx}_{inp}_norm_{precision}"
+                        fp32_to_fp16_cache[inp] = dn_out
+                        body_nodes.append(
+                            helper.make_node(
+                                "Cast",
+                                inputs=[inp],
+                                outputs=[dn_out],
+                                name=f"{site_id}_c{cand_idx}_{inp}_norm_downcast_{precision}",
+                                to=target_onnx_dtype,
+                            )
+                        )
+                    cloned.input[i] = dn_out
+                elif inp in remap:
+                    cloned.input[i] = remap[inp]
+                elif (
+                    _is_float_operand(cloned.op_type, i)
+                    and inp in keep_fp32_names
+                    and const_elem_types.get(inp) == TensorProto.FLOAT
+                ):
+                    cast_out = fp32_const_cast_outputs.get(inp)
+                    if cast_out is None:
+                        cast_out = f"{site_id}_c{cand_idx}_{inp}_const_{precision}"
+                        fp32_const_cast_outputs[inp] = cast_out
+                        body_nodes.append(
+                            helper.make_node(
+                                "Cast",
+                                inputs=[inp],
+                                outputs=[cast_out],
+                                name=f"{site_id}_c{cand_idx}_{inp}_const_cast_fp32_to_{precision}",
+                                to=target_onnx_dtype,
+                            )
+                        )
+                    cloned.input[i] = cast_out
         for i, out in enumerate(cloned.output):
             if out in out_set:
                 fp_out = f"{site_id}_c{cand_idx}_{out}_{precision}_out"
@@ -3469,10 +3598,15 @@ def export_ponnx(
     if output_path is not None:
         out_path_obj = Path(output_path)
         out_path_obj.parent.mkdir(parents=True, exist_ok=True)
+        if ext_path_obj is None and estimate_proto_bytes(model_proto) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+            ext_path_obj = out_path_obj.with_name(f"{out_path_obj.name}.data")
+            _write_external_data(base_initializers, ext_path_obj)
+            del model_proto.graph.initializer[:]
+            model_proto.graph.initializer.extend(base_initializers)
         onnx.save_model(model_proto, str(out_path_obj))
         proto_bytes = out_path_obj.stat().st_size
     else:
-        proto_bytes = len(model_proto.SerializeToString())
+        proto_bytes = estimate_proto_bytes(model_proto)
 
     ext_bytes = ext_path_obj.stat().st_size if ext_path_obj is not None and ext_path_obj.is_file() else 0
     val_base_dir = ext_path_obj.parent if ext_path_obj is not None else (out_path_obj.parent if out_path_obj is not None else None)

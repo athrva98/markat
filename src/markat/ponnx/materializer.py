@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,48 @@ from onnx.external_data_helper import load_external_data_for_model
 
 from markat.egraph.core import ENode
 from markat.egraph.lazy_weights import WeightRecipeEvaluator
+
+#: Threshold (bytes) above which materialized protobufs spill to external data.
+EXTERNAL_DATA_THRESHOLD_BYTES = int(1.8 * 1024**3)
+
+
+def estimate_proto_bytes(model: ModelProto) -> int:
+    """Estimate serialized ``ModelProto`` byte size without hitting protobuf's 2 GiB cap.
+
+    In C++/upb protobuf, both ``SerializeToString()`` and ``ByteSize()`` raise
+    ``EncodeError`` once a model crosses signed 32-bit ``INT_MAX`` (~2 GiB).
+    Summing inline tensor payloads directly stays O(number of tensors) and safe.
+    """
+
+    def _tensor_bytes(t: TensorProto) -> int:
+        if t.data_location == TensorProto.EXTERNAL:
+            return 0
+        if t.raw_data:
+            return len(t.raw_data)
+        return (
+            len(t.float_data) * 4
+            + len(t.int32_data) * 4
+            + len(t.int64_data) * 8
+            + len(t.double_data) * 8
+            + len(t.uint64_data) * 8
+            + sum(len(s) for s in t.string_data)
+        )
+
+    def _graph_bytes(g: GraphProto) -> int:
+        total = sum(_tensor_bytes(init) for init in g.initializer)
+        for node in g.node:
+            for attr in node.attribute:
+                if attr.HasField("t"):
+                    total += _tensor_bytes(attr.t)
+                for sub_t in attr.tensors:
+                    total += _tensor_bytes(sub_t)
+                if attr.HasField("g"):
+                    total += _graph_bytes(attr.g)
+                for sub_g in attr.graphs:
+                    total += _graph_bytes(sub_g)
+        return total
+
+    return _graph_bytes(model.graph)
 from markat.ponnx.schema import (
     CHOICE_SITE_OP,
     PONNX_DOMAIN,
@@ -182,6 +225,8 @@ class MaterializationReport:
     evaluated_recipes: tuple[str, ...]
     skipped_recipes: tuple[str, ...]
     pruned_initializers: tuple[str, ...]
+    used_external_data: bool = False
+    output_path: str | None = None
 
 
 def _coerce_lockfile(
@@ -1064,6 +1109,9 @@ def materialize_onnx(
     validate_input: bool = True,
     recipe_table: WeightRecipeTable | None = None,
     base_weights: Mapping[str, torch.Tensor] | None = None,
+    output_path: str | Path | None = None,
+    external_data: bool | None = None,
+    external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
 ) -> tuple[ModelProto, MaterializationReport]:
     """Deterministically materialize a ``.ponnx`` model into a standard ``.onnx`` model.
 
@@ -1148,8 +1196,57 @@ def materialize_onnx(
     if model.ir_version == 0 or model.ir_version > 10:
         model.ir_version = 10
 
-    if check_model:
-        onnx.checker.check_model(model)
+    used_external_data = False
+    saved_output_path: str | None = None
+    if output_path is not None:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        saved_output_path = str(out_p)
+        byte_size = estimate_proto_bytes(model)
+        use_ext = (
+            external_data is True
+            or (external_data is None and byte_size >= external_data_threshold_bytes)
+        )
+        if use_ext:
+            data_name = f"{out_p.name}.data"
+            data_path = out_p.parent / data_name
+            if data_path.exists():
+                data_path.unlink()
+            onnx.save_model(
+                model,
+                str(out_p),
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location=data_name,
+                size_threshold=1024,
+            )
+            used_external_data = True
+            if check_model:
+                onnx.checker.check_model(str(out_p))
+        else:
+            onnx.save_model(model, str(out_p))
+            if check_model:
+                onnx.checker.check_model(model)
+    elif check_model:
+        if estimate_proto_bytes(model) >= external_data_threshold_bytes:
+            # Validate via external-data sidecar on a clone so protobuf's 2 GiB
+            # in-memory limit never blocks check_model and callers keep raw_data.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_onnx = Path(tmpdir) / "model.onnx"
+                clone = ModelProto()
+                clone.CopyFrom(model)
+                onnx.save_model(
+                    clone,
+                    str(tmp_onnx),
+                    save_as_external_data=True,
+                    all_tensors_to_one_file=True,
+                    location="model.onnx.data",
+                    size_threshold=1024,
+                )
+                onnx.checker.check_model(str(tmp_onnx))
+            used_external_data = True
+        else:
+            onnx.checker.check_model(model)
 
     mat_report = MaterializationReport(
         ponnx_version=ponnx_version,
@@ -1158,5 +1255,7 @@ def materialize_onnx(
         evaluated_recipes=evaluated_recipes,
         skipped_recipes=skipped_recipes,
         pruned_initializers=pruned_initializers,
+        used_external_data=used_external_data,
+        output_path=saved_output_path,
     )
     return model, mat_report
