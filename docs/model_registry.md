@@ -284,7 +284,7 @@ All rows below are **real hardware measurements** on `epic20-dev` (with the `tor
 | `lerobot/act_aloha_sim_transfer_cube_human` | 30 (17) | `12.022 → 7.392 ms` | **1.63x** (63.20 dB) | `3.827 ms` | `4.352 ms` | `0.88x` | **2.76x** | 54.07 dB / 0.999998 | `True` |
 | `lerobot/diffusion_pusht` (`unet_step`) | — | *OOM (`rc=-9`) on 12 GB Colab CPU RAM* | — | — | — | — | — | — | — |
 
-‡ **`lightglue_superpoint` note:** Unlocked by functionalizing `torch.export` in-place `aten.copy_` slice mutations inside `sigmoid_log_double_softmax()` (`src/markat/frontend/ingest.py`; `0.0 dB` all-zeros → `97.12 dB` CPU / `99.01 dB` CUDA vs PyTorch) and reshaping 0D singleton calibration inputs inside `_collect_onnx_internal_activation_ranges()` (`src/markat/ponnx/exporter.py`).
+‡ **`lightglue_superpoint` note:** Unlocked by functionalizing `torch.export` in-place `aten.copy_` slice mutations inside `sigmoid_log_double_softmax()` via `_functionalize_mutable_graph()` inside `export_ponnx()` (`src/markat/ponnx/exporter.py`; `0.0 dB` all-zeros → `97.12 dB` CPU / `99.01 dB` CUDA vs PyTorch) and reshaping 0D singleton calibration inputs inside `_collect_onnx_internal_activation_ranges()` (`src/markat/ponnx/exporter.py`).
 
 § **`smolvla_base` note:** `vision_model` was unlocked by pinning `dtype=meta_val.dtype` on implicit integer `aten.full` nodes in `_unwrap_exported_program()` (`src/markat/frontend/ingest.py`; `110.99 dB` CPU / `108.33 dB` CUDA vs PyTorch). Its `lm_expert` submodule expects 320-dim cross-attention KV projections inside `SmolVLMWithExpertModel` rather than standalone `LlamaModel` inputs.
 

@@ -214,37 +214,53 @@ def test_export_ponnx_functionalizes_inplace_slice_copy() -> None:
 
 
 def test_unwrap_exported_program_pins_implicit_full_int64_dtype() -> None:
-    """Implicit integer `torch.full((1, 4), 0)` must pin dtype=int64 so ONNX Where matches int64 indices."""
+    """Implicit integer `torch.full((1, 4), 0)` must pin dtype=int64 in FX and execute as int64 in ORT."""
+    from onnx import TensorProto
 
-    class _FullIndexPut(nn.Module):
+    class _FullWhere(nn.Module):
         def forward(self, mask: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
             pos = torch.full((1, 4), 0, device=mask.device)
-            pos[mask] = idx[mask]
-            return pos
+            return torch.where(mask, idx, pos)
 
-    model = _FullIndexPut().eval()
-    mask = torch.ones((1, 4), dtype=torch.bool)
+    model = _FullWhere().eval()
+    mask = torch.tensor([[True, False, True, False]], dtype=torch.bool)
     idx = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
     with torch.no_grad():
         ref = model(mask, idx).numpy()
 
     ep = torch.export.export(model, (mask, idx))
+    raw_full_nodes = [
+        n
+        for n in ep.module().graph.nodes
+        if n.op == "call_function" and "full" in str(n.target)
+    ]
+    assert raw_full_nodes
+    assert any("dtype" not in n.kwargs for n in raw_full_nodes)
+
     clean_gm = _unwrap_exported_program(ep)
+    pinned_full_nodes = [
+        n
+        for n in clean_gm.graph.nodes
+        if n.op == "call_function" and "full" in str(n.target)
+    ]
+    assert pinned_full_nodes
+    assert all(n.kwargs.get("dtype") == torch.int64 for n in pinned_full_nodes)
+
     pm, _ = export_ponnx(clean_gm, (mask, idx), enable_precision_choices=False)
     assert validate_ponnx(pm).valid
     m_onnx, _ = materialize_onnx(pm, {})
-    from onnx import TensorProto
-
-    where_nodes = [n for n in m_onnx.graph.node if n.op_type == "Where"]
-    assert where_nodes
-    const_dtypes = {
-        n.output[0]: a.t.data_type
+    assert m_onnx.graph.output[0].type.tensor_type.elem_type == TensorProto.INT64
+    const_dtypes = [
+        a.t.data_type
         for n in m_onnx.graph.node
         if n.op_type == "Constant"
         for a in n.attribute
         if a.name == "value" and a.HasField("t")
-    }
-    assert const_dtypes[where_nodes[0].input[2]] == TensorProto.INT64
+    ]
+    init_dtypes = [t.data_type for t in m_onnx.graph.initializer]
+    assert TensorProto.FLOAT not in const_dtypes
+    assert TensorProto.FLOAT not in init_dtypes
+
     feed = {inp.name: t.numpy() for inp, t in zip(m_onnx.graph.input, (mask, idx))}
     got = ort.InferenceSession(m_onnx.SerializeToString(), providers=["CPUExecutionProvider"]).run(
         None, feed
