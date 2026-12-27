@@ -609,3 +609,54 @@ def test_stage2_baseline_prec_seed_and_noisy_init_rejection() -> None:
     assert res_noisy.fell_back_to_baseline is True
 
 
+def test_unwrap_exported_program_copies_plain_get_attr_attributes() -> None:
+    """_unwrap_exported_program copies non-param/buffer/constant get_attr targets (torch 2.13+)."""
+    from types import SimpleNamespace
+    import torch.fx as fx
+    from markat.frontend.ingest import _unwrap_exported_program
+
+    ep_mod = nn.Module()
+    g = fx.Graph()
+    x = g.placeholder("x")
+    c_plain = g.get_attr("plain_const")
+    c_nested = g.get_attr("holder.scale")
+    c_tensor = g.get_attr("raw_tensor")
+    add1 = g.call_function(torch.add, (x, c_tensor))
+    mul1 = g.call_function(torch.mul, (add1, c_plain))
+    mul2 = g.call_function(torch.mul, (mul1, c_nested))
+    g.output(mul2)
+    ep_gm = SimpleNamespace(
+        graph=g,
+        named_parameters=lambda: [],
+        named_buffers=lambda: [],
+        named_modules=lambda: [],
+        plain_const=2.0,
+        holder=SimpleNamespace(scale=3.0),
+        raw_tensor=torch.tensor([1.0, 2.0]),
+    )
+
+    fake_ep = SimpleNamespace(
+        module=lambda: ep_gm,
+        constants={},
+        call_spec=None,
+    )
+    gm = _unwrap_exported_program(fake_ep)
+    out = gm(torch.tensor([3.0, 4.0]))
+    assert torch.allclose(out, torch.tensor([24.0, 36.0]))
+
+    # Missing attr on both root and ep_gm is skipped cleanly by our helper (then caught by FX).
+    g_miss = fx.Graph()
+    g_miss.output(g_miss.get_attr("does_not_exist"))
+    ep_miss = SimpleNamespace(
+        graph=g_miss,
+        named_parameters=lambda: [],
+        named_buffers=lambda: [],
+        named_modules=lambda: [],
+    )
+    import pytest
+    with pytest.raises(AttributeError, match="does_not_exist"):
+        _unwrap_exported_program(SimpleNamespace(module=lambda: ep_miss, constants={}, call_spec=None))
+    _ = ep_mod
+
+
+
