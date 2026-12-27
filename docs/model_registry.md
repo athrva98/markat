@@ -266,28 +266,82 @@ All rows below are **real hardware measurements** on `epic20-dev` (with the `tor
 
 | Model | Sites (MLAS / OV) | MLAS Base → `int8_dynamic` | MLAS Ratio (SQNR / Cos) | OV Base → `int8_static_qdq` | OV Speedup | OV SQNR / Cos | Finite |
 |---|---|---|---|---:|---|---|---|
+| `ETH-CVG/lightglue_superpoint` (matcher, `N=128`)‡ | 11 / 11 | `86.037 → 40.394 ms` | **2.13x** (21.73 dB / 0.996649) | `85.970 → 23.050 ms` | **3.73x** | 18.94 dB / 0.993607 | `True` |
 | `lerobot/act_aloha_sim_insertion_human` | 7 / 25 | `60.254 → 73.560 ms` | 0.82x (31.85 dB / 0.999674) | `56.936 → 19.450 ms` | **2.93x** | 18.17 dB / 0.992342 | `True` |
 | `lerobot/act_aloha_sim_transfer_cube_human` | 7 / 25 | `94.320 → 46.605 ms` | **2.02x** (35.85 dB / 0.999878) | `51.355 → 20.352 ms` | **2.52x** | 28.64 dB / 0.999391 | `True` |
 | `lerobot/diffusion_pusht` (`unet_step`) | 14 / 14 | `99.294 → 49.305 ms` | **2.01x** (59.02 dB / 0.999999) | `135.272 → 82.052 ms` | **1.65x** | 49.46 dB / 0.999995 | `True` |
 | `magic-leap-community/superpoint` (dense) | 1 / 4 | `26.284 ms` (0 `MMI`) | — (119.94 dB vs PT) | `19.554 → 14.984 ms` | **1.30x** | 27.17 dB / 0.999165 | `True` |
-| `ETH-CVG/lightglue_superpoint` (matcher, `N=128`)‡ | 11 / — | `86.037 → 40.394 ms` | **2.13x** (21.73 dB / 0.996649) | *`ov_fail`: rank-0 input at `site_0018`* | — | — | `True` (MLAS) |
+| `lerobot/smolvla_base` (`vision_model`)§ | 12 / 13 | `181.364 → 89.262 ms` | **2.03x** (12.96 dB / 0.975146) | `99.063 → 83.966 ms` | **1.18x** | 10.94 dB / 0.959280 | `True` |
 
 #### Tesla T4 — CUDA EP & TensorRT 10 EP FP16 vs Myelin
 
 | Model | Sites (Groups) | CUDA Base → Resolved | CUDA Speedup (SQNR) | TRT Myelin FP16 | Markat TRT FP16 | vs Myelin | vs CUDA Base | TRT SQNR / Cos | Finite |
 |---|---:|---|---:|---:|---:|---:|---:|---|---|
-| `magic-leap-community/superpoint` (dense) | 4 (4) | `4.871 → 2.524 ms` | **1.93x** (59.53 dB) | `1.322 ms` | `1.444 ms` | `0.92x` | **3.37x** | 51.39 dB / 0.999996 | `True` |
+| `lerobot/smolvla_base` (`vision_model`)§ | 14 (3) | `19.050 → 8.955 ms` | **2.13x** (48.63 dB) | `6.136 ms` | **`4.441 ms`** | **1.38x** | **4.29x** | 40.46 dB / 0.999955 | `True` |
 | `ETH-CVG/lightglue_superpoint` (matcher, `N=128`)‡ | 11 (3) | `6.417 → 6.602 ms` | `0.97x` (31.85 dB) | `2.883 ms` | **`2.876 ms`** | **1.00x** | **2.23x** | 29.07 dB / 0.999381 | `True` |
+| `lerobot/act_aloha_sim_insertion_human` | 30 (17) | `11.891 → 10.397 ms` | **1.14x** (51.21 dB) | `3.660 ms` | `3.831 ms` | `0.96x` | **3.10x** | 44.65 dB / 0.999984 | `True` |
+| `magic-leap-community/superpoint` (dense) | 4 (4) | `4.871 → 2.524 ms` | **1.93x** (59.53 dB) | `1.322 ms` | `1.444 ms` | `0.92x` | **3.37x** | 51.39 dB / 0.999996 | `True` |
+| `lerobot/act_aloha_sim_transfer_cube_human` | 30 (17) | `12.022 → 7.392 ms` | **1.63x** (63.20 dB) | `3.827 ms` | `4.352 ms` | `0.88x` | **2.76x** | 54.07 dB / 0.999998 | `True` |
+| `lerobot/diffusion_pusht` (`unet_step`) | — | *OOM (`rc=-9`) on 12 GB Colab CPU RAM* | — | — | — | — | — | — | — |
 
-‡ **`lightglue_superpoint` note:** Unlocked by functionalizing `torch.export` in-place `aten.copy_` slice mutations inside `sigmoid_log_double_softmax()` (`src/markat/frontend/ingest.py`); prior to this fix ONNX silently returned all zeros (`0.0 dB` vs PyTorch → now `97.12 dB` CPU / `99.01 dB` CUDA).
+‡ **`lightglue_superpoint` note:** Unlocked by functionalizing `torch.export` in-place `aten.copy_` slice mutations inside `sigmoid_log_double_softmax()` (`src/markat/frontend/ingest.py`; `0.0 dB` all-zeros → `97.12 dB` CPU / `99.01 dB` CUDA vs PyTorch) and reshaping 0D singleton calibration inputs inside `_collect_onnx_internal_activation_ranges()` (`src/markat/ponnx/exporter.py`).
 
-#### Known Phase 2 Gaps / Pending T4 Runs
+§ **`smolvla_base` note:** `vision_model` was unlocked by pinning `dtype=meta_val.dtype` on implicit integer `aten.full` nodes in `_unwrap_exported_program()` (`src/markat/frontend/ingest.py`; `110.99 dB` CPU / `108.33 dB` CUDA vs PyTorch). Its `lm_expert` submodule expects 320-dim cross-attention KV projections inside `SmolVLMWithExpertModel` rather than standalone `LlamaModel` inputs.
 
-| Model | Status | Exact Detail |
-|---|---|---|
-| `lerobot/act_aloha_sim_transfer_cube_human`, `act_aloha_sim_insertion_human`, `diffusion_pusht` | `pending_t4` | Verified on MLAS and OpenVINO EP CPU above; Colab T4 harness omitted `.cpu()` on LeRobot's auto-selected CUDA device (queued with Phase 3 T4 run). |
-| `lerobot/smolvla_base` (`vision_model`) | `onnx_dtype` | Exports `valid_ponnx=True` in FP32, then fails ORT validation on `Where` dtype mismatch (`tensor(int64)` vs `tensor(float)` at `site_0025`). |
-| `lerobot/smolvla_base` (`lm_expert`) | `submodule_io` | Action expert expects 320-dim cross-attention KV projections inside `SmolVLMWithExpertModel` rather than standalone `LlamaModel` inputs. |
+---
+
+### 7.3 Phase 3 — Hard Compiler Stress Tests, Detection, VLM, Audio & SLMs (19 Models, `#766`/`#768`/`#769`/`#770`/`#771`/`#772`/`#773`)
+
+Across EPIC 20 Phases 1–3, **38 unique real-weight Hugging Face models** verified `valid_ponnx=True` (ORT MLAS), **35 unique** verified on OpenVINO EP CPU (`ov_active=True`), and **34 unique** verified on Tesla T4 CUDA EP + TensorRT 10 EP FP16 (`trt_active_base=True`, `trt_active_markat=True`).
+
+#### Tesla T4 — CUDA EP & TensorRT 10 EP FP16 vs Myelin
+
+| Model | Sites (Groups) | CUDA Base → Resolved | CUDA Speedup (SQNR) | TRT Myelin FP16 | Markat TRT FP16 | vs Myelin | vs CUDA Base | TRT SQNR / Cos | Finite |
+|---|---:|---|---:|---:|---:|---:|---:|---|---|
+| `hustvl/yolos-tiny` | 15 (4) | `15.767 → 8.550 ms` | **1.84x** (55.70 dB) | `4.829 ms` | **`2.904 ms`** | **1.66x** | **5.43x** | 50.88 dB / 0.999996 | `True` |
+| `openai/clip-vit-base-patch16` (`vision_model`) | 14 (3) | `14.542 → 5.137 ms` | **2.83x** (44.87 dB) | `4.965 ms` | **`4.287 ms`** | **1.16x** | **3.39x** | 32.65 dB / 0.999730 | `True` |
+| `laion/clap-htsat-unfused` (`audio_model`) | 22 (17) | `10.313 → 4.533 ms` | **2.28x** (38.32 dB) | `2.272 ms` | **`2.202 ms`** | **1.03x** | **4.68x** | 39.30 dB / 0.999941 | `True` |
+| `HuggingFaceTB/SmolVLM-256M-Instruct` (`vision_model`) | 14 (3) | `85.548 → 33.592 ms` | **2.55x** (45.10 dB) | `18.484 ms` | **`18.164 ms`** | **1.02x** | **4.71x** | 37.81 dB / 0.999918 | `True` |
+| `amazon/chronos-t5-tiny` (`encoder`) | 8 (3) | `1.182 → 1.076 ms` | **1.10x** (60.82 dB) | `0.464 ms` | **`0.455 ms`** | **1.02x** | **2.60x** | 55.45 dB / 0.999999 | `True` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` (prefill)¶ | 31 (2) | `16.619 → 14.866 ms` | **1.12x** (-5.80 dB) | `5.898 ms` | **`5.824 ms`** | **1.01x** | **2.85x** | 0.43 dB / 0.342428 | `True` |
+| `facebook/wav2vec2-base-960h` | 23 (12) | `11.634 → 8.434 ms` | **1.38x** (45.58 dB) | `4.160 ms` | **`4.121 ms`** | **1.01x** | **2.82x** | 35.04 dB / 0.999855 | `True` |
+| `facebook/sam2.1-hiera-small` (`vision_encoder`) | 30 (22) | `48.979 → 28.181 ms` | **1.74x** (48.14 dB) | `9.026 ms` | **`9.059 ms`** | **1.00x** | **5.41x** | 41.12 dB / 0.999961 | `True` |
+| `depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf` | 41 (23) | `60.701 → 32.311 ms` | **1.88x** (58.88 dB) | `20.099 ms` | **`20.073 ms`** | **1.00x** | **3.02x** | 55.32 dB / 0.999999 | `True` |
+| `facebook/hubert-base-ls960` | 23 (12) | `13.077 → 7.319 ms` | **1.79x** (38.64 dB) | `4.152 ms` | `4.202 ms` | `0.99x` | **3.11x** | 36.30 dB / 0.999883 | `True` |
+| `google/owlvit-base-patch16` (`vision_model`, `768²`) | 14 (3) | `242.318 → 107.809 ms` | **2.25x** (53.62 dB) | `39.245 ms` | `40.193 ms` | `0.98x` | **6.03x** | 39.46 dB / 0.999943 | `True` |
+| `openmmlab/upernet-convnext-tiny` | 40 (21) | `122.558 → 63.116 ms` | **1.94x** (61.14 dB) | `49.050 ms` | `50.051 ms` | `0.98x` | **2.45x** | 54.72 dB / 0.999998 | `True` |
+| `SenseTime/deformable-detr` | 73 (22) | `64.420 → 64.414 ms` | **1.00x** (66.32 dB) | `47.961 ms` | `49.392 ms` | `0.97x` | **1.30x** | 58.66 dB / 0.999999 | `True` |
+| `openai/whisper-small` (`encoder`) | 15 (4) | `128.762 → 48.572 ms` | **2.65x** (51.10 dB) | `20.841 ms` | `22.142 ms` | `0.94x` | **5.82x** | 44.15 dB / 0.999981 | `True` |
+| `facebook/mask2former-swin-tiny-coco-panoptic` | 66 (37) | `63.797 → 53.719 ms` | **1.19x** (61.03 dB) | `16.155 ms` | `17.125 ms` | `0.94x` | **3.73x** | 47.59 dB / 0.999991 | `True` |
+| `facebook/detr-resnet-50` | 67 (21) | `17.839 → 13.272 ms` | **1.34x** (61.27 dB) | `4.410 ms` | `6.831 ms` | `0.65x` | **2.61x** | 55.66 dB / 0.999999 | `True` |
+| `usyd-community/vitpose-plus-small` (`dataset_index=0`) | 17 (6) | `8.206 → 5.556 ms` | **1.48x** (53.82 dB) | `1.737 ms` | `3.137 ms` | `0.55x` | **2.62x** | 46.54 dB / 0.999989 | `True` |
+| `Intel/dpt-hybrid-midas` | — | *OOM (`rc=-9`) on 12 GB Colab CPU RAM* | — | — | — | — | — | — | — |
+
+#### Local CPU — ORT MLAS (`int8_dynamic`) & OpenVINO EP (`int8_static_qdq`)
+
+| Model | MLAS Base → `int8_dynamic` | MLAS Ratio (SQNR / Cos) | OV Base → `int8_static_qdq` | OV Speedup | OV SQNR / Cos | Finite |
+|---|---|---|---:|---:|---|---|
+| `amazon/chronos-t5-tiny` (`encoder`) | `2.236 → 2.251 ms` | 0.99x (34.07 dB / 0.999804) | `10.074 → 1.129 ms` | **8.92x** | 33.87 dB / 0.999795 | `True` |
+| `openai/clip-vit-base-patch16` (`vision_model`) | `62.455 → 26.672 ms` | **2.34x** (9.51 dB / 0.946112) | `84.366 → 29.312 ms` | **2.88x** | 9.20 dB / 0.938399 | `True` |
+| `openmmlab/upernet-convnext-tiny` | `384.645 → 352.024 ms` | **1.09x** (37.30 dB / 0.999957) | `410.700 → 166.904 ms` | **2.46x** | 28.39 dB / 0.999287 | `True` |
+| `laion/clap-htsat-unfused` (`audio_model`) | `114.675 → 58.834 ms` | **1.95x** (17.81 dB / 0.991724) | `58.907 → 26.915 ms` | **2.19x** | 16.40 dB / 0.988509 | `True` |
+| `Intel/dpt-hybrid-midas` | `251.650 → 405.956 ms` | 0.62x (34.89 dB / 0.999982) | `266.943 → 136.443 ms` | **1.96x** | 37.46 dB / 0.999975 | `True` |
+| `usyd-community/vitpose-plus-small` (`dataset_index=0`) | `47.674 → 33.717 ms` | **1.41x** (25.66 dB / 0.998723) | `33.728 → 18.784 ms` | **1.80x** | 25.36 dB / 0.998545 | `True` |
+| `hustvl/yolos-tiny` | `63.707 → 39.016 ms` | **1.63x** (30.38 dB / 0.999542) | `48.999 → 29.330 ms` | **1.67x** | 29.15 dB / 0.999415 | `True` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` (prefill) | `27.785 → 24.500 ms` | **1.13x** (16.08 dB / 0.987607) | `52.210 → 32.547 ms` | **1.60x** | 15.61 dB / 0.986648 | `True` |
+| `facebook/wav2vec2-base-960h` | `52.756 → 30.853 ms` | **1.71x** (13.28 dB / 0.977461) | `52.520 → 33.704 ms` | **1.56x** | 13.95 dB / 0.979719 | `True` |
+| `facebook/hubert-base-ls960` | `43.812 → 40.996 ms` | **1.07x** (16.72 dB / 0.989545) | `53.705 → 34.574 ms` | **1.55x** | 13.54 dB / 0.978380 | `True` |
+| `facebook/sam2.1-hiera-small` (`vision_encoder`) | `290.283 → 210.511 ms` | **1.38x** (17.75 dB / 0.991593) | `90.311 → 64.012 ms` | **1.41x** | 17.29 dB / 0.990649 | `True` |
+| `facebook/detr-resnet-50` | `90.050 → 72.688 ms` | **1.24x** (33.02 dB / 0.999774) | `90.451 → 64.698 ms` | **1.40x** | 31.26 dB / 0.999630 | `True` |
+| `SenseTime/deformable-detr` | `474.302 → 476.596 ms` | **1.00x** (39.77 dB / 0.999947) | `161.082 → 115.578 ms` | **1.39x** | 22.46 dB / 0.997271 | `True` |
+| `openai/whisper-small` (`encoder`) | `388.255 → 210.932 ms` | **1.84x** (18.76 dB / 0.993480) | `306.757 → 226.948 ms` | **1.35x** | 18.44 dB / 0.992989 | `True` |
+| `google/owlvit-base-patch16` (`vision_model`, `768²`) | `664.121 → 388.806 ms` | **1.71x** (15.44 dB / 0.985668) | `561.200 → 429.306 ms` | **1.31x** | 15.37 dB / 0.985385 | `True` |
+| `facebook/mask2former-swin-tiny-coco-panoptic` | `306.177 → 356.595 ms` | 0.86x (26.39 dB / 0.998857) | `119.113 → 104.637 ms` | **1.14x** | 26.71 dB / 0.998944 | `True` |
+| `depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf` | `611.258 → 499.800 ms` | **1.22x** (38.77 dB / 0.999983) | `364.764 → 388.542 ms` | 0.94x | 30.92 dB / 0.999965 | `True` |
+| `HuggingFaceTB/SmolVLM-256M-Instruct` (`vision_model`) | `926.557 → 660.006 ms` | **1.40x** (6.86 dB / 0.893305) | `438.753 → 514.269 ms` | 0.85x | 6.87 dB / 0.893931 | `True` |
+| `Qwen/Qwen2.5-0.5B-Instruct` (prefill) | `75.771 ms` (`112.37 dB` vs PT) | *`valid_ponnx=True`; `m_dyn` hit 2 GiB proto limit* | — | — | — | `True` (base) |
+
+¶ **`SmolLM2-135M-Instruct` FP16 note:** Raw FP32 baseline matches PyTorch at `122.39 dB` (`cos=1.0`), while both TensorRT Myelin FP16 (`0.43 dB`) and CUDA FP16 (`-5.80 dB`) degrade logit parity in pure FP16. Pass `min_sqnr_db` / `min_cosine` to `resolve_ponnx()` to fall back to FP32 when strict accuracy floors apply.
 
 ---
 
