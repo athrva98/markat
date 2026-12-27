@@ -350,3 +350,262 @@ def test_stage2_run_ort_outputs_external_data_error_paths_and_norm_mid_graph(mon
     )
     assert _collect_fp16_norm_fp32_subgraph(g_plain_pow.node) == (set(), set())
 
+
+def test_resolve_cache_stream_hash_for_large_proto(monkeypatch, tmp_path: Path) -> None:
+    """_stream_model_hash / canonical_model_hash / CachedRuntimeOracle handle >2 GiB threshold."""
+    import markat.ponnx.materializer as mat_mod
+    from markat.benchmark.oracle import compute_latency_stats
+    from markat.resolve.cache import (
+        CachedRuntimeOracle,
+        HardwareFingerprint,
+        TimingCache,
+        _stream_model_hash,
+        canonical_model_hash,
+    )
+
+    # Include both raw_data initializer and float_data initializer to cover both branches.
+    w_raw = numpy_helper.from_array(np.ones((4, 4), dtype=np.float32), name="w_raw")
+    w_float = helper.make_tensor("w_float", TensorProto.FLOAT, [4], [1.0, 2.0, 3.0, 4.0], raw=False)
+    g = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w_raw"], ["m"]),
+            helper.make_node("Add", ["m", "w_float"], ["y"]),
+        ],
+        "hash_graph",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        initializer=[w_raw, w_float],
+    )
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+
+    h_stream_1 = _stream_model_hash(m)
+    h_stream_2 = _stream_model_hash(m)
+    assert h_stream_1 == h_stream_2
+    assert len(h_stream_1) == 64
+
+    monkeypatch.setattr(mat_mod, "EXTERNAL_DATA_THRESHOLD_BYTES", 1)
+    assert canonical_model_hash(m) == h_stream_1
+
+    class _DummyOracle:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def benchmark(self, model_path_or_proto, input_feed, warmup_iters=1, timed_iters=1, enable_profiling=False):
+            self.calls += 1
+            return compute_latency_stats([1.0, 1.0, 1.0], seed=0)
+
+    inner = _DummyOracle()
+    cache = TimingCache(cache_dir=tmp_path / "cache")
+    fp = HardwareFingerprint.detect(ep_name="CPUExecutionProvider")
+    cor = CachedRuntimeOracle(inner, cache, fingerprint=fp)
+    feed = {"x": np.zeros((1, 4), dtype=np.float32)}
+    s1 = cor.benchmark(m, feed)
+    s2 = cor.benchmark(m, feed)
+    assert s1.p50_ms == s2.p50_ms == 1.0
+    assert inner.calls == 1
+    assert cor.misses == 1
+    assert cor.hits == 1
+
+
+def test_ort_ep_oracle_spills_large_proto_to_external_data(monkeypatch) -> None:
+    """OrtEpOracle.benchmark spills unserialized >2 GiB ModelProto to temp external data."""
+    import markat.ponnx.materializer as mat_mod
+    from markat.benchmark.oracle import OrtEpOracle
+
+    w = numpy_helper.from_array(np.eye(4, dtype=np.float32), name="w")
+    g = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "ort_ext_graph",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        initializer=[w],
+    )
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+
+    monkeypatch.setattr(mat_mod, "EXTERNAL_DATA_THRESHOLD_BYTES", 1)
+    oracle = OrtEpOracle(providers=["CPUExecutionProvider"])
+    stats = oracle.benchmark(m, {"x": np.ones((1, 4), dtype=np.float32)}, warmup_iters=1, timed_iters=2)
+    assert stats.num_samples == 2
+    assert stats.p50_ms >= 0.0
+
+
+def test_stage2_check_model_safe_and_pipeline_external_data_save(monkeypatch, tmp_path: Path) -> None:
+    """_check_model_safe and resolve_ponnx output_path spill >2 GiB models cleanly."""
+    import markat.ponnx.materializer as mat_mod
+    import markat.resolve.pipeline as pipe_mod
+    import markat.resolve.stage2 as stage2_mod
+    from markat.resolve.pipeline import resolve_ponnx
+    from markat.resolve.stage2 import _check_model_safe
+
+    pm, x, _ = _build_tiny_linear_ponnx(dim=16)
+    m_plain, _ = materialize_onnx(pm, {
+        next(a.s.decode() for a in n.attribute if a.name == "choice_group_id"): 0
+        for n in pm.graph.node
+        if n.op_type == CHOICE_SITE_OP
+    })
+    # Direct external-data branch in _check_model_safe
+    _check_model_safe(m_plain, external_data_threshold_bytes=1)
+
+    monkeypatch.setattr(mat_mod, "EXTERNAL_DATA_THRESHOLD_BYTES", 1)
+    monkeypatch.setattr(pipe_mod, "EXTERNAL_DATA_THRESHOLD_BYTES", 1)
+    monkeypatch.setattr(stage2_mod, "EXTERNAL_DATA_THRESHOLD_BYTES", 1)
+    out_onnx = tmp_path / "resolved_ext.onnx"
+    sess_in = [vi.name for vi in m_plain.graph.input]
+    res = resolve_ponnx(
+        pm,
+        backend="cpu",
+        budget=2,
+        input_feed={sess_in[0]: x.numpy()},
+        warmup_iters=1,
+        initial_iters=2,
+        max_iters=2,
+        output_path=out_onnx,
+        cache_dir=tmp_path / "cache",
+    )
+    assert res.winning_model is not None
+    assert out_onnx.exists()
+    assert (tmp_path / "resolved_ext.onnx.data").exists()
+
+
+def test_stage2_baseline_prec_seed_and_noisy_init_rejection() -> None:
+    """Stage-2 evaluates c_uniform_base_prec and rejects noisy c_init with p > 0.05."""
+    from markat.benchmark.oracle import compute_latency_stats
+    from markat.ponnx import PONNX_DOMAIN, PONNX_OPSET_VERSION, make_choice_site_node
+    from markat.resolve.screener import Stage1ScreeningResult
+    from markat.resolve.stage2 import _extract_baseline_prec_indices, resolve_whole_graph
+
+    def _cg(op: str, tag: str):
+        return helper.make_graph(
+            [helper.make_node(op, ["x"], ["y"], name=f"{tag}_{op}")],
+            f"c_{tag}",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        )
+
+    # Site A: 0=base(Relu), 1=struct(Sigmoid), 2=base_fp16(Identity), 3=struct_fp16(Tanh)
+    # Site B: 0=base(Relu), 1=struct(Sigmoid), 2=fallback_prec(Identity), 3=struct_fp16(Tanh)
+    node_a = make_choice_site_node(
+        site_id="sa",
+        choice_group_id="ga",
+        candidates=[_cg("Relu", "a0"), _cg("Sigmoid", "a1"), _cg("Identity", "a2"), _cg("Tanh", "a3")],
+        candidate_meta=[
+            {"is_baseline": True},
+            {"is_baseline": False},
+            {"is_baseline": False, "precision": "fp16", "precision_source": "baseline"},
+            {"is_baseline": False, "precision": "fp16", "precision_source": "structural"},
+        ],
+        inputs=["inp"],
+        outputs=["mid"],
+    )
+    node_b = make_choice_site_node(
+        site_id="sb",
+        choice_group_id="gb",
+        candidates=[_cg("Relu", "b0"), _cg("Sigmoid", "b1"), _cg("Identity", "b2"), _cg("Tanh", "b3")],
+        candidate_meta=[
+            {"is_baseline": True},
+            {"is_baseline": False},
+            {"is_baseline": False, "precision": "fp16"},
+            {"is_baseline": False, "precision": "fp16", "precision_source": "structural"},
+        ],
+        inputs=["mid"],
+        outputs=["out"],
+    )
+    g = helper.make_graph(
+        [node_a, node_b],
+        "bp_seed_test",
+        [helper.make_tensor_value_info("inp", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 4])],
+    )
+    # Also exercise edge cases of _extract_baseline_prec_indices: missing/invalid meta & non-dict & duplicate group
+    extra_bad = helper.make_node(
+        "ChoiceSite",
+        ["mid"],
+        ["mid2"],
+        name="bad_site",
+        domain=PONNX_DOMAIN,
+        site_id="s_bad",
+        choice_group_id="g_bad",
+        candidate_meta_json=[b"not-json", b"[1, 2]"],
+    )
+    extra_nometa = helper.make_node(
+        "ChoiceSite",
+        ["mid"],
+        ["mid3"],
+        name="nometa_site",
+        domain=PONNX_DOMAIN,
+        site_id="s_nm",
+        choice_group_id="g_nm",
+    )
+    extra_dup = helper.make_node(
+        "ChoiceSite",
+        ["mid"],
+        ["mid4"],
+        name="dup_site",
+        domain=PONNX_DOMAIN,
+        site_id="s_dup",
+        choice_group_id="ga",
+    )
+    g_edge = helper.make_graph(
+        [node_a, extra_dup, node_b, extra_bad, extra_nometa],
+        "edge_test",
+        [helper.make_tensor_value_info("inp", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 4])],
+    )
+    # Note: node_b's idx=3 has precision_source=="baseline"? No, idx=2 has precision fallback only.
+    bp_map = _extract_baseline_prec_indices(g_edge)
+    assert bp_map == {"ga": 2, "gb": 2}
+
+    pm = helper.make_model(
+        g,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+
+    class _SeedOracle:
+        def benchmark(self, model, input_feed, warmup_iters=1, timed_iters=10, enable_profiling=False):
+            ops = tuple(
+                n.op_type for n in model.graph.node if n.name.startswith(("sa__", "sb__"))
+            )
+            # (0, 0) = (Relu, Relu): 10.0 ms stable
+            # (1, 1) = (Sigmoid, Sigmoid) c_init: p50=9.9 ms but huge variance -> NOT significant!
+            # (3, 3) = (Tanh, Tanh) c_uniform_top (struct_fp16): 12.0 ms (slower!)
+            # (2, 2) = (Identity, Identity) c_uniform_base_prec (base_fp16): 4.0 ms (fastest!)
+            if ops == ("Relu", "Relu"):
+                return compute_latency_stats([10.0] * 10, seed=0)
+            if ops == ("Sigmoid", "Sigmoid"):
+                return compute_latency_stats([1.0, 2.0, 3.0, 9.8, 9.9, 9.9, 18.0, 19.0, 20.0, 21.0], seed=0)
+            if ops == ("Tanh", "Tanh"):
+                return compute_latency_stats([12.0] * 10, seed=0)
+            if ops == ("Identity", "Identity"):
+                return compute_latency_stats([4.0] * 10, seed=0)
+            return compute_latency_stats([11.0] * 10, seed=0)
+
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"ga": 1, "gb": 1},
+        rankings={"ga": [1, 2, 3, 0], "gb": [1, 2, 3, 0]},
+        relative_latency_shares={"ga": 0.5, "gb": 0.5},
+    )
+    res = resolve_whole_graph(
+        pm,
+        stage1,
+        _SeedOracle(),
+        {"inp": np.ones((1, 4), dtype=np.float32)},
+        max_evaluations=4,
+        check_output_finite=False,
+    )
+    assert res.winning_choices == {"ga": 2, "gb": 2}
+    assert res.winning_stats.p50_ms == 4.0
+    assert res.fell_back_to_baseline is False
+
+    # Verify noisy c_init alone (budget=2) is statistically rejected and falls back to baseline.
+    res_noisy = resolve_whole_graph(
+        pm,
+        stage1,
+        _SeedOracle(),
+        {"inp": np.ones((1, 4), dtype=np.float32)},
+        max_evaluations=2,
+        check_output_finite=False,
+    )
+    assert res_noisy.winning_choices == {"ga": 0, "gb": 0}
+    assert res_noisy.fell_back_to_baseline is True
+
+

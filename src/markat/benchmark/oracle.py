@@ -28,7 +28,7 @@ import onnx
 import onnxruntime as ort
 import torch
 
-from markat.benchmark.runner import _build_feeds, _session_source
+from markat.benchmark.runner import _build_feeds, _has_external_data, _session_source
 
 _EP_ALIASES: dict[str, str] = {
     "cpu": "CPUExecutionProvider",
@@ -498,7 +498,36 @@ class OrtEpOracle:
     ) -> LatencyStats:
         _validate_iters(warmup_iters, timed_iters)
         self._validate_available_providers()
-        session_source = _session_source(model_path_or_proto)
+        temp_model_dir: tempfile.TemporaryDirectory[str] | None = None
+        if isinstance(model_path_or_proto, onnx.ModelProto) and not _has_external_data(
+            model_path_or_proto
+        ):
+            from markat.ponnx.materializer import (
+                EXTERNAL_DATA_THRESHOLD_BYTES,
+                estimate_proto_bytes,
+            )
+
+            if estimate_proto_bytes(model_path_or_proto) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+                temp_model_dir = tempfile.TemporaryDirectory(
+                    prefix="markat_ort_ext_",
+                    ignore_cleanup_errors=True,
+                )
+                tmp_onnx = Path(temp_model_dir.name) / "model.onnx"
+                clone = onnx.ModelProto()
+                clone.CopyFrom(model_path_or_proto)
+                onnx.save_model(
+                    clone,
+                    str(tmp_onnx),
+                    save_as_external_data=True,
+                    all_tensors_to_one_file=True,
+                    location="model.onnx.data",
+                    size_threshold=1024,
+                )
+                session_source: bytes | str = str(tmp_onnx)
+            else:
+                session_source = _session_source(model_path_or_proto)
+        else:
+            session_source = _session_source(model_path_or_proto)
 
         sess_opts = self.session_options
         temp_profile_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -555,6 +584,9 @@ class OrtEpOracle:
             if temp_profile_dir is not None:
                 gc.collect()
                 temp_profile_dir.cleanup()
+            if temp_model_dir is not None:
+                gc.collect()
+                temp_model_dir.cleanup()
 
     def _run_warmup(
         self,
