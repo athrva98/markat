@@ -6,6 +6,20 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
+### Added
+- Declarative EP capability YAML descriptors (`src/markat/backends/targets/{mlas_cpu,openvino_cpu,cuda_gpu,tensorrt_gpu,tpu_xla,qnn_htp}.yaml`), `TargetBackendProfile.from_yaml()`, `ponnx_precision_candidates`, `qdq_symmetry`, and cached 1-op live EP micro-probing (`probe_ep_capabilities()` in `src/markat/backends/probe.py`) (#762).
+- CPU-native `.ponnx` precision candidates (`int8_dynamic` via `DynamicQuantizeLinear + MatMulInteger` and calibrated `int8_static_qdq` with `uint8`/`int8` activation dialects and depthwise `Conv` `group > 1` FP32 preservation), lazy `w_transpose` weight recipe support, and profile-driven `export_ponnx(..., calibration_data=..., probe_ep=...)` candidate selection reading `TargetBackendProfile.ponnx_precision_candidates` (#764).
+- Measured real-model CPU benchmarks across ORT MLAS (`swin-tiny` `1.62x / 13.26 dB`, `convnext-tiny` `1.13x / 16.87 dB`, `deit-small` `0.83x / 17.22 dB`, `dinov2-base` `1.90x / 0.54 dB`) and OpenVINO EP CPU (`convnext-tiny` `2.21x / 17.36 dB`, `swin-tiny` `1.85x / 13.79 dB`, `deit-small` `1.45x / 18.37 dB`, `dinov2-base` `3.93x / 0.57 dB`) in `docs/model_registry.md`, `README.md`, and `docs/user-guide/targets-and-precision.md`.
+
+### Changed
+- Updated `openvino_cpu.yaml` to `symmetric_weight_asymmetric_act` (`uint8` activations + `int8` per-channel weights) and removed the hardcoded `if "tpu"` precision branch from `export_ponnx()`.
+
+### Fixed
+- Enforced `qdq_safe=True` on `int8_dynamic` (`|w_q[2k,n]| + |w_q[2k+1,n]| <= 128`) to prevent non-VNNI x86 AVX2 `vpmaddubsw` `int16` saturation (#764).
+- Captured non-float (`int64`/`bool`) site inputs during calibration so internal transformer ONNX tensors calibrate cleanly, and deduplicated shared transposed weight `DequantizeLinear` nodes with `t_cache` (#764).
+
 ## [1.0.1] - 2026-12-25
 
 ### Added

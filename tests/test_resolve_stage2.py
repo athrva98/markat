@@ -585,3 +585,75 @@ def test_stage2_helper_edge_branches() -> None:
 
     # 162->161: _candidate_order ignores out-of-range and duplicate indices
     assert _candidate_order("grp_a", 3, {"grp_a": [99, 1, 1, -1]}) == [1, 0, 2]
+
+
+def test_stage2_uniform_top_fallback_when_faster_p50_overlaps_ci() -> None:
+    """When uniform top seed has lower p50_ms but overlapping CI vs best, line 578-580 selects it."""
+    ponnx_model, _ = _make_two_site_ponnx(num_cands_a=2, num_cands_b=2)
+
+    class _OverlappingOracle:
+        def benchmark(
+            self,
+            model_path_or_proto: Any,
+            input_feed: Any,
+            warmup_iters: int = 10,
+            timed_iters: int = 50,
+            enable_profiling: bool = False,
+        ) -> LatencyStats:
+            _ = (input_feed, warmup_iters, timed_iters, enable_profiling)
+            sig = _signature_from_model(model_path_or_proto)
+            if sig == ("Relu", "Relu"):
+                return compute_latency_stats([10.0] * 10, seed=0)
+            if sig == ("Sigmoid", "Tanh"):
+                # p50=9.95 < 10.0, mean=9.99 < 10.0, CI overlaps 10.0 so
+                # _is_strictly_faster returns False while top_eval_saved is retained
+                # and _violates_monotonicity_floor also returns False.
+                return compute_latency_stats([9.95] * 6 + [10.05] * 4, seed=0)
+            return compute_latency_stats([12.0] * 10, seed=0)
+
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 1, "grp_b": 0},
+        rankings={"grp_a": [1, 0], "grp_b": [0, 1]},
+        relative_latency_shares={"grp_a": 0.5, "grp_b": 0.5},
+    )
+    result = resolve_whole_graph(
+        ponnx_model,
+        stage1,
+        _OverlappingOracle(),
+        {"model_in": np.ones((1, 4), dtype=np.float32)},
+        max_evaluations=10,
+    )
+    assert result.winning_choices == {"grp_a": 1, "grp_b": 1}
+    assert result.winning_stats.p50_ms == pytest.approx(9.95)
+    assert result.fell_back_to_baseline is False
+
+
+def test_stage2_pair_swap_improvement_and_budget_exhaustion() -> None:
+    """Pair-swap search discovers coupled optima and exits cleanly when budget runs out."""
+    ponnx_model, _ = _make_two_site_ponnx(num_cands_a=3, num_cands_b=3)
+    # In _make_two_site_ponnx: ops_a=(Relu,Sigmoid,Tanh), ops_b=(Relu,Tanh,Sigmoid).
+    # Uniform top is (2, 2)=(Tanh, Sigmoid); put optimum at (1, 1)=(Sigmoid, Tanh)
+    # so pair-swap (lines 560-565) discovers it after single-site moves stall at (0, 0).
+    table = {
+        ("Relu", "Relu"): 10.0,
+        ("Tanh", "Sigmoid"): 11.0,
+        ("Sigmoid", "Tanh"): 5.0,
+    }
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"grp_a": 0, "grp_b": 0},
+        rankings={"grp_a": [0, 1, 2], "grp_b": [0, 1, 2]},
+        relative_latency_shares={"grp_a": 0.5, "grp_b": 0.5},
+    )
+    feed = {"model_in": np.ones((1, 4), dtype=np.float32)}
+
+    oracle_full = _LookupOracle(table, default_ms=12.0, jitter_ms=0.05)
+    res_full = resolve_whole_graph(ponnx_model, stage1, oracle_full, feed, max_evaluations=20)
+    assert res_full.winning_choices == {"grp_a": 1, "grp_b": 1}
+    assert res_full.winning_stats.p50_ms == pytest.approx(5.0)
+
+    # Budget=7 covers: c_base (1), c_uniform_top (2), coord descent 4 moves (6),
+    # then exhausts inside the adjacent-site pair-swap loop (lines 554-555, 567, 569).
+    oracle_cap = _LookupOracle(table, default_ms=12.0, jitter_ms=0.05)
+    res_cap = resolve_whole_graph(ponnx_model, stage1, oracle_cap, feed, max_evaluations=7)
+    assert res_cap.evaluations_used == 7
+    assert res_cap.winning_choices == {"grp_a": 1, "grp_b": 1}
