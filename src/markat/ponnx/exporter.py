@@ -2230,11 +2230,23 @@ def _collect_onnx_internal_activation_ranges(
     sess = ort.InferenceSession(probe_model.SerializeToString(), providers=["CPUExecutionProvider"])
     internal_ranges: dict[str, tuple[float, float]] = {}
     local_inputs = [inp.name for inp in base_graph.input]
+    local_shapes = {
+        inp.name: tuple(d.dim_value for d in inp.type.tensor_type.shape.dim)
+        for inp in base_graph.input
+    }
     for s_idx in range(num_samples):
-        feed = {
-            local_name: captured_inputs[outer_name][s_idx]
-            for local_name, outer_name in zip(local_inputs, act_input_names)
-        }
+        feed: dict[str, np.ndarray] = {}
+        for local_name, outer_name in zip(local_inputs, act_input_names):
+            arr = captured_inputs[outer_name][s_idx]
+            exp_shape = local_shapes.get(local_name, ())
+            if (
+                exp_shape
+                and all(d == 1 for d in exp_shape)
+                and arr.size == 1
+                and arr.ndim != len(exp_shape)
+            ):
+                arr = np.asarray(arr).reshape(exp_shape)
+            feed[local_name] = arr
         outputs = sess.run(targets, feed)
         for t_name, arr in zip(targets, outputs):
             arr_f = np.asarray(arr, dtype=np.float32)

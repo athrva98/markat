@@ -355,6 +355,13 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
                 node.target = torch.all
             elif op_name == "_is_any_true":
                 node.target = torch.any
+            elif op_name == "full" and "dtype" not in node.kwargs:
+                # torch.onnx.export(dynamo=True) can lower implicit integer
+                # `aten.full(size, 0)` to FLOAT instead of FakeTensor's int64.
+                meta_val = node.meta.get("val")
+                meta_dtype = getattr(meta_val, "dtype", None)
+                if isinstance(meta_dtype, torch.dtype):
+                    node.kwargs = {**node.kwargs, "dtype": meta_dtype}
 
     # Erase dead guard assertion chains (aten.item / _local_scalar_dense / sym_ite / comparisons).
     changed = True

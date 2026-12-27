@@ -191,3 +191,80 @@ def test_unwrap_exported_program_functionalizes_inplace_slice_copy() -> None:
     ep_pure = torch.export.export(pure_model, (x_pure,))
     pure_gm = _unwrap_exported_program(ep_pure)
     assert torch.allclose(pure_gm(x_pure), pure_model(x_pure))
+
+
+def test_unwrap_exported_program_pins_implicit_full_int64_dtype() -> None:
+    """Implicit integer `torch.full((1, 4), 0)` must pin dtype=int64 so ONNX Where matches int64 indices."""
+
+    class _FullIndexPut(nn.Module):
+        def forward(self, mask: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+            pos = torch.full((1, 4), 0, device=mask.device)
+            pos[mask] = idx[mask]
+            return pos
+
+    model = _FullIndexPut().eval()
+    mask = torch.ones((1, 4), dtype=torch.bool)
+    idx = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+    with torch.no_grad():
+        ref = model(mask, idx).numpy()
+
+    ep = torch.export.export(model, (mask, idx))
+    clean_gm = _unwrap_exported_program(ep)
+    pm, _ = export_ponnx(clean_gm, (mask, idx), enable_precision_choices=False)
+    assert validate_ponnx(pm).valid
+    m_onnx, _ = materialize_onnx(pm, {})
+    from onnx import TensorProto
+
+    where_nodes = [n for n in m_onnx.graph.node if n.op_type == "Where"]
+    assert where_nodes
+    const_dtypes = {
+        n.output[0]: a.t.data_type
+        for n in m_onnx.graph.node
+        if n.op_type == "Constant"
+        for a in n.attribute
+        if a.name == "value" and a.HasField("t")
+    }
+    assert const_dtypes[where_nodes[0].input[2]] == TensorProto.INT64
+    feed = {inp.name: t.numpy() for inp, t in zip(m_onnx.graph.input, (mask, idx))}
+    got = ort.InferenceSession(m_onnx.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, feed
+    )[0]
+    assert got.dtype == np.int64
+    assert np.array_equal(got, ref)
+
+
+def test_collect_onnx_internal_activation_ranges_reshapes_scalar_to_rank1() -> None:
+    """0D captured scalar activations must reshape to match promoted [1] ONNX ValueInfo inputs."""
+    from onnx import TensorProto, helper
+
+    from markat.ponnx.exporter import _collect_onnx_internal_activation_ranges
+
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])
+    scale_vi = helper.make_tensor_value_info("scale", TensorProto.FLOAT, [1])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4])
+    w_init = helper.make_tensor("w", TensorProto.FLOAT, [4, 4], np.eye(4, dtype=np.float32).ravel())
+    graph = helper.make_graph(
+        [
+            helper.make_node("Div", ["x", "scale"], ["xs"]),
+            helper.make_node("MatMul", ["xs", "w"], ["y"]),
+        ],
+        "scalar_in_g",
+        [x_vi, scale_vi],
+        [y_vi],
+        initializer=[w_init],
+    )
+    captured = {
+        "outer_x": [np.ones((2, 4), dtype=np.float32)],
+        "outer_scale": [np.array(2.0, dtype=np.float32)],  # 0D scalar!
+    }
+    ranges = _collect_onnx_internal_activation_ranges(
+        graph,
+        ["outer_x", "outer_scale"],
+        captured,
+        {},
+        opset_version=17,
+    )
+    assert "xs" in ranges
+    lo, hi = ranges["xs"]
+    assert np.isclose(lo, 0.5)
+    assert np.isclose(hi, 0.5)
