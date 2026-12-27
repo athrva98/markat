@@ -3352,6 +3352,24 @@ def export_ponnx(
         ext_path_obj = Path(external_data_path)
         _write_external_data(base_initializers, ext_path_obj)
 
+    # Ensure every ChoiceGroup has uniform candidate menus across all its sites.
+    # Sites sharing a structural choice_group_id can diverge when a precision
+    # builder skips one site (e.g. depthwise Conv in int8_static_qdq). Keep
+    # existing IDs untouched whenever a group is already uniform.
+    def _candidate_menu_sig(meta: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+        return tuple(
+            "baseline" if m.get("is_baseline") else str(m.get("precision", "struct"))
+            for m in meta
+        )
+
+    group_sigs: dict[str, set[tuple[str, ...]]] = {}
+    for site in site_specs:
+        res = site_results[site.site_id]
+        if len(res.candidates) >= 2:
+            group_sigs.setdefault(site.choice_group_id, set()).add(
+                _candidate_menu_sig(res.candidate_meta)
+            )
+
     outer_nodes: list[NodeProto] = []
     choice_site_count = 0
     total_candidates = 0
@@ -3360,13 +3378,17 @@ def export_ponnx(
     for site in site_specs:
         res = site_results[site.site_id]
         if len(res.candidates) >= 2:
+            gid = site.choice_group_id
+            if len(group_sigs[gid]) > 1:
+                sig = _candidate_menu_sig(res.candidate_meta)
+                gid = f"{gid}__{'_'.join(sig)}"
             choice_site_count += 1
             total_candidates += len(res.candidates)
-            distinct_groups.add(site.choice_group_id)
+            distinct_groups.add(gid)
             outer_nodes.append(
                 make_choice_site_node(
                     site_id=site.site_id,
-                    choice_group_id=site.choice_group_id,
+                    choice_group_id=gid,
                     candidates=res.candidates,
                     candidate_meta=res.candidate_meta,
                     inputs=res.act_input_names,
