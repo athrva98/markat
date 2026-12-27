@@ -2230,11 +2230,23 @@ def _collect_onnx_internal_activation_ranges(
     sess = ort.InferenceSession(probe_model.SerializeToString(), providers=["CPUExecutionProvider"])
     internal_ranges: dict[str, tuple[float, float]] = {}
     local_inputs = [inp.name for inp in base_graph.input]
+    local_shapes = {
+        inp.name: tuple(d.dim_value for d in inp.type.tensor_type.shape.dim)
+        for inp in base_graph.input
+    }
     for s_idx in range(num_samples):
-        feed = {
-            local_name: captured_inputs[outer_name][s_idx]
-            for local_name, outer_name in zip(local_inputs, act_input_names)
-        }
+        feed: dict[str, np.ndarray] = {}
+        for local_name, outer_name in zip(local_inputs, act_input_names):
+            arr = captured_inputs[outer_name][s_idx]
+            exp_shape = local_shapes.get(local_name, ())
+            if (
+                exp_shape
+                and all(d == 1 for d in exp_shape)
+                and arr.size == 1
+                and arr.ndim != len(exp_shape)
+            ):
+                arr = np.asarray(arr).reshape(exp_shape)
+            feed[local_name] = arr
         outputs = sess.run(targets, feed)
         for t_name, arr in zip(targets, outputs):
             arr_f = np.asarray(arr, dtype=np.float32)
@@ -2983,6 +2995,31 @@ def _search_lifted_site(
     return island, pareto
 
 
+def _graph_has_mutable_op(gm: fx.GraphModule) -> bool:
+    """Return True if an FX graph contains any in-place mutating ``call_function`` op."""
+    for node in gm.graph.nodes:
+        if node.op != "call_function":
+            continue
+        schema = getattr(node.target, "_schema", None)
+        if schema is not None and getattr(schema, "is_mutable", False):
+            return True
+    return False
+
+
+def _functionalize_mutable_graph(gm: fx.GraphModule, ex_tuple: tuple[Any, ...]) -> fx.GraphModule:
+    """Functionalize impure in-place view writes before SSA site partitioning.
+
+    ``export_onnx`` exports unfunctionalized ``aten.copy_`` writes cleanly, and
+    downstream FX passes (``idiom_diagnostics``, ``loop_hoister``) inspect those
+    mutations after ``ingest_model``. Only ``export_ponnx`` splits the graph into
+    independent SSA ONNX subgraphs where zero-user ``aten.copy_`` nodes are dropped.
+    """
+    from markat.frontend.ingest import _unwrap_exported_program
+
+    ep = torch.export.export(gm, ex_tuple).run_decompositions({})
+    return _unwrap_exported_program(ep)
+
+
 def export_ponnx(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -3024,6 +3061,9 @@ def export_ponnx(
         gm = model  # type: ignore[assignment]
     else:
         gm = ingest_model(model, ex_tuple)
+        propagate_metadata(gm, ex_tuple)
+    if _graph_has_mutable_op(gm):
+        gm = _functionalize_mutable_graph(gm, ex_tuple)
         propagate_metadata(gm, ex_tuple)
     _fold_static_shape_queries(gm)
     _bind_optional_sdpa_placeholders(gm, ex_tuple)
@@ -3352,6 +3392,24 @@ def export_ponnx(
         ext_path_obj = Path(external_data_path)
         _write_external_data(base_initializers, ext_path_obj)
 
+    # Ensure every ChoiceGroup has uniform candidate menus across all its sites.
+    # Sites sharing a structural choice_group_id can diverge when a precision
+    # builder skips one site (e.g. depthwise Conv in int8_static_qdq). Keep
+    # existing IDs untouched whenever a group is already uniform.
+    def _candidate_menu_sig(meta: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+        return tuple(
+            "baseline" if m.get("is_baseline") else str(m.get("precision", "struct"))
+            for m in meta
+        )
+
+    group_sigs: dict[str, set[tuple[str, ...]]] = {}
+    for site in site_specs:
+        res = site_results[site.site_id]
+        if len(res.candidates) >= 2:
+            group_sigs.setdefault(site.choice_group_id, set()).add(
+                _candidate_menu_sig(res.candidate_meta)
+            )
+
     outer_nodes: list[NodeProto] = []
     choice_site_count = 0
     total_candidates = 0
@@ -3360,13 +3418,17 @@ def export_ponnx(
     for site in site_specs:
         res = site_results[site.site_id]
         if len(res.candidates) >= 2:
+            gid = site.choice_group_id
+            if len(group_sigs[gid]) > 1:
+                sig = _candidate_menu_sig(res.candidate_meta)
+                gid = f"{gid}__{'_'.join(sig)}"
             choice_site_count += 1
             total_candidates += len(res.candidates)
-            distinct_groups.add(site.choice_group_id)
+            distinct_groups.add(gid)
             outer_nodes.append(
                 make_choice_site_node(
                     site_id=site.site_id,
-                    choice_group_id=site.choice_group_id,
+                    choice_group_id=gid,
                     candidates=res.candidates,
                     candidate_meta=res.candidate_meta,
                     inputs=res.act_input_names,

@@ -194,7 +194,24 @@ Measured with `onnxruntime-gpu 1.32.0` + TensorRT 10 (`libnvinfer.so.10`, `trt_f
 
 *(For reference, unconstrained all-FP16 regresses on MLAS x86 CPU at `0.51x–0.90x`; on OpenVINO EP it reached `1.13x` on `swin-tiny` and `0.92x–1.01x` on the other three. `int8_dynamic` enforces `qdq_safe=True` so adjacent weight pairs satisfy `|w_q[2k]|+|w_q[2k+1]| <= 128` for AVX2 `vpmaddubsw` safety. \*`dinov2-base` low SQNR is inherent to per-tensor activation quantization on outlier channels; enforce `min_sqnr_db` in `resolve_ponnx()` to fall back to FP32. On ORT `1.32.0` MLAS via `examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep cpu`, Markat FP16 measured `67.059 -> 45.960 ms` (`1.46x`, `53.26 dB`, `cos=0.999999`, `True`).)*
 
-See **[`docs/model_registry.md`](docs/model_registry.md)** for the full living registry including the 22+ vision/dense-prediction matrix, NVIDIA L4, Google TPU `v5e1` (JAX/XLA), and known open gaps.
+### Expanded Robotics, Detection, SLAM, Audio & Edge Highlights (EPIC 20)
+
+Across object detection, embodied manipulation policies (`lerobot`), visual SLAM matchers, 3D metric depth, segmentation, human pose, compact VLMs, audio/speech, time-series telemetry, and on-device SLMs, **38 unique real-weight Hugging Face models** verified `valid_ponnx=True` (ORT MLAS CPU), **35 unique** verified on OpenVINO EP CPU (`ov_active=True`), and **34 unique** verified on Tesla T4 CUDA EP + TensorRT 10 EP FP16 (`trt_active_base=True`, `trt_active_markat=True`):
+
+| Model | Domain | T4 TRT vs Myelin / vs CUDA | OpenVINO EP (`int8_static_qdq`) | MLAS (`int8_dynamic`) |
+|---|---|---:|---:|---:|
+| `hustvl/yolos-tiny` | Object Detection | **1.66x / 5.43x** (`50.88 dB`) | **1.67x** (`29.15 dB`) | **1.63x** (`30.38 dB`) |
+| `lerobot/smolvla_base` (`vision_model`) | Embodied VLA | **1.38x / 4.29x** (`40.46 dB`) | **1.18x** (`10.94 dB`) | **2.03x** (`12.96 dB`) |
+| `openai/clip-vit-base-patch16` (`vision_model`) | Vision-Language | **1.16x / 3.39x** (`32.65 dB`) | **2.88x** (`9.20 dB`) | **2.34x** (`9.51 dB`) |
+| `timm/mobilenetv3_large_100.ra_in1k` | Mobile CNN | **1.17x / 2.34x** (`47.49 dB`) | **1.52x** (`19.74 dB`) | `0.82x` (`40.67 dB`) |
+| `ETH-CVG/lightglue_superpoint` (matcher, `N=128`) | Visual SLAM | **1.00x / 2.23x** (`29.07 dB`) | **3.73x** (`18.94 dB`) | **2.13x** (`21.73 dB`) |
+| `lerobot/act_aloha_sim_transfer_cube_human` | Manipulation Policy | `0.88x` / **2.76x** (`54.07 dB`) | **2.52x** (`28.64 dB`) | **2.02x** (`35.85 dB`) |
+| `lerobot/act_aloha_sim_insertion_human` | Manipulation Policy | `0.96x` / **3.10x** (`44.65 dB`) | **2.93x** (`18.17 dB`) | `0.82x` (`31.85 dB`) |
+| `laion/clap-htsat-unfused` (`audio_model`) | Edge Audio | **1.03x / 4.68x** (`39.30 dB`) | **2.19x** (`16.40 dB`) | **1.95x** (`17.81 dB`) |
+| `amazon/chronos-t5-tiny` (`encoder`) | Time-Series | **1.02x / 2.60x** (`55.45 dB`) | **8.92x** (`33.87 dB`) | `0.99x` (`34.07 dB`) |
+| `facebook/mask2former-swin-tiny-coco-panoptic` | Panoptic Seg. | `0.94x` / **3.73x** (`47.59 dB`) | **1.14x** (`26.71 dB`) | `0.86x` (`26.39 dB`) |
+
+See **[`docs/model_registry.md`](docs/model_registry.md)** for the full living registry including all 38 EPIC 20 models, the 22+ vision/dense-prediction matrix, NVIDIA L4, Google TPU `v5e1` (JAX/XLA), and known open gaps.
 
 ## Examples
 

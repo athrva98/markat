@@ -192,6 +192,61 @@ def _translate_torchscript_static(script_mod: torch.jit.ScriptModule) -> fx.Grap
     return gm
 
 
+_EXPORT_GUARD_ASSERT_NAMES: frozenset[str] = frozenset(
+    {"_assert_scalar", "_assert_async"}
+)
+_EXPORT_DEAD_GUARD_OPS: frozenset[Any] = frozenset(
+    {
+        operator.eq,
+        operator.ne,
+        operator.ge,
+        operator.gt,
+        operator.le,
+        operator.lt,
+        torch.all,
+        torch.any,
+    }
+)
+_EXPORT_DEAD_GUARD_NAMES: frozenset[str] = frozenset(
+    {
+        "item",
+        "_local_scalar_dense",
+        "sym_ite",
+        "eq",
+        "ne",
+        "ge",
+        "gt",
+        "le",
+        "lt",
+        "all",
+        "any",
+        "_is_all_true",
+        "_is_any_true",
+    }
+)
+
+
+def _target_op_name(target: Any) -> str:
+    packet = getattr(target, "overloadpacket", target)
+    name = getattr(packet, "__name__", "")
+    if name:
+        return str(name)
+    return str(target).split(".")[-1]
+
+
+def _is_export_guard_assert(target: Any) -> bool:
+    return _target_op_name(target) in _EXPORT_GUARD_ASSERT_NAMES
+
+
+def _is_dead_guard_node(node: fx.Node) -> bool:
+    if node.op != "call_function" or node.users:
+        return False
+    if node.target in _EXPORT_DEAD_GUARD_OPS:
+        return True
+    name = _target_op_name(node.target)
+    return name in _EXPORT_DEAD_GUARD_NAMES
+
+
 def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule:
     """Convert an `ExportedProgram` into a clean, mutable, guard-free `fx.GraphModule`."""
     ep_gm = ep.module()
@@ -257,6 +312,8 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
     for node in ep_gm.graph.nodes:
         if node.op == "call_module" and str(node.target) == "_guards_fn":
             continue
+        if node.op == "call_function" and _is_export_guard_assert(node.target):
+            continue
         if (
             node.op == "output"
             and is_single_tensor_return
@@ -269,6 +326,33 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
             val_map[node] = new_graph.output(mapped_inner)
         else:
             val_map[node] = new_graph.node_copy(node, lambda n: val_map[n])
+
+    # Lower any surviving aten._is_all_true / aten._is_any_true nodes to torch.all / torch.any
+    # so ONNX opset 17 export succeeds even on live boolean reductions.
+    for node in list(new_graph.nodes):
+        if node.op == "call_function":
+            op_name = _target_op_name(node.target)
+            if op_name == "_is_all_true":
+                node.target = torch.all
+            elif op_name == "_is_any_true":
+                node.target = torch.any
+            elif op_name == "full" and "dtype" not in node.kwargs:
+                # torch.onnx.export(dynamo=True) can lower implicit integer
+                # `aten.full(size, 0)` to FLOAT instead of FakeTensor's int64.
+                meta_val = node.meta.get("val")
+                meta_dtype = getattr(meta_val, "dtype", None)
+                if isinstance(meta_dtype, torch.dtype):
+                    node.kwargs = {**node.kwargs, "dtype": meta_dtype}
+
+    # Erase dead guard assertion chains (aten.item / _local_scalar_dense / sym_ite / comparisons).
+    changed = True
+    while changed:
+        changed = False
+        for node in reversed(list(new_graph.nodes)):
+            if _is_dead_guard_node(node):
+                new_graph.erase_node(node)
+                changed = True
+    new_graph.lint()
 
     gm = fx.GraphModule(root, new_graph)
     gm.eval()
