@@ -822,7 +822,7 @@ def test_ponnx_rule_names_includes_all_native_suites() -> None:
         standard_rule_names,
         unified_ported_rule_names,
     )
-    from markat.ponnx.exporter import _ponnx_rule_names
+    from markat.ponnx.exporter import _UNMATERIALIZABLE_PONNX_RULES, _ponnx_rule_names
 
     rules = _ponnx_rule_names()
     assert len(rules) == len(set(rules))
@@ -837,7 +837,10 @@ def test_ponnx_rule_names_includes_all_native_suites() -> None:
         suite = suite_fn()
         assert suite
         for name in suite:
-            assert name in rules
+            if name in _UNMATERIALIZABLE_PONNX_RULES:
+                assert name not in rules
+            else:
+                assert name in rules
 
 
 def test_export_ponnx_accepts_layernorm_subclass() -> None:

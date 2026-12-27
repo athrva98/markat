@@ -397,3 +397,165 @@ def test_materialize_candidate_fx_ops_layout_opaque_and_zero_bias_shift() -> Non
     assert z_wn == ["gw"]
     assert recipes == {}
     assert act_ex and w_ex
+
+
+def test_lift_site_to_egraph_unliftable_args_fall_back_to_opaque() -> None:
+    """When operands or attributes cannot be lifted statically, _lift_site_to_egraph falls back cleanly to opaque_fx."""
+    from torch.fx.passes.shape_prop import TensorMetadata
+
+    class _Mods(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gn = nn.GroupNorm(2, 4, affine=False)
+            self.gn_aff = nn.GroupNorm(2, 4, affine=True)
+            self.ln = nn.LayerNorm(4, elementwise_affine=False)
+            self.ln_aff = nn.LayerNorm(4, elementwise_affine=True)
+            self.rms = nn.RMSNorm(4, elementwise_affine=False)
+            self.rms_aff = nn.RMSNorm(4, elementwise_affine=True)
+            self.id = nn.Identity()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.id(x)
+
+    g = fx.Graph()
+    x = g.placeholder("x")
+    x.meta["tensor_meta"] = TensorMetadata(shape=torch.Size((1, 4, 2, 2)), dtype=torch.float32, requires_grad=False, stride=None, memory_format=None, is_quantized=False, qparams={})
+    x.meta["val"] = torch.empty((1, 4, 2, 2))
+    nodes = [
+        g.call_module("gn", (None,)),
+        g.call_module("gn_aff", (x,)),
+        g.call_module("ln", (None,)),
+        g.call_module("ln_aff", (x,)),
+        g.call_module("rms", (None,)),
+        g.call_module("rms_aff", (x,)),
+        g.call_module("id", (None,)),
+        g.call_function(torch.ops.aten.dropout.default, (None, 0.1, False)),
+        g.call_function(torch.ops.aten.linear.default, (None, x)),
+        g.call_function(torch.ops.aten.addmm.default, (x, x, x), {"alpha": 2}),
+        g.call_function(torch.ops.aten.addmm.default, (None, x, x)),
+        g.call_function(torch.ops.aten.conv2d.default, (None, x)),
+        g.call_function(torch.ops.aten.conv1d.default, (None, x)),
+        g.call_function(torch.ops.aten.layer_norm.default, (None, (4,))),
+        g.call_function(torch.ops.aten.rms_norm.default, (None, (4,))),
+        g.call_function(torch.ops.aten.scaled_dot_product_attention.default, (None, x, x)),
+        g.call_function(torch.ops.aten.transpose.int, (None, 0, 1)),
+        g.call_function(torch.ops.aten.t.default, (None,)),
+        g.call_function(torch.ops.aten.permute.default, (None, [0, 1, 2, 3])),
+        g.call_function(torch.ops.aten.view.default, (None, [1, 4, 4])),
+        g.call_function(torch.ops.aten.contiguous.default, (None,)),
+        g.call_function(torch.ops.aten.squeeze.dim, (None, 0)),
+        g.call_function(torch.ops.aten.unsqueeze.default, (None, 0)),
+        g.call_function(torch.ops.aten.cat.default, ([None, x], 0)),
+        g.call_function(torch.ops.aten.slice.Tensor, (None, 0, 0, 1, 1)),
+        g.call_function(torch.ops.aten.slice.Tensor, (x, 9, 0, 1, 1)),
+        g.call_function(torch.ops.aten.expand.default, (None, [1, 4, 2, 2])),
+    ]
+    g.output(nodes[-1])
+    gm = fx.GraphModule(_Mods().eval(), g)
+    site = ChoiceSiteSpec(
+        site_id="s_fb",
+        choice_group_id="g_fb",
+        nodes=tuple(nodes),
+        input_names=("x",),
+        output_names=(nodes[-1].name,),
+        template_signature=None,
+    )
+    # Pass empty base_weights so affine norm weights/biases are missing and cleanly skipped.
+    lifted = _lift_site_to_egraph(gm, site, {})
+    assert lifted.sink_cids
+    assert len(lifted.opaque_fx_nodes) >= 18
+
+
+def test_lift_site_to_egraph_optional_and_method_branches() -> None:
+    """Covers optional affine/bias/mask branches, call_method layout ops, and BatchNorm variants."""
+    from torch.fx.passes.shape_prop import TensorMetadata
+
+    class _CustomAct(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _BnWithDrop(nn.BatchNorm2d):
+        def __init__(self) -> None:
+            super().__init__(4, affine=False)
+            self.drop = nn.Dropout(0.1)
+            self.act = _CustomAct()
+
+    class _BnCustomAct(nn.BatchNorm2d):
+        def __init__(self) -> None:
+            super().__init__(4, affine=False)
+            self.drop = nn.Identity()
+            self.act = _CustomAct()
+
+    class _Mods(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bn_d = _BnWithDrop()
+            self.bn_c = _BnCustomAct()
+            self.bn_no_aff = nn.BatchNorm2d(4, affine=False)
+            self.id = nn.Identity()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.id(x)
+
+    g = fx.Graph()
+    x = g.placeholder("x")
+    w4 = g.placeholder("w4")
+    x.meta["tensor_meta"] = TensorMetadata(shape=torch.Size((1, 4, 2, 2)), dtype=torch.float32, requires_grad=False, stride=None, memory_format=None, is_quantized=False, qparams={})
+    x.meta["val"] = torch.empty((1, 4, 2, 2))
+    w4.meta["tensor_meta"] = TensorMetadata(shape=torch.Size((4, 4, 1, 1)), dtype=torch.float32, requires_grad=False, stride=None, memory_format=None, is_quantized=False, qparams={})
+    w4.meta["val"] = torch.empty((4, 4, 1, 1))
+    no_shape = g.placeholder("no_shape")
+    nodes = [
+        g.call_module("bn_d", (x,)),
+        g.call_module("bn_c", (x,)),
+        g.call_module("bn_no_aff", (x,)),
+        g.call_module("bn_no_aff", (None,)),
+        g.call_method("clone", (x,)),
+        g.call_method("detach", (x,)),
+        g.call_method("transpose", (x, 0, 1)),
+        g.call_method("permute", (x, (0, 2, 3, 1))),
+        g.call_method("permute", (x, ("bad",))),
+        g.call_method("reshape", (x, (1, 4, 4))),
+        g.call_method("contiguous", (None,)),
+        g.call_method("contiguous", (x,)),
+        g.call_function(torch.ops.aten.conv2d.default, (x, w4, None)),
+        g.call_function(torch.ops.aten.conv2d.default, (x, None)),
+        g.call_function(torch.ops.aten.conv1d.default, (x, w4, None)),
+        g.call_function(torch.ops.aten.conv1d.default, (x, None)),
+        g.call_function(torch.ops.aten.layer_norm.default, (x, (2,), None, None, 1e-5)),
+        g.call_function(torch.ops.aten.layer_norm.default, (x, (2,), None)),
+        g.call_function(torch.ops.aten.rms_norm.default, (x, (2,), None, 1e-6)),
+        g.call_function(torch.ops.aten.scaled_dot_product_attention.default, (x, x, x, None)),
+        g.call_function(torch.ops.aten.scaled_dot_product_attention.default, (x, None, x)),
+        g.call_function(torch.ops.aten.linear.default, (x, w4, None)),
+        g.call_function(torch.ops.aten.linear.default, (x, None)),
+        g.call_function(torch.ops.aten.addmm.default, (x, None, w4)),
+        g.call_function(torch.ops.aten.addmm.default, (x, x, None)),
+        g.call_function(torch.ops.aten.cat.default, ([x], 0)),
+        g.call_function(torch.ops.aten.slice.Tensor, (no_shape, 0, 0, 1, 1)),
+        g.call_function(torch.ops.aten.slice.Tensor, (x, 0, 0, 1, 2)),
+        g.call_function(torch.ops.aten.expand.default, (x, ("bad",))),
+        g.call_function(torch.ops.aten.dropout.default, (x, 0.5, True)),
+    ]
+    g.output(nodes[-1])
+    gm = fx.GraphModule(_Mods().eval(), g)
+    base_w = {
+        "bn_d.running_mean": torch.zeros(4),
+        "bn_d.running_var": torch.ones(4),
+        "bn_c.running_mean": torch.zeros(4),
+        "bn_c.running_var": torch.ones(4),
+        "bn_no_aff.running_mean": torch.zeros(4),
+        "bn_no_aff.running_var": torch.ones(4),
+    }
+    site = ChoiceSiteSpec(
+        site_id="s_opt",
+        choice_group_id="g_opt",
+        nodes=tuple(nodes),
+        input_names=("x", "w4", "no_shape"),
+        output_names=(nodes[-1].name,),
+        template_signature=None,
+    )
+    lifted = _lift_site_to_egraph(gm, site, base_w)
+    ops = {n.op for c in lifted.eg.classes.values() for n in c.nodes}
+    assert {"batch_norm", "clone", "detach", "transpose", "permute", "reshape", "contiguous", "conv2d", "conv1d", "layer_norm", "rms_norm", "sdpa", "linear"}.issubset(ops)
+    assert len(lifted.opaque_fx_nodes) >= 10
