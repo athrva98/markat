@@ -265,3 +265,194 @@ def test_swiglu_geglu_and_linear_norm_affine_ponnx_ort_parity() -> None:
             sess = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"])
             got = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
             assert np.allclose(got, ref, atol=1e-4), f"{type(mod).__name__} c{choice_idx} max_diff={np.max(np.abs(got-ref))}"
+
+
+def test_precision_slots_never_starved_by_structural_candidates_and_max_k_2() -> None:
+    """Structural Pareto candidates must never evict FP16 precision candidates."""
+    import json
+
+    class _SwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.RMSNorm(16)
+            self.gate = nn.Linear(16, 32, bias=False)
+            self.up = nn.Linear(16, 32, bias=False)
+            self.down = nn.Linear(32, 16, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.norm(x)
+            return self.down(F.silu(self.gate(h)) * self.up(h))
+
+    torch.manual_seed(0)
+    mod = _SwiGLU().eval()
+    x = torch.randn(1, 4, 16)
+    with torch.no_grad():
+        ref = mod(x).numpy()
+
+    pm4, _ = export_ponnx(
+        mod,
+        (x,),
+        target_profile=TargetBackendProfile.tensorrt_orin(),
+        enable_precision_choices=True,
+        precision_choices=("fp16",),
+        max_k=4,
+    )
+    assert validate_ponnx(pm4).valid
+    sites = [nd for nd in pm4.graph.node if nd.op_type == CHOICE_SITE_OP]
+    assert sites
+    found_both = False
+    for nd in sites:
+        meta = [json.loads(s.decode()) for s in next(a.strings for a in nd.attribute if a.name == "candidate_meta_json")]
+        sources = {m.get("precision_source") for m in meta if m.get("precision") == "fp16"}
+        assert "baseline" in sources, f"FP16 starved on {nd.name}: meta={meta}"
+        if "structural" in sources:
+            found_both = True
+            cands = next(a.graphs for a in nd.attribute if a.name == "candidates")
+            assert len(cands) == 4
+            gid = next(a.s.decode() for a in nd.attribute if a.name == "choice_group_id")
+            for ci in range(len(cands)):
+                mat, _ = materialize_onnx(pm4, {gid: ci}, check_model=True)
+                sess = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"])
+                got = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]
+                assert np.allclose(got, ref, atol=5e-2)
+    assert found_both, "Expected at least one site with both baseline and structural FP16 candidates"
+
+    # max_k=2 must reserve the single alt slot for base_graph FP16.
+    pm2, _ = export_ponnx(
+        mod,
+        (x,),
+        target_profile=TargetBackendProfile.tensorrt_orin(),
+        enable_precision_choices=True,
+        precision_choices=("fp16",),
+        max_k=2,
+    )
+    assert validate_ponnx(pm2).valid
+    for nd in pm2.graph.node:
+        if nd.op_type == CHOICE_SITE_OP:
+            meta2 = [json.loads(s.decode()) for s in next(a.strings for a in nd.attribute if a.name == "candidate_meta_json")]
+            assert len(meta2) == 2
+            assert meta2[1].get("precision") == "fp16"
+            assert meta2[1].get("precision_source") == "baseline"
+
+    # max_k=3 with two precisions exercises the outer/inner max_k saturation breaks.
+    pm3, _ = export_ponnx(
+        mod,
+        (x,),
+        target_profile=TargetBackendProfile.tensorrt_orin(),
+        enable_precision_choices=True,
+        precision_choices=("fp16", "bf16"),
+        max_k=3,
+    )
+    assert validate_ponnx(pm3).valid
+
+    # static_qdq with calibration_data exercises internal activation range collection.
+    pm_q, _ = export_ponnx(
+        mod,
+        (x,),
+        target_profile=TargetBackendProfile.openvino_ep_cpu(),
+        enable_precision_choices=True,
+        precision_choices=("int8_static_qdq",),
+        calibration_data=[x],
+        max_k=4,
+    )
+    assert validate_ponnx(pm_q).valid
+
+    # A 2-site model with >=2 structural alts under max_k=4, fp16 hits struct_cap break.
+    class _MultiSwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.n1 = nn.RMSNorm(16)
+            self.g1 = nn.Linear(16, 16, bias=False)
+            self.u1 = nn.Linear(16, 16, bias=False)
+            self.d1 = nn.Linear(16, 16, bias=False)
+            self.g2 = nn.Linear(16, 16, bias=False)
+            self.u2 = nn.Linear(16, 16, bias=False)
+
+        def forward(self, z: torch.Tensor) -> torch.Tensor:
+            h = self.n1(z)
+            a = self.d1(F.silu(self.g1(h)) * self.u1(h))
+            return F.silu(self.g2(a)) * self.u2(a)
+
+    pm_ms, _ = export_ponnx(
+        _MultiSwiGLU().eval(),
+        (x,),
+        target_profile=TargetBackendProfile.tensorrt_orin(),
+        enable_precision_choices=True,
+        precision_choices=("fp16",),
+        max_k=4,
+    )
+    assert validate_ponnx(pm_ms).valid
+
+    # max_k=2 with two precisions exercises inner max_k break.
+    pm_inner, _ = export_ponnx(
+        mod,
+        (x,),
+        target_profile=TargetBackendProfile.tensorrt_orin(),
+        enable_precision_choices=True,
+        precision_choices=("fp16", "bf16"),
+        max_k=2,
+    )
+    assert validate_ponnx(pm_inner).valid
+
+    # _collect_onnx_internal_activation_ranges skips names already present in initializer.
+    from onnx import helper, numpy_helper
+    from markat.ponnx.exporter import _collect_onnx_internal_activation_ranges
+
+    g_init = helper.make_graph(
+        [
+            helper.make_node("Relu", ["x"], ["h"]),
+            helper.make_node("MatMul", ["h", "w"], ["y"]),
+        ],
+        "g_init",
+        [helper.make_tensor_value_info("x", 1, [1, 2])],
+        [helper.make_tensor_value_info("y", 1, [1, 2])],
+        initializer=[numpy_helper.from_array(np.eye(2, dtype=np.float32), name="w")],
+    )
+    got_r = _collect_onnx_internal_activation_ranges(
+        g_init, ("x",), {"x": [np.ones((1, 2), dtype=np.float32)]}, {}, 17
+    )
+    assert "h" in got_r
+
+
+def test_structural_candidate_output_type_mismatch_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A structural candidate whose output elem_type differs from baseline is dropped cleanly."""
+    from onnx import TensorProto
+    import markat.ponnx.exporter as exp_mod
+
+    orig_export = exp_mod._export_subgraph_to_onnx
+
+    def _patched_export(*args, **kwargs):
+        graph = orig_export(*args, **kwargs)
+        prefix = args[6] if len(args) > 6 else kwargs.get("prefix", "")
+        if not str(prefix).endswith("_c0"):
+            graph.output[0].type.tensor_type.elem_type = TensorProto.INT64
+        return graph
+
+    monkeypatch.setattr(exp_mod, "_export_subgraph_to_onnx", _patched_export)
+
+    class _SwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(8, 16, bias=False)
+            self.up = nn.Linear(8, 16, bias=False)
+            self.down = nn.Linear(16, 8, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down(F.silu(self.gate(x)) * self.up(x))
+
+    torch.manual_seed(0)
+    mod = _SwiGLU().eval()
+    x = torch.randn(1, 2, 8)
+    pm, _ = export_ponnx(
+        mod,
+        (x,),
+        target_profile=TargetBackendProfile.tensorrt_orin(),
+        enable_precision_choices=False,
+        max_k=4,
+    )
+    assert validate_ponnx(pm).valid
+    assert all(
+        len(next(a.graphs for a in nd.attribute if a.name == "candidates")) == 1
+        for nd in pm.graph.node
+        if nd.op_type == CHOICE_SITE_OP
+    )

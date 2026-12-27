@@ -2607,15 +2607,17 @@ def _collect_onnx_internal_activation_ranges(
     captured_inputs: Mapping[str, list[np.ndarray]],
     base_weights: Mapping[str, torch.Tensor],
     opset_version: int,
+    recipe_table: Mapping[str, WeightRecipe] | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Measure exact ``(min, max)`` ranges for internal eligible-op activations inside ``base_graph``."""
     graph_input_names = {inp.name for inp in base_graph.input}
+    known_weights = set(base_weights) | (set(recipe_table) if recipe_table else set())
     targets: list[str] = []
     seen_targets: set[str] = set()
     for node in base_graph.node:
         if node.op_type in _INT8_QDQ_ELIGIBLE_OPS and len(node.input) >= 2 and node.input[0]:
             a_name = node.input[0]
-            if a_name not in graph_input_names and a_name not in base_weights and a_name not in seen_targets:
+            if a_name not in graph_input_names and a_name not in known_weights and a_name not in seen_targets:
                 seen_targets.add(a_name)
                 targets.append(a_name)
     if not targets:
@@ -2634,9 +2636,29 @@ def _collect_onnx_internal_activation_ranges(
     probe_graph.CopyFrom(base_graph)
     existing_inits = {init.name for init in probe_graph.initializer}
     used_inputs = {name for node in probe_graph.node for name in node.input if name}
+    recipe_eval = None
+    recipe_memo: dict[str, torch.Tensor] = {}
+    recipe_ids: dict[str, int] = {}
     for w_name in sorted(used_inputs):
-        if w_name in base_weights and w_name not in existing_inits:
+        if w_name in existing_inits:
+            continue
+        if w_name in base_weights:
             probe_graph.initializer.append(_tensor_to_proto(w_name, base_weights[w_name]))
+        elif recipe_table and w_name in recipe_table:
+            from markat.egraph.lazy_weights import WeightRecipeEvaluator
+            from markat.ponnx.materializer import _evaluate_recipe_entry
+            from markat.ponnx.schema import WeightRecipeTable
+
+            if recipe_eval is None:
+                recipe_eval = WeightRecipeEvaluator(base_weights)
+            t = _evaluate_recipe_entry(
+                w_name,
+                WeightRecipeTable(recipes=dict(recipe_table)),
+                recipe_eval,
+                recipe_memo,
+                recipe_ids,
+            )
+            probe_graph.initializer.append(_tensor_to_proto(w_name, t))
 
     existing_outs = {out.name for out in probe_graph.output}
     for t_name in targets:
@@ -3782,7 +3804,18 @@ def export_ponnx(
         ]
 
         site_recipes: dict[str, WeightRecipe] = {}
-        if site.site_id in search_results:
+        struct_graphs: list[tuple[GraphProto, list[float], set[str]]] = []
+        base_out_types = [o.type.tensor_type.elem_type for o in base_graph.output]
+        if max_k > 1 and enable_precision_choices and resolved_prec_list:
+            n_prec = len(resolved_prec_list)
+            if max_k - 1 >= 2 * n_prec + 1:
+                struct_cap = max_k - 1 - 2 * n_prec
+            else:
+                struct_cap = max(0, max_k - 1 - n_prec)
+        else:
+            struct_cap = max(0, max_k - 1)
+
+        if struct_cap > 0 and site.site_id in search_results:
             island, pareto = search_results[site.site_id]
             if island is not None and island.nodes and island.roots:
                 if pareto:
@@ -3806,6 +3839,8 @@ def export_ponnx(
                         )
                     ]
                 for c_idx, cand in enumerate(alt_candidates, start=1):
+                    if len(struct_graphs) >= struct_cap:
+                        break
                     try:
                         cand_recipes: dict[str, WeightRecipe] = {}
                         cand_gm, cand_w_names, cand_act_ex, cand_w_ex = _materialize_candidate_fx(
@@ -3830,12 +3865,17 @@ def export_ponnx(
                             profile.opset_version,
                             f"{site.site_id}_c{c_idx}",
                         )
+                        cand_out_types = [o.type.tensor_type.elem_type for o in cand_graph.output]
+                        if cand_out_types != base_out_types:
+                            continue
                         site_recipes.update(cand_recipes)
                         recipe_table.update(cand_recipes)
                         candidates_graphs.append(cand_graph)
+                        cv_list = [float(x) for x in cand.cost_vec]
+                        struct_graphs.append((cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())))
                         meta_entry: dict[str, Any] = {
                             "is_baseline": False,
-                            "cost_vec": [float(x) for x in cand.cost_vec],
+                            "cost_vec": cv_list,
                             "exact": bool(cand.exact),
                             "expansions": int(cand.expansions),
                         }
@@ -3850,56 +3890,72 @@ def export_ponnx(
                         candidate_meta.append(meta_entry)
                     except (ValueError, RuntimeError):
                         continue
+        elif site.site_id in search_results:
+            island, pareto = search_results[site.site_id]
+            if island is not None and island.nodes and island.roots and pareto:
+                candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
 
         if max_k > 1 and enable_precision_choices and resolved_prec_list:
-            best_struct = candidates_graphs[-1]
-            base_cv = list(candidate_meta[-1]["cost_vec"])
-            struct_weights = set(base_w_names) | set(site_recipes.keys())
-            site_act_ranges = act_ranges
-            if use_static_qdq:
-                internal_ranges = _collect_onnx_internal_activation_ranges(
-                    best_struct,
-                    act_input_names,
-                    captured_site_inputs,
-                    base_weights,
-                    profile.opset_version,
-                )
-                if internal_ranges:
-                    site_act_ranges = {**(act_ranges or {}), **internal_ranges}
-            for prec in resolved_prec_list:
+            # Always emit precision candidates on base_graph first so structural
+            # alternatives can never starve FP16/BF16/INT8; if slots remain and
+            # a structural candidate exists, also emit precision on that variant.
+            prec_sources: list[tuple[str, GraphProto, list[float], set[str]]] = [
+                ("baseline", base_graph, list(candidate_meta[0]["cost_vec"]), set(base_w_names)),
+            ]
+            if struct_graphs:
+                s_graph, s_cv, s_weights = struct_graphs[0]
+                prec_sources.append(("structural", s_graph, list(s_cv), s_weights))
+
+            for src_label, src_graph, src_cv, src_weights in prec_sources:
                 if len(candidates_graphs) >= max_k:
                     break
-                c_idx = len(candidates_graphs)
-                prec_graph = _build_whole_site_precision_candidate(
-                    best_struct,
-                    precision=prec,
-                    base_weights=base_weights,
-                    recipe_table=recipe_table,
-                    site_recipes=site_recipes,
-                    site_id=site.site_id,
-                    cand_idx=c_idx,
-                    act_input_names=act_input_names,
-                    weight_names_set=struct_weights,
-                    act_ranges=site_act_ranges,
-                    qdq_symmetry=profile.qdq_symmetry,
-                )
-                if prec_graph is not None:
-                    if prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq"):
-                        # INT8 weights cut weight memory traffic to ~0.25x FP32.
-                        prec_cv = [base_cv[0], base_cv[1] * 0.25, base_cv[2], base_cv[3], base_cv[4] * 0.25]
-                    else:
-                        # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
-                        prec_cv = [base_cv[0] * 0.5, base_cv[1] * 0.5, base_cv[2], base_cv[3], base_cv[4] * 0.5]
-                    candidates_graphs.append(prec_graph)
-                    candidate_meta.append(
-                        {
-                            "is_baseline": False,
-                            "precision": prec,
-                            "cost_vec": prec_cv,
-                            "exact": True,
-                            "expansions": 0,
-                        }
+                site_act_ranges = act_ranges
+                if use_static_qdq:
+                    internal_ranges = _collect_onnx_internal_activation_ranges(
+                        src_graph,
+                        act_input_names,
+                        captured_site_inputs,
+                        base_weights,
+                        profile.opset_version,
+                        recipe_table=recipe_table,
                     )
+                    if internal_ranges:
+                        site_act_ranges = {**(act_ranges or {}), **internal_ranges}
+                for prec in resolved_prec_list:
+                    if len(candidates_graphs) >= max_k:
+                        break
+                    c_idx = len(candidates_graphs)
+                    prec_graph = _build_whole_site_precision_candidate(
+                        src_graph,
+                        precision=prec,
+                        base_weights=base_weights,
+                        recipe_table=recipe_table,
+                        site_recipes=site_recipes,
+                        site_id=site.site_id,
+                        cand_idx=c_idx,
+                        act_input_names=act_input_names,
+                        weight_names_set=src_weights,
+                        act_ranges=site_act_ranges,
+                        qdq_symmetry=profile.qdq_symmetry,
+                    )
+                    if prec_graph is not None:
+                        if prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq"):
+                            # INT8 weights cut weight memory traffic to ~0.25x FP32.
+                            prec_cv = [src_cv[0], src_cv[1] * 0.25, src_cv[2], src_cv[3], src_cv[4] * 0.25]
+                        else:
+                            # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
+                            prec_cv = [src_cv[0] * 0.5, src_cv[1] * 0.5, src_cv[2], src_cv[3], src_cv[4] * 0.5]
+                        candidates_graphs.append(prec_graph)
+                        candidate_meta.append(
+                            {
+                                "is_baseline": False,
+                                "precision": prec,
+                                "precision_source": src_label,
+                                "cost_vec": prec_cv,
+                                "exact": True,
+                                "expansions": 0,
+                            }
+                        )
 
         if len(candidates_graphs) == 1 or base_w_names == lifted.weight_names:
             group_cache[cache_key] = (

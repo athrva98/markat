@@ -971,7 +971,7 @@ def test_export_ponnx_whole_site_fp16_stacks_with_bn_fold_and_elides_casts() -> 
     )
     assert rep.validation_report is not None and rep.validation_report.valid
     assert rep.choice_site_count == 2
-    assert rep.total_candidates == 6
+    assert rep.total_candidates == 8
 
     last_choices: dict[str, int] = {}
     base_choices: dict[str, int] = {}
