@@ -485,6 +485,8 @@ def _evaluate_recipe_entry(
         result = _resolve_input(recipe.inputs[0]).to(torch.float16)
     elif op == "w_cast_bf16":
         result = _resolve_input(recipe.inputs[0]).to(torch.bfloat16)
+    elif op == "w_neg":
+        result = -_resolve_input(recipe.inputs[0])
     elif op in ("w_add", "w_sub", "w_mul", "w_div"):
         a = _resolve_input(recipe.inputs[0])
         b = _resolve_input(recipe.inputs[1])

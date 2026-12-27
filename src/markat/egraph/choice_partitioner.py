@@ -199,6 +199,55 @@ def _canonical_op(node: fx.Node, modules: Mapping[str, nn.Module]) -> str | None
         return None
 
     if node.op == "call_function":
+        if getattr(node.target, "namespace", None) == "aten":
+            aname = str(getattr(node.target, "_opname", ""))
+        else:
+            packet = getattr(node.target, "overloadpacket", None)
+            qname = str(getattr(packet, "_qualified_op_name", "")) if packet is not None else ""
+            aname = str(getattr(packet, "__name__", "")) if qname.startswith("aten::") else ""
+        if aname:
+            aten_map = {
+                "linear": "matmul",
+                "mm": "matmul",
+                "bmm": "matmul",
+                "addmm": "matmul",
+                "matmul": "matmul",
+                "conv1d": "conv1d",
+                "conv2d": "conv2d",
+                "conv3d": "conv3d",
+                "conv_transpose2d": "conv_transpose2d",
+                "scaled_dot_product_attention": "sdpa",
+                "layer_norm": "layer_norm",
+                "native_layer_norm": "layer_norm",
+                "rms_norm": "rms_norm",
+                "batch_norm": "batch_norm",
+                "_native_batch_norm_legit_no_training": "batch_norm",
+                "group_norm": "group_norm",
+                "relu": "relu",
+                "relu6": "relu6",
+                "gelu": "gelu",
+                "silu": "silu",
+                "hardswish": "hardswish",
+                "hardsigmoid": "hardsigmoid",
+                "sigmoid": "sigmoid",
+                "tanh": "tanh",
+                "leaky_relu": "leaky_relu",
+                "add": "add",
+                "sub": "sub",
+                "mul": "mul",
+                "div": "div",
+                "cat": "cat",
+                "reshape": "reshape",
+                "view": "reshape",
+                "transpose": "transpose",
+                "t": "transpose",
+                "permute": "permute",
+                "contiguous": "contiguous",
+                "softmax": "softmax",
+                "_softmax": "softmax",
+            }
+            if aname in aten_map:
+                return aten_map[aname]
         target_str = str(node.target).lower()
         if "softmax" in target_str:
             return "softmax"
@@ -208,6 +257,8 @@ def _canonical_op(node: fx.Node, modules: Mapping[str, nn.Module]) -> str | None
             return "layer_norm"
         if "group_norm" in target_str:
             return "group_norm"
+        if "rms_norm" in target_str:
+            return "rms_norm"
         if "leaky_relu" in target_str:
             return "leaky_relu"
         if "clamp" in target_str or "clip" in target_str:

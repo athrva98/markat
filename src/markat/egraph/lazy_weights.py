@@ -43,6 +43,7 @@ SYMBOLIC_WEIGHT_OPS: frozenset[str] = frozenset(
         "w_sub",
         "w_mul",
         "w_div",
+        "w_neg",
         "w_cast_fp16",
         "w_cast_bf16",
         "w_quant_int8",
@@ -531,6 +532,11 @@ class WeightRecipeEvaluator:
             w = eval_child(node.args[0])
             s = eval_child(node.args[1]).to(dtype=w.dtype, device=w.device)
             return w * s
+
+        if op == "w_neg":
+            if len(node.args) != 1:
+                raise ValueError("w_neg requires exactly 1 operand")
+            return -eval_child(node.args[0])
 
         if op == "w_bias_shift":
             if len(node.args) != 2:
