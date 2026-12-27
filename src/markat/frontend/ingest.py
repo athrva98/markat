@@ -193,7 +193,7 @@ def _translate_torchscript_static(script_mod: torch.jit.ScriptModule) -> fx.Grap
 
 
 _EXPORT_GUARD_ASSERT_NAMES: frozenset[str] = frozenset(
-    {"_assert_scalar", "_assert_tensor_metadata", "_assert_async"}
+    {"_assert_scalar", "_assert_async"}
 )
 _EXPORT_DEAD_GUARD_OPS: frozenset[Any] = frozenset(
     {
@@ -247,27 +247,8 @@ def _is_dead_guard_node(node: fx.Node) -> bool:
     return name in _EXPORT_DEAD_GUARD_NAMES
 
 
-def _has_mutable_op(ep: torch.export.ExportedProgram) -> bool:
-    """Return True if an ExportedProgram graph contains any in-place mutating op."""
-    ep_graph = getattr(ep, "graph", None)
-    if ep_graph is None:
-        return False
-    for node in ep_graph.nodes:
-        if node.op != "call_function":
-            continue
-        schema = getattr(node.target, "_schema", None)
-        if schema is not None and getattr(schema, "is_mutable", False):
-            return True
-    return False
-
-
 def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule:
     """Convert an `ExportedProgram` into a clean, mutable, guard-free `fx.GraphModule`."""
-    # Functionalize impure in-place view mutations (e.g. `out[:, :n, :m] = x`
-    # lowered by torch.export to `aten.copy_` with zero users) into pure
-    # `slice_scatter` / `select_scatter` ops so ONNX export never drops writes.
-    if _has_mutable_op(ep) and callable(getattr(ep, "run_decompositions", None)):
-        ep = ep.run_decompositions({})
     ep_gm = ep.module()
     root = nn.Module()
 
@@ -371,7 +352,6 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
             if _is_dead_guard_node(node):
                 new_graph.erase_node(node)
                 changed = True
-    new_graph.eliminate_dead_code()
     new_graph.lint()
 
     gm = fx.GraphModule(root, new_graph)

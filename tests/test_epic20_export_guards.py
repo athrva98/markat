@@ -33,7 +33,14 @@ class _FakeExportedProgram:
 
 
 def test_unwrap_exported_program_strips_inline_guards_and_dead_is_all_true_chain() -> None:
-    """Dead _assert_scalar/_assert_tensor_metadata/_is_all_true->item->sym_ite->ge chains are removed."""
+    """Dead _assert_scalar/_assert_async/_is_all_true->item->sym_ite->ge chains are removed; _assert_tensor_metadata stays."""
+    from markat.frontend.ingest import _target_op_name
+
+    class _NoNameTarget:
+        def __str__(self) -> str:
+            return "custom.noop_identity"
+
+    assert _target_op_name(_NoNameTarget()) == "noop_identity"
 
     def _sym_ite(cond, a, b):
         return a if cond else b
@@ -56,11 +63,12 @@ def test_unwrap_exported_program_strips_inline_guards_and_dead_is_all_true_chain
 
     clean_gm = _unwrap_exported_program(_FakeExportedProgram(src_gm))  # type: ignore[arg-type]
     targets = [str(n.target) for n in clean_gm.graph.nodes if n.op == "call_function"]
-    assert not any("_assert_" in t for t in targets)
+    assert not any("_assert_scalar" in t or "_assert_async" in t for t in targets)
+    assert any("_assert_tensor_metadata" in t for t in targets)
     assert not any("_is_all_true" in t for t in targets)
     assert not any("item" in t for t in targets)
     assert not any("sym_ite" in t for t in targets)
-    assert len(targets) == 1
+    assert len(targets) == 2
 
     x_in = torch.randn(2, 4)
     assert torch.allclose(clean_gm(x_in), torch.relu(x_in))
@@ -146,14 +154,20 @@ def test_export_ponnx_splits_mismatched_choice_group_signatures() -> None:
     assert np.isfinite(y).all()
 
 
-def test_unwrap_exported_program_functionalizes_inplace_slice_copy() -> None:
-    """In-place slice/select writes into new_full must functionalize instead of exporting zeros."""
+def test_export_ponnx_functionalizes_inplace_slice_copy() -> None:
+    """In-place slice/select writes stay intact in ingest_model and functionalize inside export_ponnx."""
+    from markat.ponnx.exporter import _graph_has_mutable_op
 
     class _SliceAssign(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(6, 6)
+
         def forward(self, sim: torch.Tensor, row_tail: torch.Tensor, col_tail: torch.Tensor) -> torch.Tensor:
-            b, n, m = sim.shape
-            out = sim.new_full((b, n + 1, m + 1), 0.0)
-            out[:, :n, :m] = sim
+            h = self.proj(sim)
+            b, n, m = h.shape
+            out = h.new_full((b, n + 1, m + 1), 0.0)
+            out[:, :n, :m] = h
             out[:, :-1, -1] = row_tail
             out[:, -1, :-1] = col_tail
             return out
@@ -166,22 +180,27 @@ def test_unwrap_exported_program_functionalizes_inplace_slice_copy() -> None:
     with torch.no_grad():
         ref = model(sim, row_tail, col_tail).numpy()
 
+    # ingest_model / _unwrap_exported_program MUST keep in-place copy_ intact
+    # for downstream FX passes (idiom_diagnostics, loop_hoister).
     ep = torch.export.export(model, (sim, row_tail, col_tail))
     clean_gm = _unwrap_exported_program(ep)
     targets = [str(n.target) for n in clean_gm.graph.nodes if n.op == "call_function"]
-    assert not any("copy_" in t for t in targets)
+    assert any("copy_" in t for t in targets)
+    assert _graph_has_mutable_op(clean_gm) is True
 
-    pm, _ = export_ponnx(clean_gm, (sim, row_tail, col_tail))
-    assert validate_ponnx(pm).valid
-    m_onnx, _ = materialize_onnx(pm, {})
-    feed = {inp.name: t.numpy() for inp, t in zip(m_onnx.graph.input, (sim, row_tail, col_tail))}
-    got = ort.InferenceSession(m_onnx.SerializeToString(), providers=["CPUExecutionProvider"]).run(
-        None, feed
-    )[0]
-    assert float(np.std(got)) > 0.1
-    assert np.allclose(got, ref, atol=1e-5)
+    # Both nn.Module and unwrapped GraphModule inputs functionalize inside export_ponnx.
+    for inp_mod in (model, clean_gm):
+        pm, _ = export_ponnx(inp_mod, (sim, row_tail, col_tail))
+        assert validate_ponnx(pm).valid
+        m_onnx, _ = materialize_onnx(pm, {})
+        feed = {inp.name: t.numpy() for inp, t in zip(m_onnx.graph.input, (sim, row_tail, col_tail))}
+        got = ort.InferenceSession(m_onnx.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+            None, feed
+        )[0]
+        assert float(np.std(got)) > 0.1
+        assert np.allclose(got, ref, atol=1e-5)
 
-    # Verify non-mutable ExportedProgram skips functionalization cleanly.
+    # Verify non-mutable GraphModule skips functionalization cleanly.
     class _PureOp(nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return torch.relu(x) + 1.0
@@ -190,6 +209,7 @@ def test_unwrap_exported_program_functionalizes_inplace_slice_copy() -> None:
     x_pure = torch.randn(2, 4)
     ep_pure = torch.export.export(pure_model, (x_pure,))
     pure_gm = _unwrap_exported_program(ep_pure)
+    assert _graph_has_mutable_op(pure_gm) is False
     assert torch.allclose(pure_gm(x_pure), pure_model(x_pure))
 
 

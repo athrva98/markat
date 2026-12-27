@@ -2995,6 +2995,31 @@ def _search_lifted_site(
     return island, pareto
 
 
+def _graph_has_mutable_op(gm: fx.GraphModule) -> bool:
+    """Return True if an FX graph contains any in-place mutating ``call_function`` op."""
+    for node in gm.graph.nodes:
+        if node.op != "call_function":
+            continue
+        schema = getattr(node.target, "_schema", None)
+        if schema is not None and getattr(schema, "is_mutable", False):
+            return True
+    return False
+
+
+def _functionalize_mutable_graph(gm: fx.GraphModule, ex_tuple: tuple[Any, ...]) -> fx.GraphModule:
+    """Functionalize impure in-place view writes before SSA site partitioning.
+
+    ``export_onnx`` exports unfunctionalized ``aten.copy_`` writes cleanly, and
+    downstream FX passes (``idiom_diagnostics``, ``loop_hoister``) inspect those
+    mutations after ``ingest_model``. Only ``export_ponnx`` splits the graph into
+    independent SSA ONNX subgraphs where zero-user ``aten.copy_`` nodes are dropped.
+    """
+    from markat.frontend.ingest import _unwrap_exported_program
+
+    ep = torch.export.export(gm, ex_tuple).run_decompositions({})
+    return _unwrap_exported_program(ep)
+
+
 def export_ponnx(
     model: nn.Module | fx.GraphModule | torch.export.ExportedProgram | torch.jit.ScriptModule,
     example_inputs: tuple[Any, ...] | torch.Tensor,
@@ -3036,6 +3061,9 @@ def export_ponnx(
         gm = model  # type: ignore[assignment]
     else:
         gm = ingest_model(model, ex_tuple)
+        propagate_metadata(gm, ex_tuple)
+    if _graph_has_mutable_op(gm):
+        gm = _functionalize_mutable_graph(gm, ex_tuple)
         propagate_metadata(gm, ex_tuple)
     _fold_static_shape_queries(gm)
     _bind_optional_sdpa_placeholders(gm, ex_tuple)
