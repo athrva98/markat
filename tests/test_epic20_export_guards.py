@@ -96,3 +96,51 @@ def test_unwrap_exported_program_lowers_live_is_all_true_and_is_any_true() -> No
     ).run(None, {in_name: x_in.numpy()})
     assert np.array_equal(o_all, np.array(False))
     assert np.array_equal(o_any, np.array(True))
+
+
+def test_export_ponnx_splits_mismatched_choice_group_signatures() -> None:
+    """Sites with identical structural group IDs but different candidate menus get distinct group IDs."""
+    from markat.backends import TargetBackendProfile
+    from markat.ponnx.schema import CHOICE_SITE_OP
+
+    class _RegAndDepthwise(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv_reg = nn.Conv2d(4, 4, 3, padding=1)
+            self.act1 = nn.ReLU()
+            self.conv_dw = nn.Conv2d(4, 4, 3, padding=1, groups=4)
+            self.act2 = nn.ReLU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.act2(self.conv_dw(self.act1(self.conv_reg(x))))
+
+    torch.manual_seed(0)
+    model = _RegAndDepthwise().eval()
+    x = torch.randn(1, 4, 16, 16)
+    pm, _ = export_ponnx(
+        model,
+        (x,),
+        target_profile=TargetBackendProfile.openvino_ep_cpu(),
+        enable_precision_choices=True,
+        precision_choices=("fp16", "int8_static_qdq"),
+        max_k=4,
+    )
+    assert validate_ponnx(pm).valid
+
+    group_counts: dict[str, set[int]] = {}
+    last_choices: dict[str, int] = {}
+    for nd in pm.graph.node:
+        if nd.op_type == CHOICE_SITE_OP:
+            gid = next(a.s.decode() for a in nd.attribute if a.name == "choice_group_id")
+            cands = next(a.graphs for a in nd.attribute if a.name == "candidates")
+            group_counts.setdefault(gid, set()).add(len(cands))
+            last_choices[gid] = len(cands) - 1
+
+    assert group_counts
+    assert all(len(counts) == 1 for counts in group_counts.values())
+    m_last, _ = materialize_onnx(pm, last_choices)
+    in_name = m_last.graph.input[0].name
+    y = ort.InferenceSession(m_last.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {in_name: x.numpy()}
+    )[0]
+    assert np.isfinite(y).all()
