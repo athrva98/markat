@@ -341,11 +341,53 @@ Across EPIC 20 Phases 1–3, **38 unique real-weight Hugging Face models** verif
 | `HuggingFaceTB/SmolVLM-256M-Instruct` (`vision_model`) | `926.557 → 660.006 ms` | **1.40x** (6.86 dB / 0.893305) | `438.753 → 514.269 ms` | 0.85x | 6.87 dB / 0.893931 | `True` |
 | `Qwen/Qwen2.5-0.5B-Instruct` (prefill) | `75.771 ms` (`112.37 dB` vs PT) | *`valid_ponnx=True`; `m_dyn` hit 2 GiB proto limit* | — | — | — | `True` (base) |
 
-¶ **`SmolLM2-135M-Instruct` FP16 note:** Raw FP32 baseline matches PyTorch at `122.39 dB` (`cos=1.0`), while both TensorRT Myelin FP16 (`0.43 dB`) and CUDA FP16 (`-5.80 dB`) degrade logit parity in pure FP16. Pass `min_sqnr_db` / `min_cosine` to `resolve_ponnx()` to fall back to FP32 when strict accuracy floors apply.
+¶ **`SmolLM2-135M-Instruct` FP16 note:** Prior to the v1.2 RMSNorm FP32 fence, raw FP32 baseline matched PyTorch at `122.39 dB` (`cos=1.0`), while both TensorRT Myelin FP16 (`0.43 dB`) and CUDA FP16 (`-5.80 dB`) degraded logit parity in pure FP16. With the v1.2 RMSNorm FP32 fence (see Section 8 below), **CUDA EP FP16 SQNR is restored to `70.39 dB` (`cos=1.0`, `finite=True`)**. Under TensorRT 10 EP with global `trt_fp16_enable=True`, TensorRT overrides FP32 reduction nodes to FP16 on both baseline and Markat graphs (`0.19 dB`); pass `min_sqnr_db` / `min_cosine` to `resolve_ponnx()` or disable global TRT FP16 when strict accuracy floors apply.
 
 ---
 
-## 8. How to Add a Model
+## 8. v1.2 E-Graph Structural Depth & Blocker Fixes (MKT-1836, MKT-1850)
+
+Measured directly on `v12-dev` (`622d42c`) with the rebuilt safe Rust extension (`44` unified ported rules, complete `aten.*` / `timm.BatchNormAct2d` lifting, `swiglu_horizontal_fuse`, `geglu_horizontal_fuse`, `layernorm_affine_absorption_linear[_no_bias]`, `rmsnorm_affine_absorption_linear`, `decomposed_attn` FX lowering, `w_neg` / `w_matmul` weight recipes, `>2 GiB` external-data auto-spill, and FP16 RMSNorm FP32 reduction fencing).
+
+### 8.1 E-Graph Structural Audit (6 Real HF Models, Before vs After)
+
+| Model | Frontend | Lifted Ops (Before → After) | Pareto Sites ≥2 (Before → After) | Lowered Alt Sites (Before → After) | Lowering Errors (Before → After) |
+|---|---|---:|---:|---:|---:|
+| `hustvl/yolos-tiny` | `torch.export` | `0.0% → 98.5%` | `0 → 15` | `0 → 15/15` | `12 (mid) → 0` |
+| `openai/clip-vit-base-patch16` (`vision_model`) | `torch.export` | `0.0% → 98.5%` | `0 → 13` | `0 → 13/13` | `12 (mid) → 0` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `torch.export` | `0.0% → 88.5%` | `0 → 39` | `0 → 39/39` | `0 → 0` |
+| `timm/mobilenetv3_large_100.ra_in1k` | `fx` | `47.4% → 94.6%` | `0 → 28` | `0 → 28/28` | `0 → 0` |
+| `facebook/deit-small-patch16-224` | `torch.export` | `0.0% → 97.4%` | `0 → 19` | `0 → 19/19` | `12 (mid) → 0` |
+| `lerobot/smolvla_base` (`vision_model`) | `torch.export` | `0.0% → 90.7%` | `0 → 26` | `0 → 26/26` | `12 (mid) → 0` |
+
+### 8.2 Local CPU Structural Parity & Latency (FP32, `c0` vs All-Alt `c1`)
+
+| Model | Nodes (`c0 → c1`) | MLAS `c0 → c1` (Ratio) | MLAS SQNR / Cos | OpenVINO `c0 → c1` (Ratio) | OV SQNR / Cos | Finite |
+|---|---:|---|---|---|---:|---|
+| `timm/mobilenetv3_large_100.ra_in1k` | `210 → 164` (`-46`) | `31.764 → 37.173 ms` (`0.85x`) | `122.39 dB / 1.0` | `2.639 → 3.133 ms` (`0.84x`) | `119.48 dB / 1.0` | `True` |
+| `hustvl/yolos-tiny` | `668 → 710` | `16.616 → 30.403 ms` (`0.55x`) | `150.00 dB / 1.0` | `13.798 → 12.261 ms` (**`1.13x`**) | `150.00 dB / 1.0` | `True` |
+| `openai/clip-vit-base-patch16` (`vision_model`) | `578 → 614` | `91.640 → 59.972 ms` (**`1.53x`**) | `150.00 dB / 1.0` | `210.496 → 218.292 ms` (`0.96x`) | `119.26 dB / 1.0` | `True` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `2855 → 3064` | `21.370 → 23.149 ms` (`0.92x`) | `150.00 dB / 1.0` | `69.146 → 71.809 ms` (`0.96x`) | `121.27 dB / 1.0` | `True` |
+| `Qwen/Qwen2.5-0.5B-Instruct` (`>2 GiB` external data) | `2375 → 2494` | `57.902 → 80.777 ms` (`0.72x`) | `150.00 dB / 1.0` | — (skipped) | — | `True` |
+
+*Raw structural `c1` vs `c0` is reported above without Stage-2 fallback; `resolve_ponnx()` retains `c0` whenever `c1` is slower on a target EP. `Qwen/Qwen2.5-0.5B-Instruct` (`2.52 GB` FP32) now exports, validates, spills automatically to `.onnx.data`, and executes in ORT MLAS at `150.0 dB`.*
+
+### 8.3 Tesla T4 CUDA EP & TensorRT 10 Myelin FP16 (Two Sequential Runs on `e84204`)
+
+| Model | Nodes (`base / fp16 / struct_fp32`) | CUDA Base → FP16 (Speedup) | CUDA FP16 SQNR / Cos | TRT10 Myelin Base (Run 1 / Run 2) | TRT10 Markat FP16 (Run 1 / Run 2) | TRT10 Struct FP32 (Run 1 / Run 2) | TRT10 SQNR (FP16 / Struct) | Finite |
+|---|---|---|---|---|---|---|---|---|
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `2872 / 2874 / 3081` | `10.611 → 10.195 ms` (`1.04x`; R2 `1.08x`) | **`70.39 dB / 1.0`** *(was `-5.80 dB`)* | `5.002 / 4.525 ms` | `4.978 / 5.255 ms` (`1.00x / 0.86x`) | `4.566 / 4.972 ms` (`1.10x / 0.91x`) | `0.19 dB* / 0.19 dB*` | `True` |
+| `hustvl/yolos-tiny` | `668 / 677 / 710` | `7.123 → 3.836 ms` (**`1.86x`**; R2 `1.58x`) | `70.55 dB / 1.0` | `2.051 / 0.991 ms` | `1.865 / 1.019 ms` (`1.10x / 0.97x`) | `2.106 / 1.013 ms` (`0.97x / 0.98x`) | `51.34 dB / 53.88 dB` | `True` |
+| `openai/clip-vit-base-patch16` (`vision_model`) | `578 / 584 / 614` | `14.736 → 15.074 ms` (`0.98x`; R2 `0.98x`) | `53.68 dB / 0.999998` | `4.484 / 3.742 ms` | `5.581 / 4.763 ms` (`0.80x / 0.79x`) | `3.770 / 5.600 ms` (`1.19x / 0.67x`) | `47.03 dB / 46.37 dB` | `True` |
+| `timm/mobilenetv3_large_100.ra_in1k` | `210 / 168 / 164` | `2.459 → 2.215 ms` (`1.11x`) | `51.18 dB / 0.999996` | `1.495 ms` | `1.618 ms` (`0.92x`) | `1.286 ms` (**`1.16x`**) | `49.30 dB / 50.01 dB` | `True` |
+| `facebook/deit-small-patch16-224` | `724 / 728 / 760` | `6.423 → 6.705 ms` (`0.96x`) | `66.58 dB / 1.0` | `2.922 ms` | `2.455 ms` (**`1.19x`**) | `3.130 ms` (`0.93x`) | `51.97 dB / 51.97 dB` | `True` |
+| `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` (`vision_model`) | — | *Tracked gap: `OUTPUT_TYPE_MISMATCH` (`site_0021`, `elem_type 1 != baseline 7`)* | — | — | — | — | — | — |
+
+*\*`SmolLM2-135M` TRT10 global `trt_fp16_enable=True` overrides FP32 RMSNorm reduction nodes to FP16 on all 3 graphs (`base`, `fp16`, and `struct_fp32`), so all 3 report `0.19 dB` under TRT10 FP16, while CUDA EP respects the FP32 fence (`70.39 dB`, `cos=1.0`). Run 1 and Run 2 show real cold-vs-warm TRT10 engine timing variance on Tesla T4; `mobilenetv3_large_100` and `deit_small_224` have Run 1 only.*
+
+---
+
+## 9. How to Add a Model
 
 Every PR adding or updating a row in this registry must record **real hardware measurements**:
 
