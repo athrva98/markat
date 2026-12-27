@@ -144,3 +144,50 @@ def test_export_ponnx_splits_mismatched_choice_group_signatures() -> None:
         None, {in_name: x.numpy()}
     )[0]
     assert np.isfinite(y).all()
+
+
+def test_unwrap_exported_program_functionalizes_inplace_slice_copy() -> None:
+    """In-place slice/select writes into new_full must functionalize instead of exporting zeros."""
+
+    class _SliceAssign(nn.Module):
+        def forward(self, sim: torch.Tensor, row_tail: torch.Tensor, col_tail: torch.Tensor) -> torch.Tensor:
+            b, n, m = sim.shape
+            out = sim.new_full((b, n + 1, m + 1), 0.0)
+            out[:, :n, :m] = sim
+            out[:, :-1, -1] = row_tail
+            out[:, -1, :-1] = col_tail
+            return out
+
+    torch.manual_seed(0)
+    model = _SliceAssign().eval()
+    sim = torch.randn(1, 6, 6)
+    row_tail = torch.randn(1, 6)
+    col_tail = torch.randn(1, 6)
+    with torch.no_grad():
+        ref = model(sim, row_tail, col_tail).numpy()
+
+    ep = torch.export.export(model, (sim, row_tail, col_tail))
+    clean_gm = _unwrap_exported_program(ep)
+    targets = [str(n.target) for n in clean_gm.graph.nodes if n.op == "call_function"]
+    assert not any("copy_" in t for t in targets)
+
+    pm, _ = export_ponnx(clean_gm, (sim, row_tail, col_tail))
+    assert validate_ponnx(pm).valid
+    m_onnx, _ = materialize_onnx(pm, {})
+    feed = {inp.name: t.numpy() for inp, t in zip(m_onnx.graph.input, (sim, row_tail, col_tail))}
+    got = ort.InferenceSession(m_onnx.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, feed
+    )[0]
+    assert float(np.std(got)) > 0.1
+    assert np.allclose(got, ref, atol=1e-5)
+
+    # Verify non-mutable ExportedProgram skips functionalization cleanly.
+    class _PureOp(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.relu(x) + 1.0
+
+    pure_model = _PureOp().eval()
+    x_pure = torch.randn(2, 4)
+    ep_pure = torch.export.export(pure_model, (x_pure,))
+    pure_gm = _unwrap_exported_program(ep_pure)
+    assert torch.allclose(pure_gm(x_pure), pure_model(x_pure))
