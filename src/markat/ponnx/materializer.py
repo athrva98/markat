@@ -487,6 +487,10 @@ def _evaluate_recipe_entry(
         result = _resolve_input(recipe.inputs[0]).to(torch.bfloat16)
     elif op == "w_neg":
         result = -_resolve_input(recipe.inputs[0])
+    elif op == "w_matmul":
+        a = _resolve_input(recipe.inputs[0])
+        b = _resolve_input(recipe.inputs[1])
+        result = torch.matmul(a, b.to(dtype=a.dtype, device=a.device))
     elif op in ("w_add", "w_sub", "w_mul", "w_div"):
         a = _resolve_input(recipe.inputs[0])
         b = _resolve_input(recipe.inputs[1])

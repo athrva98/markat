@@ -39,6 +39,7 @@ SYMBOLIC_WEIGHT_OPS: frozenset[str] = frozenset(
         "w_block_diag",
         "w_reshape",
         "w_transpose",
+        "w_matmul",
         "w_add",
         "w_sub",
         "w_mul",
@@ -630,6 +631,13 @@ class WeightRecipeEvaluator:
                 return scale
             q_moved = _quantize_per_out_channel(w_moved, scale, -127, 127)
             return q_moved.movedim(0, axis).contiguous() if axis != 0 else q_moved
+
+        if op == "w_matmul":
+            if len(node.args) != 2:
+                raise ValueError("w_matmul requires exactly 2 operands")
+            lhs = eval_child(node.args[0])
+            rhs = eval_child(node.args[1]).to(dtype=lhs.dtype, device=lhs.device)
+            return torch.matmul(lhs, rhs)
 
         if op in ("w_add", "w_sub", "w_mul", "w_div"):
             if len(node.args) != 2:

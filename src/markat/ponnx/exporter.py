@@ -88,7 +88,20 @@ _TORCH_TO_ONNX_DTYPE: dict[torch.dtype, int] = {
 _LAYOUT_COPY_OPS: frozenset[str] = frozenset({"transpose", "permute", "reshape", "contiguous", "clone"})
 _ZERO_LAUNCH_OPS: frozenset[str] = frozenset({"leaf", "scalar", "w_ref"})
 _SYMBOLIC_WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
-    {"w_ref", "w_cat", "w_scale", "w_bias_shift", "w_fold_bn", "w_svd_u", "w_svd_v", "w_block_diag", "w_reshape", "w_neg"}
+    {
+        "w_ref",
+        "w_cat",
+        "w_scale",
+        "w_bias_shift",
+        "w_fold_bn",
+        "w_svd_u",
+        "w_svd_v",
+        "w_block_diag",
+        "w_reshape",
+        "w_transpose",
+        "w_matmul",
+        "w_neg",
+    }
 )
 
 
@@ -1859,6 +1872,8 @@ def _materialize_candidate_fx(
             params["axis"] = int(enode.attrs[0])
         elif op_name == "w_reshape" and enode.attrs:
             params["shape"] = [int(d) for d in enode.attrs[0]]
+        elif op_name == "w_transpose" and enode.attrs:
+            params["perm"] = [int(d) for d in enode.attrs[0]]
         elif op_name in ("w_svd_u", "w_svd_v") and enode.attrs:
             params["rank"] = int(enode.attrs[0])
         elif op_name == "w_fold_bn" and enode.attrs:
@@ -2011,6 +2026,49 @@ def _materialize_candidate_fx(
                 res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v), kw)
             else:
                 res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v, m_v), kw)
+        elif op == "decomposed_attn":
+            q_v, k_v, v_v = _emit(refs[0]), _emit(refs[1]), _emit(refs[2])
+            m_v = _emit(refs[3]) if len(refs) >= 4 else None
+            is_causal = bool(enode.attrs[0]) if enode.attrs else False
+            scale_val = enode.attrs[1] if len(enode.attrs) >= 2 else None
+            q_meta = eg.classes[island.class_ids[refs[0]]].meta
+            k_meta = eg.classes[island.class_ids[refs[1]]].meta
+            q_shape = q_meta.shape
+            kt_v = sub_graph.call_function(torch.transpose, (k_v, -2, -1))
+            scores_v = sub_graph.call_function(torch.matmul, (q_v, kt_v))
+            if scale_val is not None:
+                eff_scale = float(scale_val)
+            else:
+                if q_shape is None or not isinstance(q_shape[-1], int) or q_shape[-1] <= 0:
+                    raise ValueError(f"Cannot infer head_dim scale for decomposed_attn in candidate {cand_idx}")
+                eff_scale = 1.0 / (float(q_shape[-1]) ** 0.5)
+            scores_v = sub_graph.call_function(operator.mul, (scores_v, eff_scale))
+            if is_causal:
+                k_shape = k_meta.shape
+                if (
+                    q_shape is None
+                    or k_shape is None
+                    or not isinstance(q_shape[-2], int)
+                    or not isinstance(k_shape[-2], int)
+                ):
+                    raise ValueError(f"Cannot infer causal mask shape for decomposed_attn in candidate {cand_idx}")
+                mask_dtype = q_meta.dtype if isinstance(q_meta.dtype, torch.dtype) else torch.float32
+                neg_inf = sub_graph.call_function(
+                    torch.full,
+                    ((int(q_shape[-2]), int(k_shape[-2])), float("-inf")),
+                    {"dtype": mask_dtype},
+                )
+                causal_mask = sub_graph.call_function(torch.triu, (neg_inf,), {"diagonal": 1})
+                scores_v = sub_graph.call_function(operator.add, (scores_v, causal_mask))
+            if m_v is not None:
+                m_meta = eg.classes[island.class_ids[refs[3]]].meta
+                if m_meta.dtype is torch.bool:
+                    inv_m = sub_graph.call_function(torch.logical_not, (m_v,))
+                    scores_v = sub_graph.call_method("masked_fill", (scores_v, inv_m, float("-inf")))
+                else:
+                    scores_v = sub_graph.call_function(operator.add, (scores_v, m_v))
+            probs_v = sub_graph.call_function(F.softmax, (scores_v,), {"dim": -1})
+            res = sub_graph.call_function(torch.matmul, (probs_v, v_v))
         elif op == "transpose":
             d0, d1 = int(enode.attrs[0]), int(enode.attrs[1])
             res = sub_graph.call_function(torch.transpose, (_emit(refs[0]), d0, d1))
@@ -2339,6 +2397,17 @@ def _expand_output_edge_names(site: ChoiceSiteSpec) -> tuple[str, ...]:
     return _expand_node_edge_names(out_nodes)
 
 
+_UNMATERIALIZABLE_PONNX_RULES: frozenset[str] = frozenset(
+    {
+        "rms_norm_to_decomposed_rms",
+        "rope_to_decomposed_rope",
+        "batched_sin_to_sinusoidal_pe_loop",
+        "sdpa_to_block_sparse_attn",
+        "linear_block_diag_to_block_linear",
+    }
+)
+
+
 def _ponnx_rule_names() -> list[str]:
     """Return deduplicated native e-graph rule suites for ``.ponnx`` export."""
     seen: set[str] = set()
@@ -2351,7 +2420,7 @@ def _ponnx_rule_names() -> list[str]:
         *multistream_zipper_rule_names(),
         *sdpa_head_rule_names(),
     ):
-        if name not in seen:
+        if name not in seen and name not in _UNMATERIALIZABLE_PONNX_RULES:
             seen.add(name)
             rules.append(name)
     return rules

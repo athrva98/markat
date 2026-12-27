@@ -82,7 +82,7 @@ _CONV_OPS: frozenset[str] = frozenset(
     {"conv1d", "conv2d", "conv3d", "conv_transpose2d"}
 )
 _NORM_OPS: frozenset[str] = frozenset(
-    {"batch_norm", "layer_norm", "group_norm", "instance_norm"}
+    {"batch_norm", "layer_norm", "rms_norm", "group_norm", "instance_norm"}
 )
 _ACT_OPS: frozenset[str] = frozenset(
     {
@@ -435,6 +435,17 @@ def _group_mlp(
                             for gate_in in act_user.all_input_nodes:
                                 if gate_in in unclaimed_set and op_map.get(gate_in) == "matmul":
                                     uf.union(act_user, gate_in)
+
+
+    # Union a direct single-consumer LayerNorm/RMSNorm prefix feeding a grouped
+    # MLP or attention projection so norm-affine absorption can fire inside the site.
+    for node in list(unclaimed_set):
+        if op_map.get(node) not in ("layer_norm", "rms_norm"):
+            continue
+        users = [u for u in node.users if u in unclaimed_set]
+        if users and all(op_map.get(u) == "matmul" for u in users):
+            for u in users:
+                uf.union(node, u)
 
 
 def _group_horizontal_siblings(
