@@ -285,12 +285,9 @@ def test_create_oracle_trt_options_and_unavailable_fallback(
     with pytest.raises(RuntimeError, match="TensorrtExecutionProvider"):
         trt_alias.benchmark(tiny_model, feed, warmup_iters=0, timed_iters=1)
 
-    # fallback_to_cpu=True keeps TRT options tuple and appends CPUExecutionProvider.
-    trt_fb = create_oracle("trt", trt_cache_dir=trt_dir, fallback_to_cpu=True)
-    assert isinstance(trt_fb, OrtEpOracle)
-    assert trt_fb.require_provider is False
-    assert trt_fb.providers[0][0] == "TensorrtExecutionProvider"
-    assert trt_fb.providers[1] == "CPUExecutionProvider"
+    # fallback_to_cpu=True is forbidden (strict no-EP-emulation).
+    with pytest.raises(ValueError, match="fallback_to_cpu=True is forbidden"):
+        create_oracle("trt", trt_cache_dir=trt_dir, fallback_to_cpu=True)
 
 
 def test_hardware_fingerprint_detect_trt_device_name(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -593,6 +590,12 @@ def test_resolve_ponnx_trt_end_to_end_pruning_cache_and_replay(
     # Explicit invalid trt_max_candidates_per_group raises ValueError.
     with pytest.raises(ValueError, match="trt_max_candidates_per_group"):
         resolve_ponnx(ponnx_path, backend="trt", trt_max_candidates_per_group=0)
+
+    # fallback_to_cpu=True is rejected for all backends.
+    with pytest.raises(ValueError, match="fallback_to_cpu=True is forbidden"):
+        resolve_ponnx(ponnx_path, backend="trt", fallback_to_cpu=True)
+    with pytest.raises(ValueError, match="fallback_to_cpu=True is forbidden"):
+        resolve_ponnx(ponnx_path, backend="cuda", fallback_to_cpu=True)
 
     # Unpruned mode evaluates additional candidates when explicitly requested.
     fake_unpruned = _FakeTrtOracle()

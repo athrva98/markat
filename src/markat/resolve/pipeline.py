@@ -239,6 +239,11 @@ def resolve_ponnx(
     max_parity_bisect_probes: int = 24,
 ) -> ResolvePipelineResult:
     """Resolve a ``.ponnx`` model end-to-end and emit ``.onnx`` + ``.ponnx.lock.json``."""
+    if fallback_to_cpu:
+        raise ValueError(
+            "Backend emulation / fallback_to_cpu=True is forbidden; "
+            "resolve .ponnx on its exact target Execution Provider."
+        )
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
         raise ValueError(f"budget must be an integer >= 1, got {budget!r}")
     if trt_max_candidates_per_group is not None and (

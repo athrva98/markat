@@ -32,7 +32,7 @@ Markat exports quantized models for **safety-critical automotive and robotics wo
 - **Design changes are not masked as patches.** Numerics-changing fixes must be versioned with the appropriate semver bump and land with re-measured floors.
 - **Green CI before AND after merge is mandatory.** Both the PR check suite and the post-merge `main` run are the author's responsibility.
 - **No releases until all current issues are fixed.** No version bump, release tag, or package publish is permitted while known bugs, `< 1.00x` regressions, unwired or un-ablated `.yaml` target profiles, or open review findings/nits remain.
-- **No backend emulation (exact target EP only).** Every `.ponnx` artifact MUST be resolved strictly on the exact target Execution Provider with zero CPU fallback or cross-EP emulation.
+- **No backend emulation (exact target EP only).** A `.ponnx` artifact MUST ONLY be resolved using the exact target Execution Provider it is meant for. Emulating TensorRT with CUDA, OpenVINO with CPU, or silently falling back from any non-CPU Execution Provider to another Execution Provider (including `CPUExecutionProvider`) is strictly forbidden. `fallback_to_cpu=True` is rejected; missing target providers or sessions that drop the requested primary EP MUST fail loudly.
 
 ---
 

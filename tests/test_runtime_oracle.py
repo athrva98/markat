@@ -730,31 +730,46 @@ def test_oracle_matrix_presets_and_provider_diagnostics(
     cpu_oracle = create_oracle("cpu_mlas")
     assert isinstance(cpu_oracle, OrtEpOracle)
     assert cpu_oracle.providers == ["CPUExecutionProvider"]
+    assert cpu_oracle.require_provider is False
 
     ov_oracle = create_oracle("cpu_openvino")
     assert isinstance(ov_oracle, OrtEpOracle)
     assert ov_oracle.providers == ["OpenVINOExecutionProvider"]
     assert ov_oracle.require_provider is True
 
-    cuda_oracle = create_oracle("gpu_cuda", fallback_to_cpu=True)
+    cuda_oracle = create_oracle("gpu_cuda")
     assert isinstance(cuda_oracle, OrtEpOracle)
-    assert cuda_oracle.providers == ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    assert cuda_oracle.require_provider is False
+    assert cuda_oracle.providers == ["CUDAExecutionProvider"]
+    assert cuda_oracle.require_provider is True
+
+    for alias in ("cuda", "openvino", "trt", "tensorrt", "qnn"):
+        non_cpu = create_oracle(alias)
+        assert isinstance(non_cpu, OrtEpOracle)
+        assert non_cpu.require_provider is True
+
+    assert isinstance(create_oracle("cpu"), OrtEpOracle)
+    assert create_oracle("cpu").require_provider is False
+    assert OrtEpOracle(providers=["CUDAExecutionProvider"], require_provider=False).require_provider is True
+
+    with pytest.raises(ValueError, match="fallback_to_cpu=True is forbidden"):
+        create_oracle("gpu_cuda", fallback_to_cpu=True)
+    with pytest.raises(ValueError, match="fallback_to_cpu=True is forbidden"):
+        create_oracle("cpu", fallback_to_cpu=True)
 
     trt_oracle = create_oracle("gpu_trt")
     assert isinstance(trt_oracle, OrtEpOracle)
     assert trt_oracle.providers == ["TensorrtExecutionProvider"]
+    assert trt_oracle.require_provider is True
 
     tpu_oracle = create_oracle("tpu_xla")
     assert isinstance(tpu_oracle, JaxXlaOracle)
     assert tpu_oracle.backend == "tpu"
 
     assert isinstance(create_oracle("tpu"), JaxXlaOracle)
-    assert isinstance(create_oracle("cpu", fallback_to_cpu=True), OrtEpOracle)
     with pytest.raises(ValueError, match="non-empty"):
         create_oracle("   ")
 
-    # Unavailable ORT provider gives actionable install hint
+    # Unavailable ORT provider gives actionable install hint (and handles providers without hints)
     monkeypatch.setattr(
         "markat.benchmark.oracle.ort.get_available_providers",
         lambda: ["CPUExecutionProvider"],
@@ -763,6 +778,21 @@ def test_oracle_matrix_presets_and_provider_diagnostics(
         ov_oracle.benchmark(_make_identity_onnx_proto(), {"x": np.ones((1, 4), dtype=np.float32)})
     with pytest.raises(RuntimeError, match="tensorrt"):
         trt_oracle.benchmark(_make_identity_onnx_proto(), {"x": np.ones((1, 4), dtype=np.float32)})
+    with pytest.raises(RuntimeError, match="onnxruntime-qnn"):
+        create_oracle("qnn").benchmark(
+            _make_identity_onnx_proto(), {"x": np.ones((1, 4), dtype=np.float32)}
+        )
+    with pytest.raises(RuntimeError, match="CustomExecutionProvider") as exc_info:
+        create_oracle("CustomExecutionProvider").benchmark(
+            _make_identity_onnx_proto(), {"x": np.ones((1, 4), dtype=np.float32)}
+        )
+    assert "Install with:" not in str(exc_info.value)
+
+    # Even if a fallback provider (CPU) is listed, missing primary EP still fails loudly
+    with pytest.raises(RuntimeError, match="CUDAExecutionProvider"):
+        OrtEpOracle(
+            providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
+        ).benchmark(_make_identity_onnx_proto(), {"x": np.ones((1, 4), dtype=np.float32)})
 
     # EP inference & canonicalization for JaxXlaOracle and presets
     from markat.resolve.cache import _infer_ep_from_oracle, canonical_ep_name
@@ -818,9 +848,130 @@ def test_jax_xla_oracle_resolves_jaxonnxruntime_submodules(monkeypatch: pytest.M
     _block_until_ready({"a": 123, "b": _FakeJaxArray(np.ones(1), [])}, object())
     _block_until_ready(42, object())
 
-    # create_oracle fallback_to_cpu=True for non-preset alias
-    cuda_fb = create_oracle("cuda", fallback_to_cpu=True)
-    assert isinstance(cuda_fb, OrtEpOracle)
-    assert cuda_fb.providers == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    # create_oracle rejects fallback_to_cpu=True for non-preset alias too
+    with pytest.raises(ValueError, match="fallback_to_cpu=True is forbidden"):
+        create_oracle("cuda", fallback_to_cpu=True)
+
+
+class _FakeOrtInput:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeOrtSession:
+    def __init__(self, active_providers: list[str]) -> None:
+        self._active_providers = active_providers
+
+    def get_providers(self) -> list[str]:
+        return list(self._active_providers)
+
+    def get_inputs(self) -> list[_FakeOrtInput]:
+        return [_FakeOrtInput("x")]
+
+    def run(self, _outputs: Any, _feeds: dict[str, Any]) -> list[np.ndarray]:
+        return [np.zeros((1, 4), dtype=np.float32)]
+
+
+def test_ort_ep_oracle_rejects_dropped_primary_ep_and_strips_fallback_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proto = _make_identity_onnx_proto()
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+    recorded_providers: list[list[Any]] = []
+
+    monkeypatch.setattr(
+        "markat.benchmark.oracle.ort.get_available_providers",
+        lambda: [
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ],
+    )
+
+    def _session_dropped_ep(
+        _source: Any,
+        *,
+        sess_options: Any = None,
+        providers: list[Any] | None = None,
+    ) -> _FakeOrtSession:
+        recorded_providers.append(list(providers or []))
+        return _FakeOrtSession(["CPUExecutionProvider"])
+
+    monkeypatch.setattr(
+        "markat.benchmark.oracle.ort.InferenceSession",
+        _session_dropped_ep,
+    )
+    trt_with_cuda_fallback = OrtEpOracle(
+        providers=["TensorrtExecutionProvider", "CUDAExecutionProvider"]
+    )
+    with pytest.raises(
+        RuntimeError,
+        match=r"TensorrtExecutionProvider.*CPUExecutionProvider",
+    ):
+        trt_with_cuda_fallback.benchmark(proto, feed, warmup_iters=0, timed_iters=1)
+    assert recorded_providers == [["TensorrtExecutionProvider"]]
+
+    def _session_active_ep(
+        _source: Any,
+        *,
+        sess_options: Any = None,
+        providers: list[Any] | None = None,
+    ) -> _FakeOrtSession:
+        recorded_providers.append(list(providers or []))
+        return _FakeOrtSession(["CUDAExecutionProvider", "CPUExecutionProvider"])
+
+    monkeypatch.setattr(
+        "markat.benchmark.oracle.ort.InferenceSession",
+        _session_active_ep,
+    )
+    stats = create_oracle("cuda").benchmark(proto, feed, warmup_iters=0, timed_iters=2)
+    assert stats.num_samples == 2
+    assert recorded_providers[-1] == ["CUDAExecutionProvider"]
+
+
+def test_ort_ep_oracle_windows_openvino_lib_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    proto = _make_identity_onnx_proto()
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+    events: list[str] = []
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        "markat.benchmark.oracle.ort.get_available_providers",
+        lambda: (events.append("get_available_providers") or ["CPUExecutionProvider"]),
+    )
+
+    fake_ov_libs = types.SimpleNamespace(
+        add_openvino_libs_to_path=lambda: events.append("add_openvino_libs_to_path")
+    )
+    fake_tools = types.SimpleNamespace(add_openvino_win_libs=fake_ov_libs)
+    monkeypatch.setitem(sys.modules, "onnxruntime.tools", fake_tools)
+    monkeypatch.setitem(sys.modules, "onnxruntime.tools.add_openvino_win_libs", fake_ov_libs)
+
+    ov_oracle = create_oracle("openvino")
+    with pytest.raises(RuntimeError, match="OpenVINOExecutionProvider"):
+        ov_oracle.benchmark(proto, feed, warmup_iters=0, timed_iters=1)
+    assert events == ["add_openvino_libs_to_path", "get_available_providers"]
+
+    # Missing helper module warns loudly (no silent swallow) and still raises RuntimeError
+    events.clear()
+    monkeypatch.setitem(sys.modules, "onnxruntime.tools", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "onnxruntime.tools.add_openvino_win_libs", None)
+    with pytest.warns(RuntimeWarning, match="add_openvino_win_libs"):
+        with pytest.raises(RuntimeError, match="OpenVINOExecutionProvider"):
+            ov_oracle.benchmark(proto, feed, warmup_iters=0, timed_iters=1)
+    assert events == ["get_available_providers"]
+
+    # Non-Windows platforms do not invoke the Windows helper
+    events.clear()
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setitem(sys.modules, "onnxruntime.tools.add_openvino_win_libs", fake_ov_libs)
+    with pytest.raises(RuntimeError, match="OpenVINOExecutionProvider"):
+        ov_oracle.benchmark(proto, feed, warmup_iters=0, timed_iters=1)
+    assert events == ["get_available_providers"]
 
 

@@ -19,9 +19,11 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+import warnings
 
 import numpy as np
 import onnx
@@ -416,6 +418,30 @@ def compare_latencies(
     )
 
 
+def _provider_name(entry: str | tuple[str, dict[str, Any]]) -> str:
+    return entry[0] if isinstance(entry, tuple) else entry
+
+
+def _maybe_add_openvino_win_libs(
+    providers: Sequence[str | tuple[str, dict[str, Any]]],
+) -> None:
+    if sys.platform != "win32":
+        return
+    if not any(_provider_name(entry) == "OpenVINOExecutionProvider" for entry in providers):
+        return
+    try:
+        from onnxruntime.tools import add_openvino_win_libs as ov_libs
+
+        ov_libs.add_openvino_libs_to_path()
+    except (ImportError, AttributeError) as exc:
+        warnings.warn(
+            "Failed to register OpenVINO Windows runtime libraries via "
+            f"onnxruntime.tools.add_openvino_win_libs: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
 def _normalize_providers(
     providers: Sequence[str | tuple[str, dict[str, Any]]],
 ) -> list[str | tuple[str, dict[str, Any]]]:
@@ -461,31 +487,25 @@ class OrtEpOracle:
         self.warmup_cv_threshold = warmup_cv_threshold
         self.profile_dir = Path(profile_dir) if profile_dir is not None else None
         self.alpha = alpha
-        self.require_provider = require_provider
+        has_non_cpu = any(
+            _provider_name(entry) != "CPUExecutionProvider" for entry in self.providers
+        )
+        self.require_provider = bool(require_provider or has_non_cpu)
 
     def _validate_available_providers(self) -> None:
         if not self.require_provider:
             return
         available = list(ort.get_available_providers())
-        requested = [
-            entry[0] if isinstance(entry, tuple) else entry
-            for entry in self.providers
-        ]
-        if any(name in available for name in requested):
+        requested = [_provider_name(entry) for entry in self.providers]
+        primary = requested[0]
+        if primary in available:
             return
-        hints = [
-            _PROVIDER_INSTALL_HINTS[name]
-            for name in requested
-            if name in _PROVIDER_INSTALL_HINTS
-        ]
-        hint_msg = (
-            f" Install with: {' or '.join(hints)}."
-            if hints
-            else ""
-        )
+        hint = _PROVIDER_INSTALL_HINTS.get(primary)
+        hint_msg = f" Install with: {hint}." if hint else ""
         raise RuntimeError(
-            f"Requested ONNX Runtime execution provider(s) {requested} are not "
-            f"available in this environment (available: {available}).{hint_msg}"
+            f"Requested primary ONNX Runtime execution provider {primary!r} is not "
+            f"available in this environment (requested: {requested}, available: {available})."
+            f"{hint_msg}"
         )
 
     def benchmark(
@@ -497,6 +517,7 @@ class OrtEpOracle:
         enable_profiling: bool = False,
     ) -> LatencyStats:
         _validate_iters(warmup_iters, timed_iters)
+        _maybe_add_openvino_win_libs(self.providers)
         self._validate_available_providers()
         temp_model_dir: tempfile.TemporaryDirectory[str] | None = None
         if isinstance(model_path_or_proto, onnx.ModelProto) and not _has_external_data(
@@ -549,11 +570,25 @@ class OrtEpOracle:
 
         session: ort.InferenceSession | None = None
         try:
+            primary_ep = _provider_name(self.providers[0])
+            session_providers = (
+                [self.providers[0]]
+                if self.require_provider and primary_ep != "CPUExecutionProvider"
+                else self.providers
+            )
             session = ort.InferenceSession(
                 session_source,
                 sess_options=sess_opts,
-                providers=self.providers,
+                providers=session_providers,
             )
+            if self.require_provider:
+                active_providers = list(session.get_providers())
+                if primary_ep not in active_providers:
+                    raise RuntimeError(
+                        f"Requested primary ONNX Runtime execution provider {primary_ep!r} "
+                        f"is not active in the created InferenceSession "
+                        f"(active: {active_providers}, requested: {session_providers})."
+                    )
             feeds = _build_feeds(session, input_feed)
 
             self._run_warmup(session, feeds, warmup_iters)
@@ -1645,12 +1680,15 @@ def create_oracle(
     cleaned = backend_or_preset.strip()
     if not cleaned:
         raise ValueError("backend_or_preset must be a non-empty string")
+    if fallback_to_cpu:
+        raise ValueError(
+            "Backend emulation / fallback_to_cpu=True is forbidden; "
+            "resolve .ponnx on its exact target Execution Provider."
+        )
     key = cleaned.lower()
 
     def _build_providers(
         base_ep: str,
-        *,
-        include_cpu_fallback: bool,
     ) -> list[str | tuple[str, dict[str, Any]]]:
         opts: dict[str, Any] | None = None
         if base_ep == "TensorrtExecutionProvider" and trt_cache_dir is not None:
@@ -1666,10 +1704,7 @@ def create_oracle(
         primary: str | tuple[str, dict[str, Any]] = (
             (base_ep, opts) if opts is not None else base_ep
         )
-        out: list[str | tuple[str, dict[str, Any]]] = [primary]
-        if include_cpu_fallback and base_ep != "CPUExecutionProvider":
-            out.append("CPUExecutionProvider")
-        return out
+        return [primary]
 
     if key in ORACLE_PRESETS:
         preset = ORACLE_PRESETS[key]
@@ -1679,16 +1714,13 @@ def create_oracle(
                 profile_dir=profile_dir,
                 alpha=alpha,
             )
-        require_provider = not fallback_to_cpu
         if len(preset.providers) == 1:
-            providers = _build_providers(
-                preset.providers[0],
-                include_cpu_fallback=fallback_to_cpu,
-            )
+            providers = _build_providers(preset.providers[0])
         else:
             providers = list(preset.providers)
-            if fallback_to_cpu and "CPUExecutionProvider" not in providers:
-                providers.append("CPUExecutionProvider")
+        require_provider = any(
+            _provider_name(entry) != "CPUExecutionProvider" for entry in providers
+        )
         return OrtEpOracle(
             providers=providers,
             warmup_cv_threshold=warmup_cv_threshold,
@@ -1706,21 +1738,14 @@ def create_oracle(
             alpha=alpha,
         )
 
-    ort_providers = _build_providers(
-        canonical,
-        include_cpu_fallback=fallback_to_cpu,
-    )
-    require_trt = (
-        canonical == "TensorrtExecutionProvider"
-        and trt_cache_dir is not None
-        and not fallback_to_cpu
-    )
+    ort_providers = _build_providers(canonical)
+    require_provider = canonical != "CPUExecutionProvider"
     return OrtEpOracle(
         providers=ort_providers,
         warmup_cv_threshold=warmup_cv_threshold,
         profile_dir=profile_dir,
         alpha=alpha,
-        require_provider=require_trt,
+        require_provider=require_provider,
     )
 
 
