@@ -313,9 +313,9 @@ def test_probe_ep_capabilities_cpu_unavailable_and_cache() -> None:
     # Cache hit returns identical object for same opset/options.
     assert probe_ep_capabilities("CPUExecutionProvider") is res
     # Different opset version uses distinct cache entry.
-    res_op18 = probe_ep_capabilities("CPUExecutionProvider", opset_version=18)
-    assert res_op18 is not res
-    assert res_op18.active is True
+    res_op19 = probe_ep_capabilities("CPUExecutionProvider", opset_version=19)
+    assert res_op19 is not res
+    assert res_op19.active is True
 
     # Invalid opset rejected.
     with pytest.raises(ValueError, match="opset_version"):
@@ -668,3 +668,26 @@ def test_probe_fp32_liveness_marks_broken_listed_ep_inactive_uncached(
     assert res2.active is False
     assert res1 is not res2
     assert init_calls == 2
+
+
+def test_non_fp8_profiles_and_portable_export_use_opset_18() -> None:
+    from markat.ponnx import export_ponnx
+
+    for name in (
+        "cuda_gpu",
+        "mlas_cpu",
+        "openvino_cpu",
+        "qnn_htp",
+        "tensorrt_gpu",
+        "tpu_xla",
+    ):
+        assert TargetBackendProfile.from_yaml(name).opset_version == 18
+
+    assert TargetBackendProfile.tensorrt_orin().opset_version == 18
+    assert TargetBackendProfile.tensorrt_thor().opset_version == 19
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.ReLU()).eval()
+    example = torch.randn(1, 4)
+    pm, _ = export_ponnx(model, (example,), portable=True, max_k=4)
+    default_opsets = [imp.version for imp in pm.opset_import if imp.domain in ("", "ai.onnx")]
+    assert default_opsets == [18]

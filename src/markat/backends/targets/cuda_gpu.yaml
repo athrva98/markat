@@ -9,7 +9,7 @@ allow_dynamic_quant: false
 prefer_custom_sparse_plugin: false
 unroll_fixed_scan: false
 enable_nvdla_stem_checks: false
-opset_version: 19
+opset_version: 18
 quant_format: qdq
 qdq_symmetry: symmetric_per_channel
 int8_kernels: true

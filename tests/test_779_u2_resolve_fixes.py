@@ -79,7 +79,7 @@ def _load_script_module(name: str, rel_path: str) -> Any:
     return mod
 
 
-def _tiny_relu_model(name: str = "m", opset: int = 19) -> onnx.ModelProto:
+def _tiny_relu_model(name: str = "m", opset: int = 18) -> onnx.ModelProto:
     g = helper.make_graph(
         [helper.make_node("Relu", ["x"], ["y"])],
         name,
@@ -863,7 +863,7 @@ def test_u2r2_trt_prior_remap_and_skip_stage1_filter(tmp_path: Path) -> None:
             initializer=[w_q, w_zp],
         ),
         ir_version=10,
-        opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
     )
     from markat.resolve.screener import extract_choice_group_candidates
 
@@ -1460,7 +1460,7 @@ def test_u2r3_f007_legality_qdq_and_inferred_precision_probes() -> None:
             initializer=[numpy_helper.from_array(np.ones((4, 4), dtype=np.float16), "w16")],
         ),
         ir_version=10,
-        opset_imports=[helper.make_opsetid("", 19)],
+        opset_imports=[helper.make_opsetid("", 18)],
     )
     trt_prof = TargetBackendProfile.for_backend("TensorrtExecutionProvider")
     reason_fp16 = _check_candidate_legality(
@@ -2380,7 +2380,7 @@ def test_u2r4_f011_profiling_gated_on_multi_group_and_budget() -> None:
             [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
         ),
         ir_version=10,
-        opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
     )
     s1_2g = Stage1ScreeningResult({"g0": 0, "g1": 0}, {"g0": [0], "g1": [0]}, {"g0": 0.5, "g1": 0.5})
     calls_1g.clear()
@@ -2418,7 +2418,7 @@ def test_u2r4_f012_resolve_regimes_shares_resolved_trt_cache_dir(tmp_path: Path)
             [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["B", 4])],
         ),
         ir_version=10,
-        opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
     )
     seen_create_dir: list[Any] = []
     seen_resolve_dir: list[Any] = []

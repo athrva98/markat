@@ -85,7 +85,7 @@ def clear_ep_probe_cache() -> None:
     _PROBE_CACHE.clear()
 
 
-def _make_probe_model(graph: onnx.GraphProto, *, opset_version: int = 19) -> onnx.ModelProto:
+def _make_probe_model(graph: onnx.GraphProto, *, opset_version: int = 18) -> onnx.ModelProto:
     from onnx import helper
 
     return helper.make_model(
@@ -186,7 +186,7 @@ def _probe_matmul_float(
     elem_type: int,
     np_dtype: np.dtype[Any],
     *,
-    opset_version: int = 19,
+    opset_version: int = 18,
 ) -> tuple[bool, str | None]:
     from onnx import helper, numpy_helper
 
@@ -211,7 +211,7 @@ def _probe_matmul_bf16(
     ep_name: str,
     provider_options: dict[str, Any] | None,
     *,
-    opset_version: int = 19,
+    opset_version: int = 18,
 ) -> tuple[bool, str | None]:
     """Probe BF16 MatMul without gating on ``hasattr(np, 'bfloat16')``."""
     from onnx import TensorProto, helper
@@ -274,7 +274,7 @@ def _probe_conv_float(
     elem_type: int,
     np_dtype: np.dtype[Any],
     *,
-    opset_version: int = 19,
+    opset_version: int = 18,
 ) -> tuple[bool, str | None]:
     from onnx import helper, numpy_helper
 
@@ -299,7 +299,7 @@ def _probe_int8_dynamic(
     ep_name: str,
     provider_options: dict[str, Any] | None,
     *,
-    opset_version: int = 19,
+    opset_version: int = 18,
 ) -> tuple[bool, str | None]:
     from onnx import TensorProto, helper, numpy_helper
 
@@ -337,7 +337,7 @@ def _probe_int8_static_qdq(
     ep_name: str,
     provider_options: dict[str, Any] | None,
     *,
-    opset_version: int = 19,
+    opset_version: int = 18,
 ) -> tuple[bool, str | None]:
     """Verify static symmetric QDQ-graph executability on ``ep_name`` without CPU fallback.
 
@@ -383,7 +383,7 @@ def _probe_int8_per_channel(
     ep_name: str,
     provider_options: dict[str, Any] | None,
     *,
-    opset_version: int = 19,
+    opset_version: int = 18,
 ) -> tuple[bool, str | None]:
     """Verify per-channel static QDQ-graph executability on ``ep_name`` without CPU fallback.
 
@@ -429,7 +429,7 @@ def _probe_int8_asymmetric_qdq(
     ep_name: str,
     provider_options: dict[str, Any] | None,
     *,
-    opset_version: int = 19,
+    opset_version: int = 18,
 ) -> tuple[bool, str | None]:
     """Verify static asymmetric uint8 QDQ-graph executability on ``ep_name`` without CPU fallback.
 
@@ -531,7 +531,7 @@ def probe_ep_capabilities(
     ep_name: str = "CPUExecutionProvider",
     *,
     provider_options: dict[str, Any] | None = None,
-    opset_version: int = 19,
+    opset_version: int = 18,
     use_cache: bool = True,
 ) -> EpProbeResult:
     """Probe which candidate precision families execute cleanly on ``ep_name``."""

@@ -684,11 +684,11 @@ def _lift_site_to_egraph(
                     bn_attrs = (
                         float(mod.momentum if mod.momentum is not None else 0.1),
                         float(mod.eps),
-                        True,
-                        has_w,
-                        has_b,
-                        True,
-                        True,
+                        1,
+                        int(has_w),
+                        int(has_b),
+                        1,
+                        1,
                     )
                     bn_cid = _add_enode(eg, ENode("batch_norm", tuple(bn_args), bn_attrs), out_meta, baseline_enodes)
                     act_mod = getattr(mod, "act", None)
@@ -728,7 +728,7 @@ def _lift_site_to_egraph(
                         ln_args.append(_record_weight(w_name, base_weights[w_name]))
                     if mod.bias is not None and b_name in base_weights:
                         ln_args.append(_record_weight(b_name, base_weights[b_name]))
-                    ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), True)
+                    ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), 1)
                     cid = _add_enode(eg, ENode("layer_norm", tuple(ln_args), ln_attrs), out_meta, baseline_enodes)
             elif getattr(nn, "RMSNorm", None) is not None and type(mod) is nn.RMSNorm:
                 x_cid = _lift_arg(node.args[0])
@@ -871,7 +871,7 @@ def _lift_site_to_egraph(
                     eps_val = float(node.args[eps_idx]) if eps_idx >= 0 and isinstance(node.args[eps_idx], (int, float)) else 1e-5
                     cid = _add_enode(
                         eg,
-                        ENode("layer_norm", tuple(ln_args), (tuple(int(d) for d in ns_arg), eps_val, True)),
+                        ENode("layer_norm", tuple(ln_args), (tuple(int(d) for d in ns_arg), eps_val, 1)),
                         out_meta,
                         baseline_enodes,
                     )

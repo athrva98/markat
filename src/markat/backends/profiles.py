@@ -220,7 +220,7 @@ class TargetBackendProfile:
     #: Expand bounded static ``scan`` regions instead of emitting ONNX ``Scan``.
     #: Required by execution providers that forbid ``Loop``/``Scan``.
     unroll_fixed_scan: bool = False
-    opset_version: int = 19
+    opset_version: int = 18
     hardware: HardwareProfile = field(default_factory=HardwareProfile)
     allowed_schemes: list[QuantScheme] = field(
         default_factory=lambda: [
@@ -403,7 +403,7 @@ class TargetBackendProfile:
             prefer_custom_sparse_plugin=True,
             enable_nvdla_stem_checks=enable_nvdla_stems,
             unroll_fixed_scan=True,
-            opset_version=19,
+            opset_version=18,
             supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
             hardware=HardwareProfile(
                 name="nvidia_orin_sm87",
@@ -501,7 +501,7 @@ _GENERIC_ORT_CPU_PROFILE = TargetBackendProfile(
     name="generic_ort_cpu",
     ep_name="CPUExecutionProvider",
     qdq_dialect=QDQDialect.ORT_DYNAMIC_AND_STATIC,
-    opset_version=19,
+    opset_version=18,
     supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
     conv_dtypes=frozenset({torch.float32, torch.float16}),
     matmul_dtypes=frozenset({torch.float32, torch.float16}),
@@ -703,7 +703,7 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
     prefer_custom_sparse_plugin = _require_bool(loaded, "prefer_custom_sparse_plugin", False, path)
     enable_nvdla_stem_checks = _require_bool(loaded, "enable_nvdla_stem_checks", False, path)
     unroll_fixed_scan = _require_bool(loaded, "unroll_fixed_scan", False, path)
-    opset_version = _require_int(loaded, "opset_version", 19, path, min_value=7)
+    opset_version = _require_int(loaded, "opset_version", 18, path, min_value=7)
     int8_kernels = _require_bool(loaded, "int8_kernels", False, path)
 
     ponnx_to_scheme = {
