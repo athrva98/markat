@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     import onnx
 
 _PROBE_CACHE: dict[tuple[Any, ...], EpProbeResult] = {}
+_OPENVINO_WIN_LIBS_REGISTERED_FN: Any = None
 
 
 def _provider_entry_name(entry: str | tuple[str, dict[str, Any]]) -> str:
@@ -33,6 +34,7 @@ def maybe_add_openvino_win_libs(
     providers: Sequence[str | tuple[str, dict[str, Any]]],
 ) -> None:
     """Register OpenVINO Windows runtime libraries when OpenVINO EP is requested."""
+    global _OPENVINO_WIN_LIBS_REGISTERED_FN
     if sys.platform != "win32":
         return
     if not any(_provider_entry_name(entry) == "OpenVINOExecutionProvider" for entry in providers):
@@ -40,7 +42,11 @@ def maybe_add_openvino_win_libs(
     try:
         from onnxruntime.tools import add_openvino_win_libs as ov_libs
 
-        ov_libs.add_openvino_libs_to_path()
+        fn = ov_libs.add_openvino_libs_to_path
+        if _OPENVINO_WIN_LIBS_REGISTERED_FN is fn:
+            return
+        fn()
+        _OPENVINO_WIN_LIBS_REGISTERED_FN = fn
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:
         warnings.warn(
             "Failed to register OpenVINO Windows runtime libraries via "

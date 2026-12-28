@@ -415,8 +415,9 @@ def test_maybe_add_openvino_win_libs_behavior_and_warnings(
     maybe_add_openvino_win_libs(["CPUExecutionProvider"])
     assert calls == []
 
-    # OpenVINO provider invokes helper once on win32.
+    # OpenVINO provider invokes helper once on win32 and stays idempotent for same callable.
     maybe_add_openvino_win_libs([("OpenVINOExecutionProvider", {"device_type": "CPU"})])
+    maybe_add_openvino_win_libs(["OpenVINOExecutionProvider"])
     assert calls == ["called"]
 
     # Non-win32 platform is a no-op.
