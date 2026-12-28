@@ -30,7 +30,12 @@ import onnx
 import onnxruntime as ort
 import torch
 
-from markat.benchmark.runner import _build_feeds, _has_external_data, _session_source
+from markat.benchmark.runner import (
+    _build_feeds,
+    _clone_session_options,
+    _has_external_data,
+    _session_source,
+)
 
 _EP_ALIASES: dict[str, str] = {
     "cpu": "CPUExecutionProvider",
@@ -160,11 +165,38 @@ class RuntimeOracle(Protocol):
         ...
 
 
+def iter_oracle_chain(oracle: Any) -> list[Any]:
+    """Return the wrapper-to-live oracle chain, raising ``ValueError`` on cycles."""
+    chain: list[Any] = []
+    seen_ids: set[int] = set()
+    cur: Any = oracle
+    while cur is not None:
+        obj_id = id(cur)
+        if obj_id in seen_ids:
+            raise ValueError(
+                f"Cycle detected while unwrapping oracle chain at {type(cur).__name__}"
+            )
+        seen_ids.add(obj_id)
+        chain.append(cur)
+        nxt = getattr(cur, "oracle", None)
+        if nxt is None:
+            nxt = getattr(cur, "_oracle", None)
+        if nxt is None:
+            break
+        cur = nxt
+    return chain
+
+
+def unwrap_oracle(oracle: Any) -> Any:
+    """Unwrap nested oracle wrappers (e.g. ``CachedRuntimeOracle``) to the live oracle."""
+    return iter_oracle_chain(oracle)[-1]
+
+
 def _validate_iters(warmup_iters: int, timed_iters: int) -> None:
-    if warmup_iters < 0:
-        raise ValueError(f"warmup_iters must be non-negative, got {warmup_iters}")
-    if timed_iters < 1:
-        raise ValueError(f"timed_iters must be at least 1, got {timed_iters}")
+    if isinstance(warmup_iters, bool) or not isinstance(warmup_iters, int) or warmup_iters < 0:
+        raise ValueError(f"warmup_iters must be a non-negative integer, got {warmup_iters!r}")
+    if isinstance(timed_iters, bool) or not isinstance(timed_iters, int) or timed_iters < 1:
+        raise ValueError(f"timed_iters must be an integer >= 1, got {timed_iters!r}")
 
 
 def _validate_alpha(alpha: float) -> None:
@@ -448,76 +480,20 @@ def _normalize_providers(
     return normalized
 
 
-def _clone_session_options(src: ort.SessionOptions | None) -> ort.SessionOptions:
-    """Create a fresh ``ort.SessionOptions`` copying readable fields from *src*."""
-    cloned = ort.SessionOptions()
-    if src is None:
-        return cloned
-    for attr in (
-        "graph_optimization_level",
-        "execution_mode",
-        "inter_op_num_threads",
-        "intra_op_num_threads",
-        "log_severity_level",
-        "log_verbosity_level",
-        "enable_mem_pattern",
-        "enable_cpu_mem_arena",
-        "enable_profiling",
-        "profile_file_prefix",
-        "optimized_model_filepath",
-        "use_deterministic_compute",
-    ):
-        try:
-            if hasattr(src, attr):
-                setattr(cloned, attr, getattr(src, attr))
-        except (AttributeError, TypeError, ValueError):
-            continue
-    return cloned
-
-
-def _collect_external_data_files_from_tensor(
-    tensor: onnx.TensorProto,
-    base_dir: Path,
-    seen: set[str],
-    files: list[str],
-) -> None:
-    if tensor.data_location != onnx.TensorProto.EXTERNAL:
-        return
-    for entry in tensor.external_data:
-        if entry.key == "location" and entry.value:
-            candidate = str((base_dir / entry.value).resolve())
-            if candidate not in seen:
-                seen.add(candidate)
-                files.append(candidate)
-
-
-def _collect_external_data_files_from_graph(
-    graph: onnx.GraphProto,
-    base_dir: Path,
-    seen: set[str],
-    files: list[str],
-) -> None:
-    for init in graph.initializer:
-        _collect_external_data_files_from_tensor(init, base_dir, seen, files)
-    for node in graph.node:
-        for attr in node.attribute:
-            if attr.HasField("t"):
-                _collect_external_data_files_from_tensor(attr.t, base_dir, seen, files)
-            for tensor in attr.tensors:
-                _collect_external_data_files_from_tensor(tensor, base_dir, seen, files)
-            if attr.HasField("g"):
-                _collect_external_data_files_from_graph(attr.g, base_dir, seen, files)
-            for sub_g in attr.graphs:
-                _collect_external_data_files_from_graph(sub_g, base_dir, seen, files)
-
-
 def _collect_external_data_files(model_path: Path) -> list[str]:
-    """Return resolved external-data sidecar file paths referenced by *model_path*."""
+    """Return resolved external-data sidecar file paths referenced by *model_path*.
+
+    Covers initializers, sparse initializers, node tensor/sparse-tensor
+    attributes, subgraphs, and ``model.functions``, rejecting path traversal.
+    """
+    from markat.ponnx.external_data import (
+        _resolve_external_path,
+        collect_external_locations,
+    )
+
     proto = onnx.load(str(model_path), load_external_data=False)
-    seen: set[str] = set()
-    files: list[str] = []
-    _collect_external_data_files_from_graph(proto.graph, model_path.parent, seen, files)
-    return files
+    rel_locs = collect_external_locations(proto)
+    return [str(_resolve_external_path(model_path.parent, loc)) for loc in rel_locs]
 
 
 class OrtEpOracle:
@@ -530,6 +506,7 @@ class OrtEpOracle:
         ),
         *,
         session_options: ort.SessionOptions | None = None,
+        session_config_entries: dict[str, str] | None = None,
         adaptive_warmup: bool = True,
         max_warmup_iters: int | None = None,
         warmup_cv_threshold: float = 0.05,
@@ -544,6 +521,11 @@ class OrtEpOracle:
             )
         self.providers = _normalize_providers(providers)
         self.session_options = session_options
+        self.session_config_entries: dict[str, str] = (
+            {str(k): str(v) for k, v in session_config_entries.items()}
+            if session_config_entries is not None
+            else {}
+        )
         self.adaptive_warmup = adaptive_warmup
         self.max_warmup_iters = max_warmup_iters
         self.warmup_cv_threshold = warmup_cv_threshold
@@ -617,9 +599,15 @@ class OrtEpOracle:
         else:
             session_source = _session_source(model_path_or_proto)
 
+        primary_ep = _provider_name(self.providers[0])
+        is_non_cpu = primary_ep != "CPUExecutionProvider"
         sess_opts = (
-            _clone_session_options(self.session_options)
-            if enable_profiling
+            _clone_session_options(
+                self.session_options,
+                session_config_entries=self.session_config_entries or None,
+                disable_cpu_ep_fallback=is_non_cpu,
+            )
+            if (enable_profiling or is_non_cpu or self.session_config_entries)
             else self.session_options
         )
         temp_profile_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -640,10 +628,9 @@ class OrtEpOracle:
 
         session: ort.InferenceSession | None = None
         try:
-            primary_ep = _provider_name(self.providers[0])
             session_providers = (
                 [self.providers[0]]
-                if self.require_provider and primary_ep != "CPUExecutionProvider"
+                if self.require_provider and is_non_cpu
                 else self.providers
             )
             session = ort.InferenceSession(
@@ -828,7 +815,10 @@ class TrtexecOracle:
         _validate_iters(warmup_iters, timed_iters)
         with tempfile.TemporaryDirectory(prefix="markat_trtexec_") as tmp:
             work_dir = Path(tmp)
-            if isinstance(model_path_or_proto, onnx.ModelProto):
+            if isinstance(model_path_or_proto, (bytes, bytearray)):
+                onnx_path = work_dir / "model.onnx"
+                onnx_path.write_bytes(bytes(model_path_or_proto))
+            elif isinstance(model_path_or_proto, onnx.ModelProto):
                 if _has_external_data(model_path_or_proto):
                     raise ValueError(
                         "this ModelProto stores weights in external data; pass the "
@@ -945,7 +935,15 @@ class RemoteHilOracle:
         _validate_iters(warmup_iters, timed_iters)
         temp_model_dir: tempfile.TemporaryDirectory[str] | None = None
         try:
-            if isinstance(model_path_or_proto, onnx.ModelProto):
+            if isinstance(model_path_or_proto, (bytes, bytearray)):
+                temp_model_dir = tempfile.TemporaryDirectory(
+                    prefix="markat_hil_bytes_",
+                    ignore_cleanup_errors=True,
+                )
+                tmp_onnx = Path(temp_model_dir.name) / "model.onnx"
+                tmp_onnx.write_bytes(bytes(model_path_or_proto))
+                model_payload: dict[str, Any] = {"model_path": str(tmp_onnx)}
+            elif isinstance(model_path_or_proto, onnx.ModelProto):
                 if _has_external_data(model_path_or_proto):
                     raise ValueError(
                         "this ModelProto stores weights in external data; pass the "
@@ -972,7 +970,7 @@ class RemoteHilOracle:
                         location="model.onnx.data",
                         size_threshold=1024,
                     )
-                    model_payload: dict[str, Any] = {
+                    model_payload = {
                         "model_path": str(tmp_onnx),
                         "external_data_paths": [str(Path(temp_model_dir.name) / "model.onnx.data")],
                     }
@@ -1471,11 +1469,16 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             min_in = node.input[1] if len(node.input) >= 2 and node.input[1] else ""
             max_in = node.input[2] if len(node.input) >= 3 and node.input[2] else ""
             out_name = node.output[0]
+            x_dt = tensor_dtypes.get(x_in)
+            if x_dt is not None:
+                tensor_dtypes[out_name] = x_dt
             prefix = f"{node.name or f'clip_{eps_counter}'}_decomp"
             eps_counter += 1
             cur = x_in
             if min_in and max_in:
                 mid = f"{prefix}_lo"
+                if x_dt is not None:
+                    tensor_dtypes[mid] = x_dt
                 new_nodes.append(onnx.helper.make_node("Max", [cur, min_in], [mid], name=f"{prefix}_max_n"))
                 new_nodes.append(onnx.helper.make_node("Min", [mid, max_in], [out_name], name=f"{prefix}_min_n"))
             elif min_in:
@@ -1487,30 +1490,39 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
         elif node.op_type == "IsNaN" and node.input and node.output:
             x_in = node.input[0]
             out_name = node.output[0]
+            tensor_dtypes[out_name] = onnx.TensorProto.BOOL
             prefix = f"{node.name or f'isnan_{eps_counter}'}_decomp"
             eps_counter += 1
             eq_out = f"{prefix}_eq"
+            tensor_dtypes[eq_out] = onnx.TensorProto.BOOL
             new_nodes.append(onnx.helper.make_node("Equal", [x_in, x_in], [eq_out], name=f"{prefix}_eq_n"))
             new_nodes.append(onnx.helper.make_node("Not", [eq_out], [out_name], name=f"{prefix}_not_n"))
         elif node.op_type == "GreaterOrEqual" and len(node.input) >= 2 and node.output:
             a_in, b_in = node.input[0], node.input[1]
             out_name = node.output[0]
+            tensor_dtypes[out_name] = onnx.TensorProto.BOOL
             prefix = f"{node.name or f'ge_{eps_counter}'}_decomp"
             eps_counter += 1
             lt_out = f"{prefix}_lt"
+            tensor_dtypes[lt_out] = onnx.TensorProto.BOOL
             new_nodes.append(onnx.helper.make_node("Less", [a_in, b_in], [lt_out], name=f"{prefix}_lt_n"))
             new_nodes.append(onnx.helper.make_node("Not", [lt_out], [out_name], name=f"{prefix}_not_n"))
         elif node.op_type == "LessOrEqual" and len(node.input) >= 2 and node.output:
             a_in, b_in = node.input[0], node.input[1]
             out_name = node.output[0]
+            tensor_dtypes[out_name] = onnx.TensorProto.BOOL
             prefix = f"{node.name or f'le_{eps_counter}'}_decomp"
             eps_counter += 1
             gt_out = f"{prefix}_gt"
+            tensor_dtypes[gt_out] = onnx.TensorProto.BOOL
             new_nodes.append(onnx.helper.make_node("Greater", [a_in, b_in], [gt_out], name=f"{prefix}_gt_n"))
             new_nodes.append(onnx.helper.make_node("Not", [gt_out], [out_name], name=f"{prefix}_not_n"))
         elif node.op_type == "Tile" and len(node.input) >= 2 and node.output:
             x_in, rep_in = node.input[0], node.input[1]
             out_name = node.output[0]
+            x_dt = tensor_dtypes.get(x_in)
+            if x_dt is not None:
+                tensor_dtypes[out_name] = x_dt
             reps = init_arrays.get(rep_in)
             if reps is not None:
                 rep_list = [int(r) for r in np.asarray(reps).reshape(-1).tolist()]
@@ -1523,6 +1535,8 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                     cur = x_in
                     for step_i, (ax, r) in enumerate(active_axes):
                         dst = out_name if step_i == len(active_axes) - 1 else f"{prefix}_ax{ax}"
+                        if x_dt is not None:
+                            tensor_dtypes[dst] = x_dt
                         new_nodes.append(
                             onnx.helper.make_node("Concat", [cur] * r, [dst], name=f"{prefix}_cat{ax}_n", axis=ax)
                         )
@@ -1532,6 +1546,9 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
         elif node.op_type == "Pad" and len(node.input) >= 2 and node.output:
             x_in, pads_in = node.input[0], node.input[1]
             out_name = node.output[0]
+            x_dt = tensor_dtypes.get(x_in)
+            if x_dt is not None:
+                tensor_dtypes[out_name] = x_dt
             pads_arr = init_arrays.get(pads_in)
             if pads_arr is not None and np.all(np.asarray(pads_arr) == 0):
                 prefix = f"{node.name or f'pad_{eps_counter}'}_decomp"
@@ -1595,6 +1612,10 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                 for attr in node.attribute:
                     if attr.name == "value" and attr.t.data_type:
                         tensor_dtypes[node.output[0]] = int(attr.t.data_type)
+                    elif attr.name in ("value_int", "value_ints"):
+                        tensor_dtypes[node.output[0]] = onnx.TensorProto.INT64
+                    elif attr.name in ("value_float", "value_floats"):
+                        tensor_dtypes[node.output[0]] = onnx.TensorProto.FLOAT
             elif node.op_type in _BOOL_OUT_OPS and node.output:
                 tensor_dtypes[node.output[0]] = onnx.TensorProto.BOOL
             elif node.op_type in _INT64_OUT_OPS and node.output:
@@ -1778,7 +1799,17 @@ class JaxXlaOracle:
             return [jax_mod.device_put(arr) for arr in arrays]
         return [jax_mod.asarray(arr) for arr in arrays]
 
-    def _load_model_proto(self, model_path_or_proto: Path | str | onnx.ModelProto) -> onnx.ModelProto:
+    def _load_model_proto(
+        self, model_path_or_proto: Path | str | bytes | bytearray | onnx.ModelProto
+    ) -> onnx.ModelProto:
+        if isinstance(model_path_or_proto, (bytes, bytearray)):
+            proto = onnx.load_from_string(bytes(model_path_or_proto))
+            if _has_external_data(proto):
+                raise ValueError(
+                    "ONNX bytes store weights in external data; pass the .onnx file path "
+                    "so JaxXlaOracle can resolve its sidecar files."
+                )
+            return proto
         if isinstance(model_path_or_proto, onnx.ModelProto):
             if _has_external_data(model_path_or_proto):
                 raise ValueError(

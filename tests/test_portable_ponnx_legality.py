@@ -35,10 +35,22 @@ from markat.resolve import (
 class _StubOracle:
     """Deterministic stub oracle recording executed candidate op tuples."""
 
-    def __init__(self, preferred_ops: set[str] | None = None) -> None:
+    def __init__(self, preferred_ops: set[str] | None = None, *, ep_name: str | None = None) -> None:
         self.preferred_ops = preferred_ops or set()
+        self.ep_name = ep_name
         self.seen_op_tuples: list[tuple[str, ...]] = []
         self.call_count = 0
+
+    def run_outputs(self, model_path_or_proto: Any, input_feed: Any) -> list[np.ndarray]:
+        import onnxruntime as ort
+
+        src = (
+            model_path_or_proto.SerializeToString()
+            if isinstance(model_path_or_proto, ModelProto)
+            else str(model_path_or_proto)
+        )
+        sess = ort.InferenceSession(src, providers=["CPUExecutionProvider"])
+        return [np.asarray(o) for o in sess.run(None, input_feed)]
 
     def benchmark(
         self,
@@ -367,7 +379,7 @@ def test_filter_candidates_all_legality_rules(monkeypatch: pytest.MonkeyPatch) -
     # Optional live probe_ep=True rejects precisions unsupported by probe_ep_capabilities().
     monkeypatch.setattr(
         "markat.resolve.legality.probe_ep_capabilities",
-        lambda ep_name: EpProbeResult(
+        lambda ep_name, **_kwargs: EpProbeResult(
             ep_name=ep_name,
             active=True,
             supports_fp16=False,

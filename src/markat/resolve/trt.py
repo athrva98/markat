@@ -117,24 +117,15 @@ def _has_trt_unsupported_op(model: ModelProto) -> bool:
     return _graph_has_trt_unsupported_op(model.graph)
 
 
-def score_trt_candidate(
-    model: ModelProto,
+def _score_graph_trt(
+    graph: Any,
     *,
-    prior_latency_ms: float | None = None,
-    reformat_penalty: float = 2.0,
-    cast_penalty: float = 1.5,
-    epilogue_rebate: float = 2.0,
-    unsupported_op_penalty: float = 100.0,
+    reformat_penalty: float,
+    cast_penalty: float,
+    epilogue_rebate: float,
+    unsupported_op_penalty: float,
 ) -> float:
-    """Return a deterministic lower-is-better structural surrogate score for TRT Myelin.
-
-    Purely structural (node/reformat/cast/fallback counts) so latency units (ms)
-    are never added to dimensionless node counts. ``prior_latency_ms`` is kept
-    for signature compatibility and used lexicographically inside
-    :func:`prune_trt_candidates`.
-    """
-    _ = prior_latency_ms
-    nodes = list(model.graph.node)
+    nodes = list(graph.node)
     producer_by_tensor: dict[str, str] = {}
     consumer_count: dict[str, int] = {}
     for node in nodes:
@@ -163,20 +154,98 @@ def score_trt_candidate(
                     and consumer_count.get(inp, 0) == 1
                 ):
                     score -= epilogue_rebate
-
+        for attr in node.attribute:
+            if attr.HasField("g"):
+                score += _score_graph_trt(
+                    attr.g,
+                    reformat_penalty=reformat_penalty,
+                    cast_penalty=cast_penalty,
+                    epilogue_rebate=epilogue_rebate,
+                    unsupported_op_penalty=unsupported_op_penalty,
+                )
+            for sub_g in attr.graphs:
+                score += _score_graph_trt(
+                    sub_g,
+                    reformat_penalty=reformat_penalty,
+                    cast_penalty=cast_penalty,
+                    epilogue_rebate=epilogue_rebate,
+                    unsupported_op_penalty=unsupported_op_penalty,
+                )
     return score
 
 
+def score_trt_candidate(
+    model: ModelProto,
+    *,
+    prior_latency_ms: float | None = None,
+    reformat_penalty: float = 2.0,
+    cast_penalty: float = 1.5,
+    epilogue_rebate: float = 2.0,
+    unsupported_op_penalty: float = 100.0,
+) -> float:
+    """Return a deterministic lower-is-better structural surrogate score for TRT Myelin.
+
+    Purely structural (node/reformat/cast/fallback counts) so latency units (ms)
+    are never added to dimensionless node counts. ``prior_latency_ms`` is kept
+    for signature compatibility and used lexicographically inside
+    :func:`prune_trt_candidates`.
+    """
+    _ = prior_latency_ms
+    return _score_graph_trt(
+        model.graph,
+        reformat_penalty=reformat_penalty,
+        cast_penalty=cast_penalty,
+        epilogue_rebate=epilogue_rebate,
+        unsupported_op_penalty=unsupported_op_penalty,
+    )
+
+
+def _collect_graph_precision_signals(graph: Any) -> tuple[set[str], set[int]]:
+    from onnx import TensorProto
+
+    ops: set[str] = set()
+    dtypes: set[int] = set()
+    for vi in (*graph.input, *graph.value_info):
+        et = vi.type.tensor_type.elem_type
+        if et in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            dtypes.add(int(et))
+    for init in graph.initializer:
+        if init.data_type in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            dtypes.add(int(init.data_type))
+    for node in graph.node:
+        ops.add(node.op_type)
+        if node.op_type == "Cast":
+            for attr in node.attribute:
+                if attr.name == "to" and attr.i in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+                    dtypes.add(int(attr.i))
+        for attr in node.attribute:
+            if attr.HasField("g"):
+                sub_ops, sub_dts = _collect_graph_precision_signals(attr.g)
+                ops.update(sub_ops)
+                dtypes.update(sub_dts)
+            for sub_g in attr.graphs:
+                sub_ops, sub_dts = _collect_graph_precision_signals(sub_g)
+                ops.update(sub_ops)
+                dtypes.update(sub_dts)
+    return ops, dtypes
+
+
 def _candidate_precision_tag(model: ModelProto, meta: Mapping[str, Any] | None = None) -> str:
+    from onnx import TensorProto
+
     if meta is not None:
         raw = meta.get("precision")
         if isinstance(raw, str) and raw:
             return raw
-    ops = {n.op_type for n in model.graph.node}
+    ops, dtypes = _collect_graph_precision_signals(model.graph)
     if "QuantizeLinear" in ops or "DequantizeLinear" in ops:
         return "int8_static_qdq"
     if "DynamicQuantizeLinear" in ops or "MatMulInteger" in ops:
         return "int8_dynamic"
+    if TensorProto.BFLOAT16 in dtypes and TensorProto.FLOAT16 not in dtypes:
+        return "bf16"
+    if TensorProto.FLOAT16 in dtypes:
+        return "fp16"
     if "Cast" in ops:
         return "reduced_fp"
     return "fp32"
@@ -232,7 +301,11 @@ def prune_trt_candidates(
         rank_keys: dict[int, tuple[int, int, float, float, int]] = {}
         for idx, cand_model in enumerate(cand_models):
             raw_prior = group_priors.get(idx)
-            prior_val = float(raw_prior) if raw_prior is not None else float("inf")
+            prior_val = (
+                float(raw_prior)
+                if raw_prior is not None and not isinstance(raw_prior, bool)
+                else float("inf")
+            )
             has_valid_prior = math.isfinite(prior_val) and prior_val > 0.0
             s_score = score_trt_candidate(cand_model)
             group_scores[idx] = s_score
@@ -255,24 +328,23 @@ def prune_trt_candidates(
             continue
 
         kept: list[int] = [0]
-        if group_meta:
-            seen_precs: set[str] = {
-                _candidate_precision_tag(
-                    cand_models[0], group_meta[0] if len(group_meta) > 0 else None
-                )
-            }
-            # First pass: keep the best candidate from each precision family.
-            for idx in ranked:
-                if len(kept) >= max_candidates_per_group:
-                    break
-                if idx == 0:
-                    continue
-                cand_prec = _candidate_precision_tag(
-                    cand_models[idx], group_meta[idx] if idx < len(group_meta) else None
-                )
-                if cand_prec not in seen_precs:
-                    kept.append(idx)
-                    seen_precs.add(cand_prec)
+        seen_precs: set[str] = {
+            _candidate_precision_tag(
+                cand_models[0], group_meta[0] if len(group_meta) > 0 else None
+            )
+        }
+        # First pass: keep the best candidate from each precision family.
+        for idx in ranked:
+            if len(kept) >= max_candidates_per_group:
+                break
+            if idx == 0:
+                continue
+            cand_prec = _candidate_precision_tag(
+                cand_models[idx], group_meta[idx] if idx < len(group_meta) else None
+            )
+            if cand_prec not in seen_precs:
+                kept.append(idx)
+                seen_precs.add(cand_prec)
         # Second pass: fill remaining slots by rank order.
         for idx in ranked:
             if len(kept) >= max_candidates_per_group:

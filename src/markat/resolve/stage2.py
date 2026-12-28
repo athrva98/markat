@@ -23,6 +23,7 @@ from markat.benchmark.oracle import (
     RuntimeOracle,
     compare_latencies,
     compute_latency_stats,
+    unwrap_oracle,
 )
 from markat.benchmark.profiler_attribution import (
     CostVec,
@@ -65,17 +66,35 @@ class Stage2ResolutionResult:
     winning_site_overrides: dict[str, int] = field(default_factory=dict)
 
 
-def _unwrap_inner_oracle(oracle: Any) -> Any:
-    """Unwrap caching wrappers (e.g. ``CachedRuntimeOracle``) to reach the live oracle."""
-    cur = oracle
-    for _ in range(4):
-        nxt = getattr(cur, "oracle", None)
-        if nxt is None:
-            nxt = getattr(cur, "_oracle", None)
-        if nxt is None:
-            break
-        cur = nxt
-    return cur
+_unwrap_inner_oracle = unwrap_oracle
+
+
+def _oracle_supports_profiling(oracle: Any) -> bool:
+    from markat.benchmark.oracle import JaxXlaOracle, OrtEpOracle, TrtexecOracle
+
+    live = unwrap_oracle(oracle)
+    if bool(getattr(live, "supports_profiling", False)):
+        return True
+    return isinstance(live, (OrtEpOracle, TrtexecOracle, JaxXlaOracle))
+
+
+def _collect_profile_trace_discarding_latency(
+    oracle: Any,
+    target: Any,
+    input_feed: Any,
+) -> Any | None:
+    """Take one dedicated profiling call on the live oracle without biasing timings."""
+    if not _oracle_supports_profiling(oracle):
+        return None
+    live = unwrap_oracle(oracle)
+    prof_stats = live.benchmark(
+        target,
+        input_feed,
+        warmup_iters=0,
+        timed_iters=1,
+        enable_profiling=True,
+    )
+    return prof_stats.profile_trace_opt
 
 
 def _provider_name(entry: Any) -> str:
@@ -102,8 +121,11 @@ def _call_oracle_benchmark(
 
 
 def _resolve_oracle_providers(oracle: Any) -> Sequence[Any] | None:
-    """Resolve target providers via ``_unwrap_inner_oracle``; fail closed if ambiguous."""
-    inner = _unwrap_inner_oracle(oracle)
+    """Resolve target providers via ``unwrap_oracle``; fail closed if ambiguous."""
+    from markat.benchmark.oracle import MockRuntimeOracle, RemoteHilOracle, TrtexecOracle
+    from markat.resolve.cache import CachedRuntimeOracle
+
+    inner = unwrap_oracle(oracle)
     providers = getattr(inner, "providers", None)
     if providers is None:
         providers = getattr(oracle, "providers", None)
@@ -111,6 +133,14 @@ def _resolve_oracle_providers(oracle: Any) -> Sequence[Any] | None:
         return providers
     if callable(getattr(inner, "run_outputs", None)):
         return None
+    if isinstance(oracle, CachedRuntimeOracle):
+        fp_ep = str(oracle.fingerprint.ep_name).strip()
+        if fp_ep and fp_ep != "CPUExecutionProvider":
+            raise RuntimeError(
+                f"CachedRuntimeOracle fingerprint targets non-CPU EP {fp_ep!r} "
+                f"with wrapped {type(inner).__name__} lacking both 'run_outputs' and 'providers'; "
+                "refusing to fall back to CPUExecutionProvider."
+            )
     for obj in (inner, oracle):
         ep_attr = getattr(obj, "ep_name", None)
         if isinstance(ep_attr, str) and ep_attr.strip() and ep_attr.strip() != "CPUExecutionProvider":
@@ -131,8 +161,6 @@ def _resolve_oracle_providers(oracle: Any) -> Sequence[Any] | None:
                 "both 'run_outputs' and 'providers'; refusing to fall back to CPUExecutionProvider."
             )
     # Only explicitly CPU-bound ORT oracles (or test/mock CPU oracles) may default to CPU EP.
-    from markat.benchmark.oracle import MockRuntimeOracle, RemoteHilOracle, TrtexecOracle
-
     if isinstance(inner, (TrtexecOracle, RemoteHilOracle)):
         raise RuntimeError(
             f"Oracle {type(inner).__name__} is not a CPU ORT oracle and lacks both "
@@ -182,19 +210,62 @@ _HEAVY_COMPUTE_OPS: frozenset[str] = frozenset(
 )
 
 
+def _tensor_proto_byte_count(init: Any) -> int:
+    if init.raw_data:
+        return len(init.raw_data)
+    if init.data_location == onnx.TensorProto.EXTERNAL:
+        for entry in init.external_data:
+            if entry.key == "length" and entry.value:
+                try:
+                    parsed_len = int(entry.value)
+                    if parsed_len >= 0:
+                        return parsed_len
+                except ValueError:
+                    break
+        elem_bytes_map = {
+            onnx.TensorProto.FLOAT: 4,
+            onnx.TensorProto.FLOAT16: 2,
+            onnx.TensorProto.BFLOAT16: 2,
+            onnx.TensorProto.DOUBLE: 8,
+            onnx.TensorProto.INT8: 1,
+            onnx.TensorProto.UINT8: 1,
+            onnx.TensorProto.INT16: 2,
+            onnx.TensorProto.UINT16: 2,
+            onnx.TensorProto.INT32: 4,
+            onnx.TensorProto.UINT32: 4,
+            onnx.TensorProto.INT64: 8,
+            onnx.TensorProto.UINT64: 8,
+            onnx.TensorProto.BOOL: 1,
+            onnx.TensorProto.COMPLEX64: 8,
+            onnx.TensorProto.COMPLEX128: 16,
+        }
+        elem_bytes = elem_bytes_map.get(int(init.data_type), 0)
+        if elem_bytes > 0:
+            numel = 1
+            for d in init.dims:
+                if int(d) > 0:
+                    numel *= int(d)
+                else:
+                    numel = 0
+                    break
+            return numel * elem_bytes
+    return int(init.ByteSize())
+
+
 def _build_group_cost_vecs(
     group_ids: Sequence[str],
     stage1_result: Stage1ScreeningResult,
     graph: GraphProto,
     selected_choices: Mapping[str, int] | None = None,
+    site_overrides: Mapping[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build real 5-axis ``CostVec`` features per choice group for gray-box attribution.
 
     Uses consistent millisecond units in both ``group_stats[gid]["latency_ms"]``
     and ``CostVec.latency_ms`` (never dimensionless ``relative_latency_shares``),
     distinct non-collinear ``compute`` vs ``launch_overhead`` features, and
-    extracts structure from ``selected_choices`` (matching the choice vector
-    that produced ``profile_trace``).
+    extracts structure from ``selected_choices`` + ``site_overrides`` (matching
+    the choice vector that produced ``profile_trace``).
     """
     compute_counts: dict[str, int] = {gid: 0 for gid in group_ids}
     node_counts: dict[str, int] = {gid: 0 for gid in group_ids}
@@ -203,6 +274,7 @@ def _build_group_cost_vecs(
     choice_map = (
         selected_choices if selected_choices is not None else stage1_result.winner_choices
     )
+    overrides = site_overrides or {}
     for node in graph.node:
         if node.op_type != CHOICE_SITE_OP or node.domain != PONNX_DOMAIN:
             continue
@@ -212,17 +284,21 @@ def _build_group_cost_vecs(
         )
         if gid not in node_counts:
             continue
+        sid = next(
+            (a.s.decode("utf-8") for a in node.attribute if a.name == "site_id"),
+            "",
+        )
         cands_attr = next((a for a in node.attribute if a.name == "candidates"), None)
         if cands_attr is None or not cands_attr.graphs:
             continue
-        sel = int(choice_map.get(gid, 0))
+        sel = int(overrides[sid]) if sid in overrides else int(choice_map.get(gid, 0))
         sel = max(0, min(sel, len(cands_attr.graphs) - 1))
         g = cands_attr.graphs[sel]
         node_counts[gid] += len(g.node)
         compute_counts[gid] += sum(1 for n in g.node if n.op_type in _HEAVY_COMPUTE_OPS)
         cast_counts[gid] += sum(1 for n in g.node if n.op_type == "Cast")
         for init in g.initializer:
-            init_bytes[gid] += len(init.raw_data) if init.raw_data else int(init.ByteSize())
+            init_bytes[gid] += _tensor_proto_byte_count(init)
 
     group_stats: dict[str, dict[str, Any]] = {}
     for gid in group_ids:
@@ -259,7 +335,7 @@ def _paired_interleaved_accept(
     Accepts strictly only when the paired median difference ``(cand - base) < 0``,
     aggregate ``p50`` is lower, and Welch's t-test confirms significance at *alpha*.
     """
-    live_oracle = _unwrap_inner_oracle(oracle)
+    live_oracle = unwrap_oracle(oracle)
     base_samples: list[float] = []
     cand_samples: list[float] = []
     pair_diffs: list[float] = []
@@ -338,6 +414,8 @@ def _run_ort_outputs(
     def _exec_session(source: str | bytes) -> list[np.ndarray] | None:
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if primary_ep != "CPUExecutionProvider" and hasattr(so, "add_session_config_entry"):
+            so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
         try:
             sess = ort.InferenceSession(source, sess_options=so, providers=strict_eps)
         except Exception as exc:
@@ -407,7 +485,7 @@ def _run_parity_outputs(
     is_baseline: bool = False,
 ) -> list[np.ndarray] | None:
     """Dispatch parity execution to native ``oracle.run_outputs`` when available, else strict ORT."""
-    inner = _unwrap_inner_oracle(oracle) if oracle is not None else None
+    inner = unwrap_oracle(oracle) if oracle is not None else None
     run_outputs_fn = getattr(inner, "run_outputs", None) if inner is not None else None
     if callable(run_outputs_fn):
         try:
@@ -1395,11 +1473,27 @@ def _resolve_whole_graph_disk_backed(
     if best_stats.profile_trace_opt is not None:
         profile_trace = best_stats.profile_trace_opt
         trace_choices: Mapping[str, int] = best_choices
+        trace_overrides: Mapping[str, int] = best_site_overrides
     else:
         profile_trace = baseline_stats.profile_trace_opt
         trace_choices = c_base
+        trace_overrides = {}
+    if profile_trace is None and _oracle_supports_profiling(oracle):
+        prof_path = _materialize_to_path(c_base, "s2_prof")
+        try:
+            profile_trace = _collect_profile_trace_discarding_latency(
+                oracle, prof_path, input_feed
+            )
+            trace_choices = c_base
+            trace_overrides = {}
+        finally:
+            workspace.remove_file(prof_path)
     group_stats = _build_group_cost_vecs(
-        group_ids, stage1_result, working_ponnx.graph, selected_choices=trace_choices
+        group_ids,
+        stage1_result,
+        working_ponnx.graph,
+        selected_choices=trace_choices,
+        site_overrides=trace_overrides,
     )
     ordered_groups = rank_groups_with_optional_profile(
         group_stats,
@@ -1629,6 +1723,16 @@ def resolve_whole_graph(
         )
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+    if warmup_iters is not None and (
+        isinstance(warmup_iters, bool) or not isinstance(warmup_iters, int) or warmup_iters < 0
+    ):
+        raise ValueError(f"warmup_iters must be an integer >= 0, got {warmup_iters!r}")
+    if timed_iters is not None and (
+        isinstance(timed_iters, bool) or not isinstance(timed_iters, int) or timed_iters < 1
+    ):
+        raise ValueError(f"timed_iters must be an integer >= 1, got {timed_iters!r}")
 
     resolved_base_dir = Path(base_dir) if base_dir is not None else None
     resolved_out_path = Path(output_path) if output_path is not None else None
@@ -2000,11 +2104,23 @@ def resolve_whole_graph(
     if best_stats.profile_trace_opt is not None:
         profile_trace = best_stats.profile_trace_opt
         trace_choices: Mapping[str, int] = best_choices
+        trace_overrides: Mapping[str, int] = best_site_overrides
     else:
         profile_trace = baseline_stats.profile_trace_opt
         trace_choices = c_base
+        trace_overrides = {}
+    if profile_trace is None and _oracle_supports_profiling(oracle):
+        profile_trace = _collect_profile_trace_discarding_latency(
+            oracle, _materialize(c_base), input_feed
+        )
+        trace_choices = c_base
+        trace_overrides = {}
     group_stats = _build_group_cost_vecs(
-        group_ids, stage1_result, working_ponnx.graph, selected_choices=trace_choices
+        group_ids,
+        stage1_result,
+        working_ponnx.graph,
+        selected_choices=trace_choices,
+        site_overrides=trace_overrides,
     )
     ordered_groups = rank_groups_with_optional_profile(
         group_stats,

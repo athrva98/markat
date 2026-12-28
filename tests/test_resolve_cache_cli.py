@@ -818,7 +818,28 @@ def test_resolve_matrix_presets_uniformly(
 
     def _fake_create_oracle(backend: str, **_kwargs: Any) -> Any:
         created_backends.append(backend)
-        return MockRuntimeOracle(base_latency_ms=1.0, jitter_ms=0.0, seed=0)
+
+        class _FakeTpuOracle:
+            ep_name = "JaxXlaExecutionProvider"
+
+            def benchmark(self, *_args: Any, **_kw: Any) -> Any:
+                from markat.benchmark.oracle import compute_latency_stats
+
+                return compute_latency_stats([1.0, 1.0, 1.0])
+
+            def run_outputs(self, model_path_or_proto: Any, input_feed: Any) -> list[Any]:
+                import numpy as np
+                import onnxruntime as ort
+
+                src = (
+                    model_path_or_proto.SerializeToString()
+                    if hasattr(model_path_or_proto, "SerializeToString")
+                    else str(model_path_or_proto)
+                )
+                sess = ort.InferenceSession(src, providers=["CPUExecutionProvider"])
+                return [np.asarray(o) for o in sess.run(None, input_feed)]
+
+        return _FakeTpuOracle()
 
     monkeypatch.setattr("markat.resolve.pipeline.create_oracle", _fake_create_oracle)
     out_onnx = tmp_path / "tpu_out.onnx"

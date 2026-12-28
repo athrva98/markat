@@ -539,12 +539,20 @@ def _synthesize_from_value_info(
                 int(dim.dim_value) if dim.HasField("dim_value") and dim.dim_value > 0 else 1
                 for dim in tt.shape.dim
             ]
+    if elem_type == TensorProto.BFLOAT16:
+        try:
+            import ml_dtypes
+        except ImportError as exc:
+            raise ValueError(
+                f"Cannot synthesize bfloat16 input {vi.name!r}: ml_dtypes is required"
+            ) from exc
+        return rng.standard_normal(size=shape).astype(ml_dtypes.bfloat16)
     np_dtype = _ONNX_DTYPE_TO_NP.get(elem_type, np.dtype(np.float32))
     if np.issubdtype(np_dtype, np.floating):
         return rng.standard_normal(size=shape).astype(np_dtype)
     if np_dtype == np.dtype(np.bool_):
         return (rng.integers(0, 2, size=shape) == 1)
-    return rng.integers(0, 4, size=shape, dtype=np_dtype)
+    return rng.integers(1, 4, size=shape, dtype=np_dtype)
 
 
 def _materialize_spec_or_array(
@@ -560,11 +568,11 @@ def _materialize_spec_or_array(
         raw_shape, raw_dtype = value
         shape = [int(d) if int(d) > 0 else 1 for d in raw_shape]
         np_dtype = np.dtype(raw_dtype)
-        if np.issubdtype(np_dtype, np.floating):
+        if str(np_dtype) == "bfloat16" or np.issubdtype(np_dtype, np.floating):
             return rng.standard_normal(size=shape).astype(np_dtype)
         if np_dtype == np.dtype(np.bool_):
             return (rng.integers(0, 2, size=shape) == 1)
-        return rng.integers(0, 4, size=shape, dtype=np_dtype)
+        return rng.integers(1, 4, size=shape, dtype=np_dtype)
     return value
 
 
@@ -637,16 +645,18 @@ def screen_choice_groups(
     :func:`~markat.benchmark.oracle.compare_latencies`) is early-stopped.
     Surviving candidates advance to the next halving round up to ``max_iters``.
     """
-    if initial_iters < 1:
-        raise ValueError(f"initial_iters must be >= 1, got {initial_iters}")
-    if max_iters < initial_iters:
+    if isinstance(initial_iters, bool) or not isinstance(initial_iters, int) or initial_iters < 1:
+        raise ValueError(f"initial_iters must be an integer >= 1, got {initial_iters!r}")
+    if isinstance(max_iters, bool) or not isinstance(max_iters, int) or max_iters < initial_iters:
         raise ValueError(
-            f"max_iters ({max_iters}) must be >= initial_iters ({initial_iters})"
+            f"max_iters ({max_iters!r}) must be an integer >= initial_iters ({initial_iters!r})"
         )
-    if halving_factor < 2:
-        raise ValueError(f"halving_factor must be >= 2, got {halving_factor}")
-    if warmup_iters < 0:
-        raise ValueError(f"warmup_iters must be >= 0, got {warmup_iters}")
+    if isinstance(halving_factor, bool) or not isinstance(halving_factor, int) or halving_factor < 2:
+        raise ValueError(f"halving_factor must be an integer >= 2, got {halving_factor!r}")
+    if isinstance(warmup_iters, bool) or not isinstance(warmup_iters, int) or warmup_iters < 0:
+        raise ValueError(f"warmup_iters must be an integer >= 0, got {warmup_iters!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
 
     streaming_disk = disk_workspace is not None and candidates_by_group is None
     if streaming_disk:

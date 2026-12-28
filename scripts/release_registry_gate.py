@@ -1101,29 +1101,11 @@ def dispatch_colab(
         return plan
 
 
-def _collect_external_locations(graph: Any, seen: set[str]) -> None:
-    import onnx
+def _collect_external_locations(model_or_graph: Any, seen: set[str]) -> None:
+    from markat.ponnx.external_data import collect_external_locations
 
-    for init in graph.initializer:
-        if init.data_location == onnx.TensorProto.EXTERNAL:
-            for ext in init.external_data:
-                if ext.key == "location" and ext.value:
-                    seen.add(ext.value)
-    for node in graph.node:
-        for attr in node.attribute:
-            if attr.HasField("t") and attr.t.data_location == onnx.TensorProto.EXTERNAL:
-                for ext in attr.t.external_data:
-                    if ext.key == "location" and ext.value:
-                        seen.add(ext.value)
-            for t in attr.tensors:
-                if t.data_location == onnx.TensorProto.EXTERNAL:
-                    for ext in t.external_data:
-                        if ext.key == "location" and ext.value:
-                            seen.add(ext.value)
-            if attr.HasField("g"):
-                _collect_external_locations(attr.g, seen)
-            for sub_g in attr.graphs:
-                _collect_external_locations(sub_g, seen)
+    for rel_loc in collect_external_locations(model_or_graph):
+        seen.add(rel_loc)
 
 
 def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
@@ -1144,8 +1126,12 @@ def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
         raise RuntimeError(f"No .onnx file found in Hugging Face repo {repo!r} for {entry['key']!r}")
     key_stem = entry["key"].lower()
     matched = [f for f in onnx_files if key_stem in Path(f).stem.lower()]
-    if matched:
+    if len(matched) == 1:
         chosen = matched[0]
+    elif len(matched) > 1:
+        raise RuntimeError(
+            f"Ambiguous .onnx files matched stem {key_stem!r} in {repo!r}: {matched}"
+        )
     elif len(onnx_files) == 1:
         chosen = onnx_files[0]
     else:
@@ -1157,9 +1143,14 @@ def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
         local_path = hf_hub_download(repo_id=repo, filename=chosen, local_dir=tmp_dir)
         meta_proto = onnx.load(local_path, load_external_data=False)
         ext_locs: set[str] = set()
-        _collect_external_locations(meta_proto.graph, ext_locs)
+        _collect_external_locations(meta_proto, ext_locs)
         chosen_parent = PurePosixPath(chosen).parent
         for rel_loc in sorted(ext_locs):
+            rel_posix = PurePosixPath(rel_loc)
+            if rel_posix.is_absolute() or ".." in rel_posix.parts:
+                raise RuntimeError(
+                    f"Unsafe external data location {rel_loc!r} referenced by {chosen!r}"
+                )
             sidecar_repo_path = (
                 rel_loc if str(chosen_parent) == "." else str(chosen_parent / rel_loc)
             )
@@ -1384,8 +1375,14 @@ def _compute_parity(ref: Sequence[Any], got: Sequence[Any]) -> tuple[float, floa
     return (min_sqnr, min_cos, True)
 
 
-def _save_or_bytes_source(model: Any, tmp_dir: Path, stem: str) -> tuple[str | bytes, int]:
-    """Return ``(session_source, artifact_bytes)`` handling >2 GiB external-data models."""
+def _save_or_bytes_source(
+    model: Any,
+    tmp_dir: Path,
+    stem: str,
+    *,
+    force_path: bool = False,
+) -> tuple[str | bytes, int]:
+    """Return ``(session_source, artifact_bytes)`` handling >2 GiB external-data models or ``force_path``."""
     import onnx
     from markat.ponnx.materializer import (
         EXTERNAL_DATA_THRESHOLD_BYTES,
@@ -1412,20 +1409,11 @@ def _save_or_bytes_source(model: Any, tmp_dir: Path, stem: str) -> tuple[str | b
             total += sidecar.stat().st_size
         return str(out_path), total
     raw = model.SerializeToString()
+    if force_path:
+        out_path = tmp_dir / f"{stem}.onnx"
+        out_path.write_bytes(raw)
+        return str(out_path), len(raw)
     return raw, len(raw)
-
-
-def _unwrap_oracle(oracle: Any) -> Any:
-    """Unwrap caching wrappers (e.g. ``CachedRuntimeOracle``) to reach the live oracle."""
-    cur = oracle
-    for _ in range(4):
-        nxt = getattr(cur, "oracle", None)
-        if nxt is None:
-            nxt = getattr(cur, "_oracle", None)
-        if nxt is None:
-            break
-        cur = nxt
-    return cur
 
 
 def _paired_interleaved_p50(
@@ -1439,7 +1427,10 @@ def _paired_interleaved_p50(
     timed_iters: int = 5,
 ) -> tuple[float, float]:
     """Run paired interleaved ``(base, resolved)`` timing returning ``(base_p50, win_p50)``."""
-    live_oracle = _unwrap_oracle(oracle)
+    import statistics
+    from markat.benchmark.oracle import unwrap_oracle
+
+    live_oracle = unwrap_oracle(oracle)
     base_samples: list[float] = []
     win_samples: list[float] = []
     for idx in range(max(1, pairs)):
@@ -1475,11 +1466,7 @@ def _paired_interleaved_p50(
             )
         base_samples.extend(bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),))
         win_samples.extend(ws.samples_ms if ws.samples_ms else (float(ws.p50_ms),))
-    base_samples.sort()
-    win_samples.sort()
-    b_mid = base_samples[len(base_samples) // 2]
-    w_mid = win_samples[len(win_samples) // 2]
-    return float(b_mid), float(w_mid)
+    return float(statistics.median(base_samples)), float(statistics.median(win_samples))
 
 
 def _cmd_local(args: argparse.Namespace) -> int:
@@ -1515,8 +1502,24 @@ def _cmd_local(args: argparse.Namespace) -> int:
             ponnx_model = onnx.load(str(ponnx_path), load_external_data=False)
             npz = np.load(str(feed_path))
             feed = {name: npz[name] for name in npz.files}
-            base_onnx, _ = materialize_onnx(ponnx_model, {}, base_dir=args.ponnx_dir)
+            from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
+
+            base_choices: dict[str, int] = {}
+            for _node in ponnx_model.graph.node:
+                if _node.op_type == CHOICE_SITE_OP and _node.domain == PONNX_DOMAIN:
+                    _gid = next(
+                        (a.s.decode("utf-8") for a in _node.attribute if a.name == "choice_group_id"),
+                        "",
+                    )
+                    if _gid and _gid not in base_choices:
+                        base_choices[_gid] = 0
+            base_onnx, _ = materialize_onnx(ponnx_model, base_choices, base_dir=args.ponnx_dir)
             base_src, _ = _save_or_bytes_source(base_onnx, tmp_path, f"{key}_base")
+            base_path_src: str | bytes | None = None
+            if "tpu" in backends:
+                base_path_src, _ = _save_or_bytes_source(
+                    base_onnx, tmp_path, f"{key}_base_path", force_path=True
+                )
 
             cpu_sess = ort.InferenceSession(base_src, providers=["CPUExecutionProvider"])
             ref_outputs = cpu_sess.run(None, feed)
@@ -1542,8 +1545,12 @@ def _cmd_local(args: argparse.Namespace) -> int:
                     fallback_to_cpu=False,
                 )
                 win_src, win_bytes_len = _save_or_bytes_source(
-                    result.winning_model, tmp_path, f"{key}_{backend}_win"
+                    result.winning_model,
+                    tmp_path,
+                    f"{key}_{backend}_win",
+                    force_path=(backend == "tpu"),
                 )
+                timing_base_src = base_path_src if backend == "tpu" and base_path_src is not None else base_src
                 if backend == "tpu":
                     import jax  # type: ignore[import-not-found]
 
@@ -1555,6 +1562,10 @@ def _cmd_local(args: argparse.Namespace) -> int:
                 else:
                     primary_provider = oracle.providers[0]
                     expected_ep = EXACT_NATIVE_EPS[backend]
+                    if expected_ep == "OpenVINOExecutionProvider":
+                        from markat.backends.probe import maybe_add_openvino_win_libs
+
+                        maybe_add_openvino_win_libs([expected_ep])
                     sess_opts = ort.SessionOptions()
                     sess_opts.enable_profiling = True
                     sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")
@@ -1595,11 +1606,12 @@ def _cmd_local(args: argparse.Namespace) -> int:
                         )
                 sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
                 base_p50_ms, win_p50_ms = _paired_interleaved_p50(
-                    oracle, base_src, win_src, feed
+                    oracle, timing_base_src, win_src, feed
                 )
                 speedup = float(base_p50_ms) / max(float(win_p50_ms), 1e-12)
                 ok = (
                     finite
+                    and math.isfinite(speedup)
                     and speedup >= 1.0
                     and sqnr_db >= float(entry["min_sqnr_db"])
                     and cos >= float(entry["min_cosine"])

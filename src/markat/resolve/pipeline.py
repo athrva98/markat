@@ -16,7 +16,12 @@ import onnx
 from onnx import ModelProto, TensorProto
 
 from markat.backends.profiles import TargetBackendProfile, resolve_profile
-from markat.benchmark.oracle import RuntimeOracle, create_oracle
+from markat.benchmark.oracle import (
+    MockRuntimeOracle,
+    RuntimeOracle,
+    create_oracle,
+    iter_oracle_chain,
+)
 from markat.ponnx.external_data import (
     DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
     DiskBackedWorkspace,
@@ -36,6 +41,7 @@ from markat.resolve.cache import (
     HardwareFingerprint,
     TimingCache,
     WarmStartPriors,
+    _extract_provider_options_from_oracle,
     canonical_ep_name,
 )
 from markat.resolve.legality import (
@@ -95,6 +101,8 @@ def synthesize_ponnx_input_feed(
     seed: int = 0,
 ) -> dict[str, np.ndarray]:
     """Synthesize deterministic non-zero seeded NumPy inputs from declared inputs."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
     rng = np.random.default_rng(seed)
     init_names = {init.name for init in ponnx_model.graph.initializer if init.name}
     feed: dict[str, np.ndarray] = {}
@@ -102,15 +110,24 @@ def synthesize_ponnx_input_feed(
         if vi.name in init_names:
             continue
         tt = vi.type.tensor_type
+        dims = [
+            int(dim.dim_value) if dim.HasField("dim_value") and dim.dim_value > 0 else 1
+            for dim in tt.shape.dim
+        ]
+        if tt.elem_type == TensorProto.BFLOAT16:
+            try:
+                import ml_dtypes
+            except ImportError as exc:
+                raise ValueError(
+                    f"Cannot synthesize bfloat16 input {vi.name!r}: ml_dtypes is required"
+                ) from exc
+            feed[vi.name] = rng.standard_normal(size=dims).astype(ml_dtypes.bfloat16)
+            continue
         dtype = _ONNX_ELEM_TO_NP.get(tt.elem_type)
         if dtype is None:
             raise ValueError(
                 f"Cannot synthesize input {vi.name!r}: unsupported ONNX elem_type {tt.elem_type}"
             )
-        dims = [
-            int(dim.dim_value) if dim.HasField("dim_value") and dim.dim_value > 0 else 1
-            for dim in tt.shape.dim
-        ]
         if np.issubdtype(dtype, np.floating):
             feed[vi.name] = rng.standard_normal(size=dims).astype(dtype)
         elif dtype == np.dtype(np.bool_):
@@ -133,70 +150,48 @@ def _declare_oracle_ep(oracle: Any) -> str | None:
 
 
 def _validate_caller_oracle_ep(oracle: Any, canonical_ep: str) -> None:
-    """Validate that a caller-provided oracle (and any wrapped inner oracle) matches *canonical_ep*."""
-    cur: Any = oracle
-    for _ in range(4):
-        if isinstance(cur, CachedRuntimeOracle):
-            fp_ep = canonical_ep_name(cur.fingerprint.ep_name)
+    """Validate that a caller-provided oracle (and every wrapper layer) matches *canonical_ep*."""
+    for layer in iter_oracle_chain(oracle):
+        if isinstance(layer, CachedRuntimeOracle):
+            fp_ep = canonical_ep_name(layer.fingerprint.ep_name)
             if fp_ep != canonical_ep:
                 raise ValueError(
                     f"Caller-provided CachedRuntimeOracle fingerprint targets EP {fp_ep!r}, "
                     f"which does not match requested backend EP {canonical_ep!r}"
                 )
-            cur = cur.oracle
             continue
-        inner = getattr(cur, "oracle", None)
-        if inner is None:
-            inner = getattr(cur, "_oracle", None)
-        if inner is None:
-            break
-        declared = _declare_oracle_ep(cur)
+        if canonical_ep != "CPUExecutionProvider" and isinstance(layer, MockRuntimeOracle):
+            raise ValueError(
+                f"MockRuntimeOracle cannot be used for non-CPU backend EP {canonical_ep!r}"
+            )
+        declared = _declare_oracle_ep(layer)
         if declared is not None and declared != canonical_ep:
             raise ValueError(
                 f"Caller-provided oracle targets EP {declared!r}, which does not match "
                 f"requested backend EP {canonical_ep!r}"
             )
-        cur = inner
-    declared_ep = _declare_oracle_ep(cur)
-    if declared_ep is not None and declared_ep != canonical_ep:
-        raise ValueError(
-            f"Caller-provided oracle targets EP {declared_ep!r}, which does not match "
-            f"requested backend EP {canonical_ep!r}"
-        )
-
-
-def _extract_provider_options(oracle: Any) -> dict[str, Any] | None:
-    target = oracle
-    for _ in range(4):
-        if isinstance(target, CachedRuntimeOracle):
-            target = target.oracle
-            continue
-        nxt = getattr(target, "oracle", None)
-        if nxt is None:
-            nxt = getattr(target, "_oracle", None)
-        if nxt is None:
-            break
-        target = nxt
-    providers = getattr(target, "providers", None)
-    if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
-        first = providers[0]
-        if isinstance(first, tuple) and len(first) == 2 and isinstance(first[1], Mapping):
-            return dict(first[1])
-    opts = getattr(target, "provider_options", None)
-    if isinstance(opts, Mapping):
-        return dict(opts)
-    return None
 
 
 def _filter_priors_to_allowed(
     priors: WarmStartPriors,
     allowed_candidates_by_group: Mapping[str, Sequence[int]] | None,
 ) -> tuple[WarmStartPriors, bool]:
-    """Filter ``priors`` rankings/latencies against ``allowed_candidates_by_group``."""
+    """Filter ``priors`` rankings/latencies against ``allowed_candidates_by_group``.
+
+    Returns ``(filtered_priors, all_groups_matched)`` where
+    ``all_groups_matched`` is ``True`` only when every group has at least one
+    finite positive (``> 0.0``) allowed prior latency.
+    """
     if allowed_candidates_by_group is None:
         all_ok = bool(
             priors.matched_groups
-            and all(count > 0 for count in priors.matched_groups.values())
+            and all(
+                any(
+                    np.isfinite(val) and val > 0.0
+                    for val in priors.predicted_latency_ms.get(gid, {}).values()
+                )
+                for gid in priors.matched_groups
+            )
         )
         return priors, all_ok
 
@@ -218,7 +213,7 @@ def _filter_priors_to_allowed(
             for idx, val in priors.predicted_latency_ms.get(gid, {}).items()
             if idx in allowed
         }
-        matched = sum(1 for val in preds.values() if np.isfinite(val))
+        matched = sum(1 for val in preds.values() if np.isfinite(val) and val > 0.0)
         filt_rankings[gid] = kept_rank
         filt_preds[gid] = preds
         filt_matched[gid] = matched
@@ -252,7 +247,7 @@ def _apply_legality_and_trt_filters(
     canonical_ep: str,
     active_profile: TargetBackendProfile | None,
     probe_ep: bool,
-    provider_options: dict[str, Any] | None = None,
+    provider_options: Any = None,
     use_trt: bool,
     trt_prune_candidates: bool,
     trt_max_candidates_per_group: int | None,
@@ -261,6 +256,7 @@ def _apply_legality_and_trt_filters(
     """Filter candidates against target YAML legality FIRST, then prune legal candidates for TRT."""
     allowed_candidates_by_group: dict[str, list[int]] | None = None
     legality_filtered = 0
+    probe_opts = dict(provider_options) if provider_options else None
     if active_profile is not None:
         allowed_candidates_by_group, legality_report = filter_candidates_for_backend(
             model,
@@ -268,7 +264,7 @@ def _apply_legality_and_trt_filters(
             canonical_ep,
             target_profile=active_profile,
             probe_ep=probe_ep,
-            provider_options=provider_options,
+            provider_options=probe_opts,
         )
         legality_filtered = int(legality_report["filtered_count"])
 
@@ -448,6 +444,8 @@ def resolve_ponnx(
         active_profile = resolve_profile(target_profile)
     else:
         active_profile = TargetBackendProfile.for_backend(canonical_ep)
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
     if timed_iters is not None and (
         isinstance(timed_iters, bool) or not isinstance(timed_iters, int) or timed_iters < 1
     ):
@@ -486,7 +484,7 @@ def resolve_ponnx(
         else:
             raw_oracle = create_oracle(backend, warmup_cv_threshold=0.1, alpha=alpha)
 
-        provider_options = _extract_provider_options(raw_oracle)
+        provider_options = _extract_provider_options_from_oracle(raw_oracle)
         cached_oracle = (
             raw_oracle
             if isinstance(raw_oracle, CachedRuntimeOracle)
@@ -684,7 +682,7 @@ def resolve_ponnx(
             "ep_version": hw_fp.ep_version,
             "cache_hits": cached_oracle.hits,
             "cache_misses": cached_oracle.misses,
-            "warm_start_matched": priors.total_matched,
+            "warm_start_matched": allowed_priors.total_matched,
             "evaluations_used": stage2_result.evaluations_used,
             "fell_back_to_baseline": stage2_result.fell_back_to_baseline,
             "rejected_for_parity": stage2_result.rejected_for_parity,

@@ -22,7 +22,7 @@ from onnx import ModelProto, TensorProto
 import onnxruntime as ort
 import torch
 
-from markat.benchmark.oracle import LatencyStats, OrtEpOracle, RuntimeOracle
+from markat.benchmark.oracle import LatencyStats, OrtEpOracle, RuntimeOracle, unwrap_oracle
 from markat.benchmark.runner import _has_external_data
 from markat.resolve.screener import (
     Stage1ScreeningResult,
@@ -121,44 +121,142 @@ def _load_model_proto(model_path_or_proto: Path | str | ModelProto) -> ModelProt
     )
 
 
+def _hash_field(hasher: Any, tag: bytes, data: bytes) -> None:
+    hasher.update(tag)
+    hasher.update(len(data).to_bytes(8, "big"))
+    hasher.update(data)
+
+
+def _hash_str_field(hasher: Any, tag: bytes, text: str) -> None:
+    _hash_field(hasher, tag, text.encode("utf-8"))
+
+
+def _hash_tensor_proto(
+    hasher: Any,
+    tag: bytes,
+    tensor: TensorProto,
+    base_dir: Path | None,
+    stream_fn: Any,
+) -> None:
+    _hash_str_field(hasher, tag + b":name:", tensor.name)
+    _hash_str_field(hasher, tag + b":meta:", f"{tensor.data_type}:{list(tensor.dims)}:{tensor.data_location}")
+    if tensor.raw_data:
+        _hash_field(hasher, tag + b":raw:", tensor.raw_data)
+    elif (
+        tensor.data_location == TensorProto.EXTERNAL
+        and base_dir is not None
+        and stream_fn(hasher, tensor, base_dir)
+    ):
+        _hash_field(hasher, tag + b":ext:", b"streamed")
+    else:
+        _hash_field(hasher, tag + b":pb:", tensor.SerializeToString(deterministic=True))
+
+
+def _hash_sparse_tensor_proto(
+    hasher: Any,
+    tag: bytes,
+    sp: Any,
+    base_dir: Path | None,
+    stream_fn: Any,
+) -> None:
+    _hash_str_field(hasher, tag + b":dims:", str(list(sp.dims)))
+    _hash_tensor_proto(hasher, tag + b":val", sp.values, base_dir, stream_fn)
+    _hash_tensor_proto(hasher, tag + b":idx", sp.indices, base_dir, stream_fn)
+
+
+def _hash_node_proto(
+    hasher: Any,
+    node: Any,
+    base_dir: Path | None,
+    stream_fn: Any,
+) -> None:
+    _hash_str_field(hasher, b"nd:hdr:", f"{node.domain}:{node.op_type}:{node.name}")
+    for inp in node.input:
+        _hash_str_field(hasher, b"nd:in:", inp)
+    for out in node.output:
+        _hash_str_field(hasher, b"nd:out:", out)
+    _hash_str_field(hasher, b"nd:doc:", node.doc_string)
+    for attr in node.attribute:
+        _hash_str_field(hasher, b"nd:a:name:", f"{attr.name}:{attr.type}")
+        if attr.HasField("t"):
+            _hash_tensor_proto(hasher, b"nd:a:t", attr.t, base_dir, stream_fn)
+        elif attr.tensors:
+            for sub_t in attr.tensors:
+                _hash_tensor_proto(hasher, b"nd:a:ts", sub_t, base_dir, stream_fn)
+        elif attr.HasField("sparse_tensor"):
+            _hash_sparse_tensor_proto(hasher, b"nd:a:sp", attr.sparse_tensor, base_dir, stream_fn)
+        elif attr.sparse_tensors:
+            for sp in attr.sparse_tensors:
+                _hash_sparse_tensor_proto(hasher, b"nd:a:sps", sp, base_dir, stream_fn)
+        elif attr.HasField("g"):
+            _hash_graph_proto(hasher, attr.g, base_dir, stream_fn)
+        elif attr.graphs:
+            for sub_g in attr.graphs:
+                _hash_graph_proto(hasher, sub_g, base_dir, stream_fn)
+        else:
+            _hash_field(hasher, b"nd:a:pb:", attr.SerializeToString(deterministic=True))
+
+
+def _hash_graph_proto(
+    hasher: Any,
+    graph: Any,
+    base_dir: Path | None,
+    stream_fn: Any,
+) -> None:
+    _hash_str_field(hasher, b"g:name:", graph.name)
+    _hash_str_field(hasher, b"g:doc:", graph.doc_string)
+    for vi in graph.input:
+        _hash_field(hasher, b"in:", vi.SerializeToString(deterministic=True))
+    for vo in graph.output:
+        _hash_field(hasher, b"out:", vo.SerializeToString(deterministic=True))
+    for vi in graph.value_info:
+        _hash_field(hasher, b"vi:", vi.SerializeToString(deterministic=True))
+    for qa in graph.quantization_annotation:
+        _hash_field(hasher, b"qa:", qa.SerializeToString(deterministic=True))
+    for node in graph.node:
+        _hash_node_proto(hasher, node, base_dir, stream_fn)
+    for init in graph.initializer:
+        _hash_tensor_proto(hasher, b"init", init, base_dir, stream_fn)
+    for sp_init in graph.sparse_initializer:
+        _hash_sparse_tensor_proto(hasher, b"sp_init", sp_init, base_dir, stream_fn)
+
+
 def _stream_model_hash(model: ModelProto, *, base_dir: Path | None = None) -> str:
     """Deterministically SHA-256 hash a ModelProto without hitting the 2 GiB protobuf limit."""
     from markat.ponnx.external_data import stream_external_tensor_to_hash
 
     hasher = hashlib.sha256()
-    hasher.update(f"ir:{model.ir_version}".encode("utf-8"))
+    _hash_str_field(hasher, b"ir:", str(model.ir_version))
+    _hash_str_field(hasher, b"pname:", model.producer_name)
+    _hash_str_field(hasher, b"pver:", model.producer_version)
+    _hash_str_field(hasher, b"dom:", model.domain)
+    _hash_str_field(hasher, b"mver:", str(model.model_version))
+    _hash_str_field(hasher, b"doc:", model.doc_string)
     for opset in model.opset_import:
-        hasher.update(f"opset:{opset.domain}:{opset.version}".encode("utf-8"))
+        _hash_str_field(hasher, b"opset:d:", opset.domain)
+        _hash_str_field(hasher, b"opset:v:", str(opset.version))
     for prop in model.metadata_props:
-        hasher.update(f"meta:{prop.key}:{prop.value}".encode("utf-8"))
-    graph = model.graph
-    for vi in graph.input:
-        hasher.update(b"in:")
-        hasher.update(vi.SerializeToString(deterministic=True))
-    for vo in graph.output:
-        hasher.update(b"out:")
-        hasher.update(vo.SerializeToString(deterministic=True))
-    for node in graph.node:
-        hasher.update(b"nd:")
-        hasher.update(node.SerializeToString(deterministic=True))
-    for init in graph.initializer:
-        hasher.update(f"init:{init.name}:{init.data_type}:{list(init.dims)}:".encode("utf-8"))
-        if init.raw_data:
-            hasher.update(init.raw_data)
-        elif (
-            init.data_location == TensorProto.EXTERNAL
-            and base_dir is not None
-            and stream_external_tensor_to_hash(hasher, init, base_dir)
-        ):
-            continue
-        else:
-            hasher.update(init.SerializeToString(deterministic=True))
-    for sp_init in graph.sparse_initializer:
-        hasher.update(b"sp_init:")
-        hasher.update(sp_init.SerializeToString(deterministic=True))
+        _hash_str_field(hasher, b"meta:k:", prop.key)
+        _hash_str_field(hasher, b"meta:v:", prop.value)
+    _hash_graph_proto(hasher, model.graph, base_dir, stream_external_tensor_to_hash)
     for fn in model.functions:
-        hasher.update(b"fn:")
-        hasher.update(fn.SerializeToString(deterministic=True))
+        _hash_str_field(hasher, b"fn:hdr:", f"{fn.domain}:{fn.name}:{fn.overload}:{fn.doc_string}")
+        for inp in fn.input:
+            _hash_str_field(hasher, b"fn:in:", inp)
+        for out in fn.output:
+            _hash_str_field(hasher, b"fn:out:", out)
+        for opset in fn.opset_import:
+            _hash_str_field(hasher, b"fn:opset:d:", opset.domain)
+            _hash_str_field(hasher, b"fn:opset:v:", str(opset.version))
+        for attr in fn.attribute:
+            _hash_str_field(hasher, b"fn:attr:", attr)
+        for ap in fn.attribute_proto:
+            _hash_field(hasher, b"fn:ap:", ap.SerializeToString(deterministic=True))
+        for prop in fn.metadata_props:
+            _hash_str_field(hasher, b"fn:meta:k:", prop.key)
+            _hash_str_field(hasher, b"fn:meta:v:", prop.value)
+        for node in fn.node:
+            _hash_node_proto(hasher, node, base_dir, stream_external_tensor_to_hash)
     return hasher.hexdigest()
 
 
@@ -283,14 +381,7 @@ def _detect_tpu_device_name() -> str:
 
 
 def _extract_provider_options_from_oracle(oracle: RuntimeOracle) -> tuple[tuple[str, str], ...]:
-    target: Any = oracle
-    for _ in range(4):
-        nxt = getattr(target, "oracle", None)
-        if nxt is None:
-            nxt = getattr(target, "_oracle", None)
-        if nxt is None:
-            break
-        target = nxt
+    target: Any = unwrap_oracle(oracle)
 
     providers = getattr(target, "providers", None)
     if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
@@ -712,7 +803,8 @@ class TimingCache:
         *,
         ep_name: str | None = None,
         ep_version: str | None = None,
-        provider_options: Any | None = None,
+        provider_options: Any = (),
+        match_any_provider_options: bool = False,
         base_weights: Mapping[str, Any] | None = None,
         candidates_by_group: Mapping[str, Sequence[ModelProto]] | None = None,
     ) -> WarmStartPriors:
@@ -720,7 +812,9 @@ class TimingCache:
 
         Matches each choice-group candidate in *ponnx_model* against cached
         measurements on the same hardware/EP/provider_options strictly by exact
-        ``(subgraph_hash, input_shapes)`` equality.
+        ``(subgraph_hash, input_shapes)`` equality. Defaults to exact empty
+        ``provider_options=()`` matching; pass
+        ``match_any_provider_options=True`` to explicitly wildcard options.
         """
         if isinstance(fingerprint, HardwareFingerprint):
             dev_fp = fingerprint.fingerprint_id()
@@ -731,10 +825,10 @@ class TimingCache:
             target_ep = ep_name
             target_ep_ver = ep_version
 
-        target_opts = (
-            _normalize_provider_options(provider_options)
-            if provider_options is not None
-            else None
+        target_opts: tuple[tuple[str, str], ...] | None = (
+            None
+            if match_any_provider_options
+            else _normalize_provider_options(() if provider_options is None else provider_options)
         )
 
         def _hw_matches(rec: _CacheRecord) -> bool:

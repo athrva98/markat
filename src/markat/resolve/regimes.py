@@ -25,7 +25,10 @@ from onnx.external_data_helper import load_external_data_for_model
 
 from markat.backends.profiles import TargetBackendProfile
 from markat.benchmark.oracle import RuntimeOracle, create_oracle
-from markat.ponnx.external_data import DISK_BACKED_WEIGHT_THRESHOLD_BYTES
+from markat.ponnx.external_data import (
+    DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
+    model_has_external_tensors,
+)
 from markat.ponnx.schema import validate_ponnx
 from markat.resolve.cache import CachedRuntimeOracle, HardwareFingerprint, TimingCache, canonical_ep_name
 from markat.resolve.pipeline import _validate_caller_oracle_ep, resolve_ponnx
@@ -57,7 +60,7 @@ def _load_validated_ponnx(
     ponnx_path = Path(ponnx)
     model = onnx.load(str(ponnx_path), load_external_data=False)
     resolved_dir = Path(base_dir) if base_dir is not None else ponnx_path.parent
-    if any(init.data_location == TensorProto.EXTERNAL for init in model.graph.initializer):
+    if model_has_external_tensors(model):
         load_external_data_for_model(model, str(resolved_dir))
     return model
 
@@ -400,6 +403,8 @@ def _specialize_model_for_regime(
     seed: int = 0,
 ) -> tuple[ModelProto, dict[str, np.ndarray]]:
     """Clone ``base_model`` with static input shapes from ``regime`` and build seeded feed."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
     rng = np.random.default_rng(seed)
     specialized = ModelProto()
     specialized.CopyFrom(base_model)
@@ -418,8 +423,7 @@ def _specialize_model_for_regime(
     feed: dict[str, np.ndarray] = {}
     for name, vi in graph_inputs.items():
         tt = vi.type.tensor_type
-        dtype = _ONNX_ELEM_TO_NP.get(tt.elem_type)
-        if dtype is None:
+        if tt.elem_type != TensorProto.BFLOAT16 and _ONNX_ELEM_TO_NP.get(tt.elem_type) is None:
             raise ValueError(
                 f"Cannot synthesize input {name!r}: unsupported ONNX elem_type {tt.elem_type}"
             )
@@ -440,6 +444,16 @@ def _specialize_model_for_regime(
                 int(dim.dim_value) if dim.HasField("dim_value") and dim.dim_value > 0 else 1
                 for dim in tt.shape.dim
             )
+        if tt.elem_type == TensorProto.BFLOAT16:
+            try:
+                import ml_dtypes
+            except ImportError as exc:
+                raise ValueError(
+                    f"Cannot synthesize bfloat16 input {name!r}: ml_dtypes is required"
+                ) from exc
+            feed[name] = rng.standard_normal(size=shape).astype(ml_dtypes.bfloat16)
+            continue
+        dtype = _ONNX_ELEM_TO_NP[tt.elem_type]
         if np.issubdtype(dtype, np.floating):
             feed[name] = rng.standard_normal(size=shape).astype(dtype)
         elif dtype == np.dtype(np.bool_):

@@ -76,7 +76,8 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
     json_out = tmp_path / "proof.json"
     md_out = tmp_path / "proof.md"
 
-    # Mock oracle emits valid proof payload and Markdown report, but --strict MUST reject mock proofs (U2-F-011).
+    # Mock oracle is strictly CPU-only (U2R3-F-002); emits valid proof payload and Markdown report,
+    # and --strict MUST reject mock proofs (U2-F-011).
     rc = gate.main(
         [
             "--dispatch",
@@ -85,7 +86,6 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
             "mock",
             "--backends",
             "cpu_mlas",
-            "tpu_xla",
             "--models",
             "av_trajectory",
             "vision_resnet_like",
@@ -116,7 +116,7 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
     payload = json.loads(json_out.read_text(encoding="utf-8"))
     assert payload["schema"] == gate.PROOF_SCHEMA
     assert payload["oracle_mode"] == "mock"
-    assert payload["summary"]["total_runs"] == 4
+    assert payload["summary"]["total_runs"] == 2
     assert payload["summary"]["regressions_vs_baseline"] == 0
     assert payload["summary"]["zero_regression_passed"] is True
     for row in payload["results"]:
@@ -137,7 +137,21 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
     md_text = md_out.read_text(encoding="utf-8")
     assert gate.PROOF_SCHEMA in md_text
     assert "av_trajectory" in md_text
-    assert "tpu_xla" in md_text
+    assert "cpu_mlas" in md_text
+
+    # Mock oracle for non-CPU backend MUST be rejected (U2R3-F-002).
+    with pytest.raises(ValueError, match="MockRuntimeOracle"):
+        gate.run_local_sweep(
+            backends=["tpu_xla"],
+            models=["av_trajectory"],
+            oracle_mode="mock",
+            budget=2,
+            max_k=2,
+            initial_iters=1,
+            max_iters=2,
+            warmup_iters=0,
+            timed_iters=3,
+        )
 
     # Non-strict verify succeeds; --strict rejects oracle_mode='mock'.
     assert (

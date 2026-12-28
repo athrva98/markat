@@ -367,9 +367,15 @@ def test_score_and_prune_trt_candidates() -> None:
 
     cands = {"grp": [unfused_mm_exp, cast_relu, dql_fallback, plain_relu]}
     allowed, scores = prune_trt_candidates(cands, max_candidates_per_group=2)
-    # Candidate 0 (baseline) is always retained alongside lowest-cost candidate 3.
-    assert allowed["grp"] == [0, 3]
+    # U2R3-F-011: precision-family diversity always inspects candidate dtypes even
+    # without metadata, keeping baseline FP32 (0) alongside FP16 cast_relu (1).
+    assert allowed["grp"] == [0, 1]
     assert scores["grp"][3] < scores["grp"][2]
+
+    # When all candidates share the same precision family, structural score wins.
+    same_prec_cands = {"grp": [unfused_mm_exp, plain_relu, fused_mm_relu]}
+    allowed_same, _ = prune_trt_candidates(same_prec_cands, max_candidates_per_group=2)
+    assert allowed_same["grp"] == [0, 2]
 
     allowed_one, _ = prune_trt_candidates(cands, max_candidates_per_group=1)
     assert allowed_one["grp"] == [0]

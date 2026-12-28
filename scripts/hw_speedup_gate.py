@@ -71,6 +71,7 @@ from markat.benchmark.oracle import (  # noqa: E402
     compare_latencies,
     compute_latency_stats,
     create_oracle,
+    unwrap_oracle,
 )
 from markat.ponnx import export_ponnx, materialize_onnx, validate_ponnx  # noqa: E402
 from markat.ponnx.materializer import (  # noqa: E402
@@ -287,19 +288,6 @@ def _save_model_to_temp_if_large(
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
-def _unwrap_oracle(oracle: Any) -> Any:
-    """Unwrap caching wrappers (e.g. ``CachedRuntimeOracle``) to reach the live oracle."""
-    cur = oracle
-    for _ in range(4):
-        nxt = getattr(cur, "oracle", None)
-        if nxt is None:
-            nxt = getattr(cur, "_oracle", None)
-        if nxt is None:
-            break
-        cur = nxt
-    return cur
-
-
 def _paired_interleaved_benchmark(
     oracle: RuntimeOracle,
     base_target: Any,
@@ -312,7 +300,7 @@ def _paired_interleaved_benchmark(
     seed: int,
 ) -> tuple[LatencyStats, LatencyStats]:
     """Benchmark ``(base, cand)`` in alternating order to cancel thermal/boost drift."""
-    live_oracle = _unwrap_oracle(oracle)
+    live_oracle = unwrap_oracle(oracle)
     base_samples: list[float] = []
     cand_samples: list[float] = []
     for idx in range(timed_iters):
@@ -336,10 +324,15 @@ def _run_outputs_strict(
     oracle: RuntimeOracle,
     preset_name: str,
 ) -> list[np.ndarray]:
-    run_fn = getattr(oracle, "run_outputs", None)
+    live_oracle = unwrap_oracle(oracle)
+    run_fn = getattr(live_oracle, "run_outputs", None)
     if callable(run_fn):
         return [np.asarray(o) for o in run_fn(target, feed)]
-    if isinstance(oracle, MockRuntimeOracle):
+    if isinstance(live_oracle, MockRuntimeOracle):
+        if ORACLE_PRESETS[preset_name].ep_name != "CPUExecutionProvider":
+            raise RuntimeError(
+                f"MockRuntimeOracle cannot execute parity check for non-CPU preset {preset_name!r}"
+            )
         import onnxruntime as ort
 
         src = target.SerializeToString() if hasattr(target, "SerializeToString") else str(target)
@@ -347,10 +340,17 @@ def _run_outputs_strict(
         return [np.asarray(o) for o in sess.run(None, feed)]
     import onnxruntime as ort
 
-    providers = getattr(oracle, "providers", None) or [ORACLE_PRESETS[preset_name].ep_name]
+    providers = getattr(live_oracle, "providers", None) or [ORACLE_PRESETS[preset_name].ep_name]
     primary_ep = providers[0][0] if isinstance(providers[0], tuple) else providers[0]
+    if primary_ep == "OpenVINOExecutionProvider":
+        from markat.backends.probe import maybe_add_openvino_win_libs
+
+        maybe_add_openvino_win_libs([primary_ep])
+    sess_opts = ort.SessionOptions()
+    if primary_ep != "CPUExecutionProvider" and hasattr(sess_opts, "add_session_config_entry"):
+        sess_opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     src = target.SerializeToString() if hasattr(target, "SerializeToString") else str(target)
-    sess = ort.InferenceSession(src, providers=[providers[0]])
+    sess = ort.InferenceSession(src, sess_options=sess_opts, providers=[providers[0]])
     active = [str(p) for p in sess.get_providers()]
     if not active or active[0] != primary_ep:
         raise RuntimeError(
@@ -1322,7 +1322,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             warmup_iters=args.warmup,
             timed_iters=args.iters,
         )
-        if args.strict and args.json_out.is_file():
+        if args.strict:
+            if not args.json_out.is_file():
+                print(
+                    f"STRICT GATE FAILED: expected proof JSON not found at {args.json_out}",
+                    file=sys.stderr,
+                )
+                return 1
             try:
                 verify_proof_file(args.json_out, strict=True)
             except ProofValidationError as exc:

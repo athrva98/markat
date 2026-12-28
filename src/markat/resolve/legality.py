@@ -279,27 +279,49 @@ def _check_graph_nodes_legality(
     return None
 
 
-def _graph_has_per_channel_qdq(graph: Any) -> bool:
-    inits = {init.name: init for init in graph.initializer if init.name}
+def _collect_local_constant_tensors(graph: Any, outer_inits: Mapping[str, Any] | None) -> dict[str, Any]:
+    inits: dict[str, Any] = dict(outer_inits) if outer_inits is not None else {}
+    for init in graph.initializer:
+        if init.name:
+            inits[init.name] = init
     for node in graph.node:
-        if node.op_type in _QDQ_OPS:
-            if any(attr.name == "axis" for attr in node.attribute):
+        if node.op_type == "Constant" and node.output:
+            val_attr = next((a for a in node.attribute if a.name == "value"), None)
+            if val_attr is not None and val_attr.HasField("t"):
+                inits[node.output[0]] = val_attr.t
+    return inits
+
+
+def _tensor_numel(tensor: Any) -> int:
+    if tensor.dims:
+        total = 1
+        for d in tensor.dims:
+            total *= int(d)
+        return total
+    try:
+        arr = numpy_helper.to_array(tensor)
+        return int(arr.size)
+    except Exception:
+        return 0
+
+
+def _graph_has_per_channel_qdq(graph: Any, outer_inits: Mapping[str, Any] | None = None) -> bool:
+    inits = _collect_local_constant_tensors(graph, outer_inits)
+    for node in graph.node:
+        if node.op_type in _QDQ_OPS and len(node.input) >= 2 and node.input[1] in inits:
+            s_init = inits[node.input[1]]
+            if _tensor_numel(s_init) > 1:
                 return True
-            if len(node.input) >= 2 and node.input[1] in inits:
-                s_init = inits[node.input[1]]
-                dims = list(s_init.dims)
-                if len(dims) == 1 and dims[0] > 1:
-                    return True
         for attr in node.attribute:
-            if attr.HasField("g") and _graph_has_per_channel_qdq(attr.g):
+            if attr.HasField("g") and _graph_has_per_channel_qdq(attr.g, inits):
                 return True
-            if attr.graphs and any(_graph_has_per_channel_qdq(g) for g in attr.graphs):
+            if attr.graphs and any(_graph_has_per_channel_qdq(g, inits) for g in attr.graphs):
                 return True
     return False
 
 
-def _graph_has_asymmetric_qdq(graph: Any) -> bool:
-    inits = {init.name: init for init in graph.initializer if init.name}
+def _graph_has_asymmetric_qdq(graph: Any, outer_inits: Mapping[str, Any] | None = None) -> bool:
+    inits = _collect_local_constant_tensors(graph, outer_inits)
     for node in graph.node:
         if node.op_type in _QDQ_OPS and len(node.input) >= 3 and node.input[2]:
             zp_init = inits.get(node.input[2])
@@ -311,11 +333,35 @@ def _graph_has_asymmetric_qdq(graph: Any) -> bool:
                 except Exception:
                     return True
         for attr in node.attribute:
-            if attr.HasField("g") and _graph_has_asymmetric_qdq(attr.g):
+            if attr.HasField("g") and _graph_has_asymmetric_qdq(attr.g, inits):
                 return True
-            if attr.graphs and any(_graph_has_asymmetric_qdq(g) for g in attr.graphs):
+            if attr.graphs and any(_graph_has_asymmetric_qdq(g, inits) for g in attr.graphs):
                 return True
     return False
+
+
+def _graph_inferred_precisions(graph: Any, outer_types: Mapping[str, int] | None = None) -> set[str]:
+    elem_types = _infer_graph_elem_types(graph, outer_types)
+    found: set[str] = set()
+    for node in graph.node:
+        op = node.op_type
+        if op in _DYNAMIC_QUANT_OPS:
+            found.add("int8_dynamic")
+        elif op in _QDQ_OPS or op in _QOPERATOR_OPS:
+            found.add("int8_static_qdq")
+        elif op in _CONV_OPS or op in _MATMUL_OPS:
+            in_types = _node_input_elem_types(node, elem_types)
+            if TensorProto.FLOAT16 in in_types:
+                found.add("fp16")
+            if TensorProto.BFLOAT16 in in_types:
+                found.add("bf16")
+        for attr in node.attribute:
+            if attr.HasField("g"):
+                found.update(_graph_inferred_precisions(attr.g, elem_types))
+            if attr.graphs:
+                for sub_g in attr.graphs:
+                    found.update(_graph_inferred_precisions(sub_g, elem_types))
+    return found
 
 
 def _graph_has_conv_fp16(graph: Any, outer_types: Mapping[str, int] | None = None) -> bool:
@@ -373,15 +419,19 @@ def _check_candidate_legality(
             if probe_prec_key not in probed_precisions:
                 return f"precision {raw_prec!r} failed live probe_ep_capabilities"
 
+    if probed_precisions is not None:
+        for inferred_prec in sorted(_graph_inferred_precisions(cand_model.graph)):
+            if inferred_prec not in probed_precisions:
+                return f"inferred graph precision {inferred_prec!r} failed live probe_ep_capabilities"
+
     if probe_res is not None:
         if not probe_res.supports_conv_fp16 and _graph_has_conv_fp16(cand_model.graph):
             return "FP16 Conv/ConvTranspose failed live probe_ep_capabilities (supports_conv_fp16=False)"
-        if not probe_res.supports_int8_per_channel and (
-            meta.get("granularity") == "per_channel" or _graph_has_per_channel_qdq(cand_model.graph)
-        ):
+        if not probe_res.supports_int8_per_channel and _graph_has_per_channel_qdq(cand_model.graph):
             return "per-channel INT8 QDQ failed live probe_ep_capabilities (supports_int8_per_channel=False)"
         if not probe_res.supports_int8_asymmetric_qdq and (
-            raw_sym == "asymmetric" or _graph_has_asymmetric_qdq(cand_model.graph)
+            raw_sym in ("asymmetric_static", "symmetric_weight_asymmetric_act")
+            or _graph_has_asymmetric_qdq(cand_model.graph)
         ):
             return "asymmetric INT8 QDQ failed live probe_ep_capabilities (supports_int8_asymmetric_qdq=False)"
 

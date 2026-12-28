@@ -970,3 +970,835 @@ def test_u2r2_release_manifest_duplicate_blocker_and_sha_case(tmp_path: Path) ->
     )
     with pytest.raises(gate.ReleaseProofValidationError, match="Duplicate excluded_known_blockers"):
         gate.load_manifest(manifest_path)
+
+
+# ---------------------------------------------------------------------------
+# Round-3 regression suite (U2R3-F-001 .. U2R3-F-015)
+# ---------------------------------------------------------------------------
+
+
+def test_u2r3_f001_bytes_support_and_cmd_local_tpu_path_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """U2R3-F-001: bytes supported in JaxXla/Trtexec/RemoteHil; _cmd_local saves .onnx path for TPU."""
+    m = _tiny_relu_model()
+    raw = m.SerializeToString()
+
+    # JaxXlaOracle._load_model_proto accepts bytes/bytearray and rejects external data bytes.
+    jax_oracle = JaxXlaOracle(backend="cpu")
+    loaded = jax_oracle._load_model_proto(raw)
+    assert loaded.graph.node[0].op_type == "Relu"
+    loaded_ba = jax_oracle._load_model_proto(bytearray(raw))
+    assert loaded_ba.graph.node[0].op_type == "Relu"
+
+    ext_m = _tiny_relu_model()
+    ext_t = numpy_helper.from_array(np.array([1.0], dtype=np.float32), "w")
+    ext_t.ClearField("raw_data")
+    ext_t.ClearField("float_data")
+    ext_t.data_location = TensorProto.EXTERNAL
+    ext_t.external_data.add(key="location", value="w.bin")
+    ext_m.graph.initializer.append(ext_t)
+    with pytest.raises(ValueError, match="external data"):
+        jax_oracle._load_model_proto(ext_m.SerializeToString())
+
+    # TrtexecOracle materializes bytes to temp .onnx file.
+    seen_cmd: list[str] = []
+
+    def _fake_runner(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmd.extend(cmd)
+        onnx_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("--onnx="))
+        assert Path(onnx_arg).is_file()
+        assert Path(onnx_arg).read_bytes() == raw
+        return subprocess.CompletedProcess(cmd, 0, "mean = 1.5 ms, median = 1.5 ms", "")
+
+    trt_stats = TrtexecOracle(runner=_fake_runner).benchmark(raw, None, warmup_iters=0, timed_iters=1)
+    assert trt_stats.p50_ms == pytest.approx(1.5)
+    assert any(a.startswith("--onnx=") for a in seen_cmd)
+
+    # RemoteHilOracle materializes bytes to temp .onnx file and cleans up afterwards.
+    seen_req: dict[str, Any] = {}
+
+    def _fake_transport(req: dict[str, Any]) -> LatencyStats:
+        seen_req.update(req)
+        assert Path(req["model_path"]).is_file()
+        assert Path(req["model_path"]).read_bytes() == raw
+        return compute_latency_stats([2.0])
+
+    hil_stats = RemoteHilOracle(transport=_fake_transport).benchmark(raw, None, warmup_iters=0, timed_iters=1)
+    assert hil_stats.p50_ms == pytest.approx(2.0)
+    assert not Path(seen_req["model_path"]).exists()
+
+    # _cmd_local with mocked <2 GiB TPU model saves .onnx file path under tmp_path.
+    gate = _load_script_module("reg_gate_u2r3_tpu", "scripts/release_registry_gate.py")
+    manifest_path = tmp_path / "m_tpu.yaml"
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: tiny_tpu\n"
+        "    repo: r/tiny_tpu\n"
+        "    domain: v\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 4]\n"
+        "    min_sqnr_db: 30.0\n"
+        "    min_cosine: 0.99\n"
+        "    required_backends: [tpu]\n"
+        "    colab_gpu: T4\n"
+        "    notes: test\n",
+        encoding="utf-8",
+    )
+    ponnx_dir = tmp_path / "ponnx_tpu"
+    ponnx_dir.mkdir()
+    ponnx_model = _make_simple_ponnx()
+    onnx.save(ponnx_model, ponnx_dir / "tiny_tpu.ponnx")
+    np.savez(ponnx_dir / "tiny_tpu_feed.npz", x=np.ones((1, 4), dtype=np.float32))
+
+    seen_tpu_run_outputs: list[Any] = []
+    seen_tpu_timing: list[Any] = []
+
+    class _FakeTpuOracle:
+        ep_name = "JaxXlaExecutionProvider"
+
+        def run_outputs(self, src: Any, feed: Any) -> list[np.ndarray]:
+            seen_tpu_run_outputs.append(src)
+            assert not isinstance(src, (bytes, bytearray))
+            return [np.maximum(feed["x"], 0.0)]
+
+        def benchmark(self, src: Any, _feed: Any, **_k: Any) -> LatencyStats:
+            seen_tpu_timing.append(src)
+            assert not isinstance(src, (bytes, bytearray))
+            return compute_latency_stats([1.0])
+
+    fake_jax = types.SimpleNamespace(
+        devices=lambda *_a, **_k: [types.SimpleNamespace(platform="tpu", id=0)]
+    )
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+    out_json = tmp_path / "tpu_shard.json"
+    with patch("markat.benchmark.oracle.create_oracle", return_value=_FakeTpuOracle()), patch(
+        "markat.resolve.legality.probe_ep_capabilities",
+        return_value=EpProbeResult(ep_name="JaxXlaExecutionProvider", active=True),
+    ):
+        rc = gate._cmd_local(
+            gate._parse_args(
+                [
+                    "--mode", "local",
+                    "--manifest", str(manifest_path),
+                    "--ponnx-dir", str(ponnx_dir),
+                    "--backends", "tpu",
+                    "--out", str(out_json),
+                ]
+            )
+        )
+    assert rc == 0
+    assert any(
+        isinstance(s, str) and s.endswith(".onnx") and "tiny_tpu_tpu_win.onnx" in s
+        for s in seen_tpu_run_outputs
+    )
+    assert any(
+        isinstance(s, str) and s.endswith(".onnx") and "tiny_tpu_base_path.onnx" in s
+        for s in seen_tpu_timing
+    )
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc["results"][0]["status"] == "ok"
+    assert doc["results"][0]["eps_active"] == ["TPU:0"]
+
+
+def test_u2r3_f002_mock_oracle_rejected_for_non_cpu_backends(tmp_path: Path) -> None:
+    """U2R3-F-002: MockRuntimeOracle rejected on non-CPU resolve_ponnx, resolve_regimes, and stage2."""
+    from markat.benchmark.oracle import MockRuntimeOracle
+    from markat.resolve.regimes import RegimeSpec, resolve_regimes
+
+    ponnx = _make_simple_ponnx()
+    mock = MockRuntimeOracle(base_latency_ms=1.0, jitter_ms=0.0, seed=0)
+
+    with pytest.raises(ValueError, match="MockRuntimeOracle"):
+        resolve_ponnx(ponnx, backend="cuda", oracle=mock)
+
+    with pytest.raises(ValueError, match="MockRuntimeOracle"):
+        resolve_regimes(
+            ponnx,
+            [RegimeSpec(name="bs1", input_shapes={"x": [1, 4]})],
+            oracle=mock,
+            output_dir=tmp_path / "reg",
+            backend="cuda",
+        )
+
+    class _CudaMismatch:
+        ep_name = "CUDAExecutionProvider"
+
+        def benchmark(self, *_a: Any, **_k: Any) -> LatencyStats:
+            return compute_latency_stats([1.0])
+
+    with pytest.raises(ValueError, match="does not match requested backend EP"):
+        resolve_regimes(
+            ponnx,
+            [RegimeSpec(name="bs1", input_shapes={"x": [1, 4]})],
+            oracle=_CudaMismatch(),
+            output_dir=tmp_path / "reg2",
+            backend="cpu",
+        )
+
+    fp_cuda = HardwareFingerprint(
+        os_name="Linux", arch="x86_64", cpu_model="x", ep_name="CUDAExecutionProvider", ep_version="1.0"
+    )
+    wrapped_mock = CachedRuntimeOracle(mock, TimingCache(), fingerprint=fp_cuda)
+    with pytest.raises(RuntimeError, match="CUDAExecutionProvider"):
+        _resolve_oracle_providers(wrapped_mock)
+
+
+def test_u2r3_f003_provider_options_exact_match_and_dedup() -> None:
+    """U2R3-F-003: pipeline reuses cache extractor returning (); warm_start_priors does not wildcard."""
+    import markat.resolve.pipeline as pipe_mod
+    from markat.resolve.cache import _extract_provider_options_from_oracle, canonical_model_hash
+
+    assert not hasattr(pipe_mod, "_extract_provider_options")
+
+    class _NoOpts:
+        def benchmark(self, *_a: Any, **_k: Any) -> LatencyStats:
+            return compute_latency_stats([1.0])
+
+    assert _extract_provider_options_from_oracle(_NoOpts()) == ()
+
+    from markat.resolve.cache import extract_input_shapes
+    from markat.resolve.screener import extract_choice_group_candidates
+
+    ponnx = _make_simple_ponnx()
+    m0 = extract_choice_group_candidates(ponnx)["g0"][0]
+    cache = TimingCache()
+    fp = HardwareFingerprint.detect("CPUExecutionProvider")
+    cache.put(
+        TimingCacheKey(
+            subgraph_hash=canonical_model_hash(m0),
+            input_shapes=extract_input_shapes(m0, None),
+            ep_name=fp.ep_name,
+            ep_version=fp.ep_version,
+            device_fingerprint=fp.fingerprint_id(),
+            provider_options={"threads": "4"},
+        ),
+        compute_latency_stats([1.5]),
+    )
+    # Default provider_options=() MUST NOT wildcard match {"threads": "4"}.
+    assert cache.warm_start_priors(ponnx, fp).total_matched == 0
+    # Mismatched provider_options yields 0 matches.
+    assert cache.warm_start_priors(ponnx, fp, provider_options={"threads": "2"}).total_matched == 0
+    # Exact match succeeds.
+    assert cache.warm_start_priors(ponnx, fp, provider_options={"threads": "4"}).total_matched >= 1
+    # Explicit wildcard opt-in succeeds.
+    assert cache.warm_start_priors(ponnx, fp, match_any_provider_options=True).total_matched >= 1
+
+
+def test_u2r3_f004_disable_cpu_ep_fallback_and_hw_unwrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U2R3-F-004: session.disable_cpu_ep_fallback='1' set on non-CPU sessions; config entries replayed."""
+    from markat.benchmark.runner import _clone_session_options
+
+    recorded_entries: list[tuple[str, str]] = []
+
+    class _FakeSO:
+        def __init__(self) -> None:
+            self.enable_profiling = False
+
+        def add_session_config_entry(self, k: str, v: str) -> None:
+            recorded_entries.append((k, v))
+
+    monkeypatch.setattr("markat.benchmark.runner.ort.SessionOptions", _FakeSO)
+    cloned = _clone_session_options(
+        None, session_config_entries={"custom.k": "v1"}, disable_cpu_ep_fallback=True
+    )
+    assert isinstance(cloned, _FakeSO)
+    assert ("custom.k", "v1") in recorded_entries
+    assert ("session.disable_cpu_ep_fallback", "1") in recorded_entries
+
+    # OrtEpOracle replays explicit session_config_entries and sets disable_cpu_ep_fallback on non-CPU EP.
+    recorded_entries.clear()
+    captured_providers: list[Any] = []
+
+    class _FakeSess:
+        def get_providers(self) -> list[str]:
+            return ["OpenVINOExecutionProvider"]
+
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="x")]
+
+        def run(self, *_a: Any, **_k: Any) -> list[np.ndarray]:
+            return [np.ones((1, 4), dtype=np.float32)]
+
+    def _fake_sess_factory(_src: Any, sess_options: Any = None, providers: Any = None, **_k: Any) -> Any:
+        captured_providers.append(providers)
+        return _FakeSess()
+
+    monkeypatch.setattr("markat.benchmark.oracle.ort.get_available_providers", lambda: ["OpenVINOExecutionProvider"])
+    monkeypatch.setattr("markat.benchmark.oracle.ort.InferenceSession", _fake_sess_factory)
+    monkeypatch.setattr("markat.backends.probe.maybe_add_openvino_win_libs", lambda _p: None)
+    ov_oracle = OrtEpOracle(
+        [("OpenVINOExecutionProvider", {"device_type": "CPU_FP32"})],
+        session_config_entries={"ov.opt": "2"},
+    )
+    ov_oracle.benchmark(_tiny_relu_model(), {"x": np.ones((1, 4), dtype=np.float32)}, warmup_iters=0, timed_iters=1)
+    assert ("ov.opt", "2") in recorded_entries
+    assert ("session.disable_cpu_ep_fallback", "1") in recorded_entries
+
+    # hw_speedup_gate._run_outputs_strict unwraps CachedRuntimeOracle, preserves provider_options,
+    # calls maybe_add_openvino_win_libs, and sets disable_cpu_ep_fallback.
+    hw = _load_script_module("hw_gate_u2r3_f004", "scripts/hw_speedup_gate.py")
+    recorded_entries.clear()
+    captured_providers.clear()
+    ov_lib_calls: list[Any] = []
+    monkeypatch.setattr("markat.backends.probe.maybe_add_openvino_win_libs", lambda p: ov_lib_calls.append(list(p)))
+    monkeypatch.setattr("onnxruntime.SessionOptions", _FakeSO)
+    monkeypatch.setattr("onnxruntime.InferenceSession", _fake_sess_factory)
+    wrapped_ov = CachedRuntimeOracle(ov_oracle, TimingCache())
+    hw._run_outputs_strict(_tiny_relu_model(), {"x": np.ones((1, 4), dtype=np.float32)}, wrapped_ov, "cpu_openvino")
+    assert ov_lib_calls == [["OpenVINOExecutionProvider"]]
+    assert ("session.disable_cpu_ep_fallback", "1") in recorded_entries
+    assert captured_providers == [[("OpenVINOExecutionProvider", {"device_type": "CPU_FP32"})]]
+
+
+def test_u2r3_f005_unwrap_oracle_deep_chain_and_cycle_detection() -> None:
+    """U2R3-F-005: centralized unwrap_oracle handles >4 layers and raises ValueError on cycles."""
+    from markat.benchmark.oracle import unwrap_oracle
+
+    class _W:
+        def __init__(self, inner: Any = None, *, private: bool = False) -> None:
+            if private:
+                self._oracle = inner
+            else:
+                self.oracle = inner
+
+    leaf = object()
+    chain = _W(_W(_W(_W(_W(leaf), private=True)), private=True))
+    assert unwrap_oracle(chain) is leaf
+
+    a = _W()
+    b = _W(a)
+    a.oracle = b
+    with pytest.raises(ValueError, match="Cycle detected"):
+        unwrap_oracle(a)
+
+    self_ref = _W()
+    self_ref._oracle = self_ref
+    with pytest.raises(ValueError, match="Cycle detected"):
+        unwrap_oracle(self_ref)
+
+
+def test_u2r3_f006_and_f010_external_data_and_stream_hash_fields(tmp_path: Path) -> None:
+    """U2R3-F-006 & F-010: sparse_initializer, model.functions, traversal rejection, length-prefixed hash."""
+    from markat.benchmark.oracle import _collect_external_data_files
+    from markat.benchmark.runner import _has_external_data
+    from markat.resolve.cache import _stream_model_hash
+
+    def _make_ext_tensor(name: str, loc: str) -> TensorProto:
+        t = TensorProto()
+        t.name = name
+        t.data_type = TensorProto.FLOAT
+        t.dims.append(1)
+        t.data_location = TensorProto.EXTERNAL
+        t.external_data.add(key="location", value=loc)
+        return t
+
+    # External sparse_initializer detected by _has_external_data and _collect_external_data_files.
+    sp = onnx.SparseTensorProto()
+    sp.dims.append(1)
+    sp.values.CopyFrom(_make_ext_tensor("sv", "sparse.bin"))
+    sp.indices.CopyFrom(numpy_helper.from_array(np.array([0], dtype=np.int64), "si"))
+    m_sp = _tiny_relu_model()
+    m_sp.graph.sparse_initializer.append(sp)
+    assert _has_external_data(m_sp) is True
+    p_sp = tmp_path / "sp.onnx"
+    onnx.save(m_sp, p_sp)
+    assert any(f.endswith("sparse.bin") for f in _collect_external_data_files(p_sp))
+
+    # External tensor inside model.functions detected.
+    fn = onnx.FunctionProto()
+    fn.domain = "custom.dom"
+    fn.name = "ext_fn"
+    fn.input.append("x")
+    fn.output.append("y")
+    fn_node = helper.make_node("Constant", [], ["y"], domain="", value=_make_ext_tensor("fv", "fn.bin"))
+    fn.node.append(fn_node)
+    m_fn = _tiny_relu_model()
+    m_fn.functions.append(fn)
+    assert _has_external_data(m_fn) is True
+
+    # Traversal rejected in _collect_external_data_files and release_registry_gate._collect_external_locations.
+    m_trav = _tiny_relu_model()
+    m_trav.graph.initializer.append(_make_ext_tensor("bad", "../escape.bin"))
+    p_trav = tmp_path / "trav.onnx"
+    onnx.save(m_trav, p_trav)
+    with pytest.raises(ValueError, match="unsafe location"):
+        _collect_external_data_files(p_trav)
+    gate = _load_script_module("reg_gate_u2r3_f006", "scripts/release_registry_gate.py")
+    with pytest.raises(ValueError, match="unsafe location"):
+        gate._collect_external_locations(m_trav, set())
+
+    # Length-prefix prevents concatenation collisions and hashes all metadata/graph fields.
+    m_a = _tiny_relu_model()
+    p1 = m_a.metadata_props.add()
+    p1.key, p1.value = "ab", "c"
+    m_b = _tiny_relu_model()
+    p2 = m_b.metadata_props.add()
+    p2.key, p2.value = "a", "bc"
+    assert _stream_model_hash(m_a) != _stream_model_hash(m_b)
+
+    m_p1 = _tiny_relu_model()
+    m_p1.producer_name = "p1"
+    m_p2 = _tiny_relu_model()
+    m_p2.producer_name = "p2"
+    assert _stream_model_hash(m_p1) != _stream_model_hash(m_p2)
+
+    m_gn = _tiny_relu_model()
+    m_gn.graph.name = "other_name"
+    assert _stream_model_hash(_tiny_relu_model()) != _stream_model_hash(m_gn)
+
+    m_qa = _tiny_relu_model()
+    qa = m_qa.graph.quantization_annotation.add()
+    qa.tensor_name = "x"
+    assert _stream_model_hash(_tiny_relu_model()) != _stream_model_hash(m_qa)
+
+    assert _stream_model_hash(_tiny_relu_model()) != _stream_model_hash(m_sp)
+    assert _stream_model_hash(_tiny_relu_model()) != _stream_model_hash(m_fn)
+
+
+def test_u2r3_f007_legality_qdq_and_inferred_precision_probes() -> None:
+    """U2R3-F-007: per-channel/asymmetric QDQ checks + inferred graph precision probing."""
+    from markat.resolve.legality import (
+        _check_candidate_legality,
+        _graph_has_asymmetric_qdq,
+        _graph_has_per_channel_qdq,
+    )
+    from markat.backends.profiles import TargetBackendProfile
+
+    # Scalar scale WITH axis attr is per-tensor, NOT per-channel!
+    m_scalar_axis = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("QuantizeLinear", ["x", "s", "zp"], ["xq"], axis=1),
+                helper.make_node("DequantizeLinear", ["xq", "s", "zp"], ["y"], axis=1),
+            ],
+            "g_scalar_axis",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            initializer=[
+                numpy_helper.from_array(np.array(0.1, dtype=np.float32), "s"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "zp"),
+            ],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    assert _graph_has_per_channel_qdq(m_scalar_axis.graph) is False
+
+    # Outer initializer vector scale / non-zero zp referenced from inside If subgraph IS detected!
+    sub_g = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s_vec", "zp_nz"], ["xq"])],
+        "sub_qdq",
+        [],
+        [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+    )
+    m_outer_sub = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("If", ["cond"], ["y"], then_branch=sub_g, else_branch=sub_g)],
+            "g_outer_sub",
+            [
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4]),
+            ],
+            [helper.make_tensor_value_info("y", TensorProto.INT8, [1, 4])],
+            initializer=[
+                numpy_helper.from_array(np.array([0.1, 0.2], dtype=np.float32), "s_vec"),
+                numpy_helper.from_array(np.array(3, dtype=np.int8), "zp_nz"),
+            ],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    assert _graph_has_per_channel_qdq(m_outer_sub.graph) is True
+    assert _graph_has_asymmetric_qdq(m_outer_sub.graph) is True
+
+    # Constant-node scale/zp also detected.
+    m_const_qdq = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["cs"], value=numpy_helper.from_array(np.array([0.1, 0.2], dtype=np.float32), "cs_t")),
+                helper.make_node("Constant", [], ["czp"], value=numpy_helper.from_array(np.array(5, dtype=np.int8), "czp_t")),
+                helper.make_node("QuantizeLinear", ["x", "cs", "czp"], ["y"]),
+            ],
+            "g_const_qdq",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.INT8, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    assert _graph_has_per_channel_qdq(m_const_qdq.graph) is True
+    assert _graph_has_asymmetric_qdq(m_const_qdq.graph) is True
+
+    # Asymmetric meta value matching profile naming is rejected when supports_int8_asymmetric_qdq=False.
+    prof = TargetBackendProfile.mlas_cpu()
+    prof.qdq_symmetry = "asymmetric_static"
+    probe_no_asym = EpProbeResult(
+        ep_name="CPUExecutionProvider", active=True, supports_int8_asymmetric_qdq=False
+    )
+    reason = _check_candidate_legality(
+        _tiny_relu_model(),
+        {"qdq_symmetry": "asymmetric_static"},
+        prof,
+        probed_precisions=frozenset(),
+        probe_res=probe_no_asym,
+    )
+    assert reason is not None and "asymmetric" in reason
+
+    # Inferred graph precision checked against probed_precisions even when meta omits "precision".
+    m_fp16_mm = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Cast", ["x"], ["x16"], to=TensorProto.FLOAT16),
+                helper.make_node("MatMul", ["x16", "w16"], ["y16"]),
+                helper.make_node("Cast", ["y16"], ["y"], to=TensorProto.FLOAT),
+            ],
+            "mm_fp16",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            initializer=[numpy_helper.from_array(np.ones((4, 4), dtype=np.float16), "w16")],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    trt_prof = TargetBackendProfile.for_backend("TensorrtExecutionProvider")
+    reason_fp16 = _check_candidate_legality(
+        m_fp16_mm, {}, trt_prof, probed_precisions=frozenset({"fp32"})
+    )
+    assert reason_fp16 is not None and "fp16" in reason_fp16
+
+
+def test_u2r3_f008_jaxort_lowering_dtypes_and_subnormal_eps() -> None:
+    """U2R3-F-008: Clip->LayerNorm FP16, Where, Split, Constant scalar/list attrs, subnormal eps."""
+    m = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["c_lo"], value_float=0.0),
+                helper.make_node("Constant", [], ["c_hi"], value_float=6.0),
+                helper.make_node("Cast", ["c_lo"], ["c_lo16"], to=TensorProto.FLOAT16),
+                helper.make_node("Cast", ["c_hi"], ["c_hi16"], to=TensorProto.FLOAT16),
+                helper.make_node("Clip", ["x", "c_lo16", "c_hi16"], ["xc"]),
+                helper.make_node("LayerNormalization", ["xc", "s", "b"], ["ln_out"], axis=-1, epsilon=1e-12),
+                helper.make_node("Split", ["ln_out"], ["sp0", "sp1"], axis=-1),
+                helper.make_node("IsNaN", ["sp0"], ["is_nan"]),
+                helper.make_node("GreaterOrEqual", ["sp0", "sp1"], ["ge_out"]),
+                helper.make_node("LessOrEqual", ["sp0", "sp1"], ["le_out"]),
+                helper.make_node("Where", ["ge_out", "sp0", "sp1"], ["w_out"]),
+            ],
+            "clip_ln_fp16",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 4])],
+            [helper.make_tensor_value_info("w_out", TensorProto.FLOAT16, [1, 2])],
+            initializer=[
+                numpy_helper.from_array(np.ones(4, dtype=np.float16), "s"),
+                numpy_helper.from_array(np.zeros(4, dtype=np.float16), "b"),
+            ],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    lowered = _lower_unsupported_ops_for_jaxort(m)
+    eps_init = next(i for i in lowered.graph.initializer if i.name.endswith("_eps"))
+    assert eps_init.data_type == TensorProto.FLOAT16
+    eps_val = float(numpy_helper.to_array(eps_init))
+    assert eps_val > 0.0
+    assert eps_val == float(np.nextafter(np.float16(0.0), np.float16(1.0)))
+
+
+def test_u2r3_f009_and_f014_stage2_profiling_and_external_cost_vecs() -> None:
+    """U2R3-F-009 & F-014: dedicated profiling call keeps timing unprofiled; external byte count + site_overrides."""
+    from markat.resolve.stage2 import _build_group_cost_vecs
+    from markat.resolve.screener import Stage1ScreeningResult
+
+    ponnx = _make_simple_ponnx()
+    calls: list[tuple[bool, int]] = []
+
+    class _ProfOracle:
+        ep_name = "CPUExecutionProvider"
+        supports_profiling = True
+
+        def benchmark(
+            self,
+            _m: Any,
+            _feed: Any,
+            warmup_iters: int = 0,
+            timed_iters: int = 1,
+            enable_profiling: bool = False,
+        ) -> LatencyStats:
+            calls.append((enable_profiling, timed_iters))
+            if enable_profiling:
+                return compute_latency_stats([999.0], profile_trace_opt=[])
+            return compute_latency_stats([2.0] * timed_iters)
+
+    s1 = Stage1ScreeningResult(
+        winner_choices={"g0": 0},
+        rankings={"g0": [0, 1]},
+        relative_latency_shares={"g0": 1.0},
+    )
+    res = resolve_whole_graph(
+        ponnx,
+        s1,
+        _ProfOracle(),
+        {"x": np.ones((1, 4), dtype=np.float32)},
+        max_evaluations=4,
+        warmup_iters=0,
+        timed_iters=2,
+    )
+    # Every timed evaluation MUST be enable_profiling=False; exactly 1 dedicated profiling call discards 999.0ms.
+    assert sum(1 for flag, _ in calls if flag is True) == 1
+    assert all(flag is False for flag, ti in calls if ti == 2)
+    assert res.baseline_stats.p50_ms == pytest.approx(2.0)
+
+    # F-014: external tensor byte count computed from dims + dtype, and site_overrides applied per site.
+    ext_w = TensorProto()
+    ext_w.name = "w"
+    ext_w.data_type = TensorProto.FLOAT16
+    ext_w.dims.extend([64, 64])
+    ext_w.data_location = TensorProto.EXTERNAL
+    ext_w.external_data.add(key="location", value="weights.bin")
+
+    cand_small = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        "cs",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    cand_heavy = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w"], ["mm"]),
+            helper.make_node("Cast", ["mm"], ["y"], to=TensorProto.FLOAT),
+        ],
+        "ch",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        initializer=[ext_w],
+    )
+    site0 = make_choice_site_node(
+        site_id="s0", choice_group_id="g0", candidates=[cand_small, cand_heavy],
+        candidate_meta=[{}, {}], inputs=["x"], outputs=["h"],
+    )
+    site1 = make_choice_site_node(
+        site_id="s1", choice_group_id="g0", candidates=[cand_small, cand_heavy],
+        candidate_meta=[{}, {}], inputs=["h"], outputs=["y"],
+    )
+    graph = helper.make_graph([site0, site1], "g_ext_cv", [], [])
+    s1_stats = Stage1ScreeningResult(
+        winner_choices={"g0": 0},
+        rankings={"g0": [0, 1]},
+        relative_latency_shares={"g0": 1.0},
+        candidate_stats={"g0": {0: compute_latency_stats([3.5]), 1: compute_latency_stats([1.5])}},
+    )
+    gstats = _build_group_cost_vecs(
+        ["g0"], s1_stats, graph, selected_choices={"g0": 0}, site_overrides={"s1": 1}
+    )
+    vec = gstats["g0"]["cost_vec"]
+    assert vec.memory_bytes == 64 * 64 * 2
+    assert vec.compute == 1.0
+    assert vec.launch_overhead == 3.0  # 1 (Relu) + 2 (MatMul + Cast) — non-collinear!
+    assert vec.fusion_penalty == 1.0
+    assert vec.latency_ms == pytest.approx(3.5)
+    assert gstats["g0"]["latency_ms"] == pytest.approx(3.5)
+
+
+def test_u2r3_f011_trt_subgraph_scoring_bf16_and_bool_prior() -> None:
+    """U2R3-F-011: subgraph recursion in TRT scoring/precision tags; BF16 vs FP16; bool prior rejected."""
+    from markat.resolve.trt import (
+        _candidate_precision_tag,
+        _graph_has_trt_unsupported_op,
+        prune_trt_candidates,
+        score_trt_candidate,
+    )
+
+    sub_dql = helper.make_graph(
+        [helper.make_node("DynamicQuantizeLinear", ["x"], ["xq", "xs", "xzp"])],
+        "sub_dql",
+        [],
+        [helper.make_tensor_value_info("xq", TensorProto.UINT8, [1, 4])],
+    )
+    m_if_dql = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("If", ["cond"], ["y"], then_branch=sub_dql, else_branch=sub_dql)],
+            "if_dql",
+            [helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
+            [helper.make_tensor_value_info("y", TensorProto.UINT8, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    assert _graph_has_trt_unsupported_op(m_if_dql.graph) is True
+    assert score_trt_candidate(m_if_dql) > 100.0
+
+    m_fp16 = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Cast", ["x"], ["y"], to=TensorProto.FLOAT16)],
+            "c_fp16",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    m_bf16 = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Cast", ["x"], ["y"], to=TensorProto.BFLOAT16)],
+            "c_bf16",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    assert _candidate_precision_tag(m_fp16) == "fp16"
+    assert _candidate_precision_tag(m_bf16) == "bf16"
+
+    priors = types.SimpleNamespace(predicted_latency_ms={"g": {1: True, 2: 0.5}})
+    allowed, _ = prune_trt_candidates(
+        {"g": [_tiny_relu_model(), _tiny_relu_model(), _tiny_relu_model()]},
+        max_candidates_per_group=2,
+        warm_start_priors=priors,
+    )
+    # bool prior True for idx 1 MUST be rejected; valid prior 0.5 for idx 2 wins!
+    assert allowed["g"] == [0, 2]
+
+
+def test_u2r3_f012_gate_nits_ambiguous_onnx_even_median_strict_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """U2R3-F-012: ambiguous .onnx error, even median averaging, strict missing json_out fails closed."""
+    reg = _load_script_module("reg_gate_u2r3_f012", "scripts/release_registry_gate.py")
+    hw = _load_script_module("hw_gate_u2r3_f012", "scripts/hw_speedup_gate.py")
+
+    fake_hf = types.SimpleNamespace(
+        list_repo_files=lambda _r: ["sub/my_model_a.onnx", "sub/my_model_b.onnx"],
+        hf_hub_download=lambda **_k: "",
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    with pytest.raises(RuntimeError, match="Ambiguous .onnx files"):
+        reg._load_external_onnx_adapter({"key": "my_model", "repo": "org/repo"})
+
+    # Even-length median averages the two middle values (10.0 and 20.0 -> 15.0).
+    # Paired interleaved order is: (base, win), (win, base).
+    class _EvenOracle:
+        def __init__(self) -> None:
+            self.seq = iter([10.0, 2.0, 4.0, 20.0])
+
+        def benchmark(self, *_a: Any, **_k: Any) -> LatencyStats:
+            return compute_latency_stats([next(self.seq)])
+
+    b_med, w_med = reg._paired_interleaved_p50(_EvenOracle(), "b", "w", {}, pairs=2, warmup_iters=0, timed_iters=1)
+    assert b_med == pytest.approx(15.0)
+    assert w_med == pytest.approx(3.0)
+
+    # hw_speedup_gate --dispatch colab --strict fails closed when json_out is missing.
+    missing_json = tmp_path / "missing_proof.json"
+    monkeypatch.setattr(hw, "dispatch_colab", lambda **_k: {})
+    rc = hw.main(["--dispatch", "colab", "--strict", "--json-out", str(missing_json)])
+    assert rc == 1
+
+
+def test_u2r3_f013_bool_validators_bfloat16_and_positive_priors() -> None:
+    """U2R3-F-013: bool rejected everywhere, BF16 synthesized, screener ints >= 1, positive priors."""
+    from markat.benchmark.oracle import _validate_iters
+    from markat.resolve.cache import WarmStartPriors
+    from markat.resolve.pipeline import _filter_priors_to_allowed
+    from markat.resolve.regimes import RegimeSpec, _specialize_model_for_regime
+    from markat.resolve.screener import Stage1ScreeningResult, _synthesize_from_value_info, screen_choice_groups
+
+    with pytest.raises(ValueError, match="warmup_iters"):
+        _validate_iters(True, 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="timed_iters"):
+        _validate_iters(0, True)  # type: ignore[arg-type]
+
+    ponnx = _make_simple_ponnx()
+    with pytest.raises(ValueError, match="timed_iters"):
+        resolve_ponnx(ponnx, backend="cpu", timed_iters=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed"):
+        resolve_ponnx(ponnx, backend="cpu", seed=True)  # type: ignore[arg-type]
+
+    class _CpuStub:
+        ep_name = "CPUExecutionProvider"
+
+        def benchmark(self, *_a: Any, **_k: Any) -> LatencyStats:
+            return compute_latency_stats([1.0])
+
+    with pytest.raises(ValueError, match="initial_iters"):
+        screen_choice_groups(ponnx, _CpuStub(), None, initial_iters=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="warmup_iters"):
+        resolve_whole_graph(
+            ponnx,
+            Stage1ScreeningResult({}, {}, {}),
+            _CpuStub(),
+            {"x": np.ones((1, 4), dtype=np.float32)},
+            warmup_iters=True,  # type: ignore[arg-type]
+        )
+
+    # BF16 synthesis works in pipeline, regimes, and screener; screener ints stay in [1, 4).
+    bf16_model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["x"], ["y"])],
+            "bf16_id",
+            [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    assert str(synthesize_ponnx_input_feed(bf16_model, seed=3)["x"].dtype) == "bfloat16"
+    _, reg_feed = _specialize_model_for_regime(
+        bf16_model, RegimeSpec(name="r", input_shapes={"x": [1, 4]}), seed=3
+    )
+    assert str(reg_feed["x"].dtype) == "bfloat16"
+    assert str(_synthesize_from_value_info(bf16_model.graph.input[0], np.random.default_rng(3)).dtype) == "bfloat16"
+    int_vi = helper.make_tensor_value_info("i", TensorProto.INT64, [100])
+    int_arr = _synthesize_from_value_info(int_vi, np.random.default_rng(0))
+    assert int(int_arr.min()) >= 1 and int(int_arr.max()) < 4
+
+    # _filter_priors_to_allowed rejects 0.0 / negative latencies as matched.
+    priors = WarmStartPriors(
+        rankings={"g0": [0, 1]},
+        predicted_latency_ms={"g0": {0: 0.0, 1: -1.0}},
+        matched_groups={"g0": 2},
+        total_matched=2,
+    )
+    filt, ok = _filter_priors_to_allowed(priors, {"g0": [0, 1]})
+    assert ok is False
+    assert filt.total_matched == 0
+
+
+def test_u2r3_f015_additional_round2_branches() -> None:
+    """U2R3-F-015: site_timings priority and JaxXla config non-mutation when had_prev=False."""
+    from markat.benchmark.profiler_attribution import CostVec, rank_groups_with_optional_profile
+
+    trace = [
+        {"cat": "Node", "name": "n_slow_kernel_time", "dur": 5000.0, "args": {"op_name": "Conv", "provider": "CPU"}},
+        {"cat": "Node", "name": "n_fast_kernel_time", "dur": 100.0, "args": {"op_name": "Relu", "provider": "CPU"}},
+    ]
+    gstats = {
+        "g_fast": {"latency_ms": 10.0, "cost_vec": CostVec(latency_ms=10.0)},
+        "g_slow": {"latency_ms": 1.0, "cost_vec": CostVec(latency_ms=1.0)},
+    }
+    ordered = rank_groups_with_optional_profile(
+        gstats,
+        profile_trace_opt=trace,
+        node_to_site_map={"n_slow": "g_slow", "n_fast": "g_fast"},
+    )
+    # Measured site_timings overrides stale Stage-1 latency ordering.
+    assert ordered[0] == "g_slow"
+
+    # JaxXlaOracle does not mutate converter config when key is absent (had_prev=False).
+    class _EmptyCfg:
+        def __init__(self) -> None:
+            self.updated = False
+
+        def update(self, _k: str, _v: Any) -> None:
+            self.updated = True
+
+    cfg = _EmptyCfg()
+    conv = types.SimpleNamespace(
+        config=cfg,
+        call_onnx_model=lambda _m, _a: (lambda _p, _xs: _xs[0], {}),
+    )
+    oracle = JaxXlaOracle(backend=None, converter="jaxonnxruntime", converter_module=conv)
+    oracle._lower_onnx_to_jax(_tiny_relu_model(), "jaxonnxruntime", conv, [])
+    assert cfg.updated is False
+

@@ -106,10 +106,50 @@ def _build_feeds(
 
 
 def _has_external_data(proto: onnx.ModelProto) -> bool:
-    return any(
-        tensor.data_location == onnx.TensorProto.EXTERNAL
-        for tensor in proto.graph.initializer
-    )
+    from markat.ponnx.external_data import model_has_external_tensors
+
+    return model_has_external_tensors(proto)
+
+
+def _clone_session_options(
+    src: ort.SessionOptions | None,
+    *,
+    session_config_entries: dict[str, str] | None = None,
+    disable_cpu_ep_fallback: bool = False,
+) -> ort.SessionOptions:
+    """Create a fresh ``ort.SessionOptions`` copying readable fields from *src*.
+
+    Replays explicit *session_config_entries* and sets
+    ``session.disable_cpu_ep_fallback = "1"`` when *disable_cpu_ep_fallback* is
+    requested, without assuming ORT exposes a config-entry enumerator.
+    """
+    cloned = ort.SessionOptions()
+    if src is not None:
+        for attr in (
+            "graph_optimization_level",
+            "execution_mode",
+            "inter_op_num_threads",
+            "intra_op_num_threads",
+            "log_severity_level",
+            "log_verbosity_level",
+            "enable_mem_pattern",
+            "enable_cpu_mem_arena",
+            "enable_profiling",
+            "profile_file_prefix",
+            "optimized_model_filepath",
+            "use_deterministic_compute",
+        ):
+            try:
+                if hasattr(src, attr):
+                    setattr(cloned, attr, getattr(src, attr))
+            except (AttributeError, TypeError, ValueError):
+                continue
+    if session_config_entries and hasattr(cloned, "add_session_config_entry"):
+        for key, value in session_config_entries.items():
+            cloned.add_session_config_entry(str(key), str(value))
+    if disable_cpu_ep_fallback and hasattr(cloned, "add_session_config_entry"):
+        cloned.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    return cloned
 
 
 def _session_source(artifact: Any) -> bytes | str:
@@ -190,17 +230,34 @@ def benchmark_onnx_artifact(
     if not providers:
         raise ValueError("at least one execution provider is required")
 
-    session_source = _session_source(artifact_or_proto)
-    session = ort.InferenceSession(
-        session_source,
-        sess_options=session_options,
-        providers=list(providers),
-    )
     primary_entry = providers[0]
     expected_primary = (
         str(primary_entry[0])
         if isinstance(primary_entry, (tuple, list)) and primary_entry
         else str(primary_entry)
+    )
+    if expected_primary != "CPUExecutionProvider":
+        available_providers = list(ort.get_available_providers())
+        if expected_primary not in available_providers:
+            raise RuntimeError(
+                f"Requested primary ONNX Runtime execution provider {expected_primary!r} "
+                f"is not active first in InferenceSession (available: {available_providers})."
+            )
+    effective_session_options = (
+        _clone_session_options(session_options, disable_cpu_ep_fallback=True)
+        if expected_primary != "CPUExecutionProvider"
+        else session_options
+    )
+    effective_providers = (
+        [providers[0]]
+        if expected_primary != "CPUExecutionProvider"
+        else list(providers)
+    )
+    session_source = _session_source(artifact_or_proto)
+    session = ort.InferenceSession(
+        session_source,
+        sess_options=effective_session_options,
+        providers=effective_providers,
     )
     active_providers = [str(p) for p in session.get_providers()]
     if not active_providers or active_providers[0] != expected_primary:
