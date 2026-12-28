@@ -130,11 +130,12 @@ def _make_simple_ponnx() -> onnx.ModelProto:
 
 
 def test_u2_f001_paired_interleaved_rejects_drifted_candidate() -> None:
-    """Sequential drift must not let a slower candidate beat baseline in paired timing."""
+    """Upward sequential drift + CachedRuntimeOracle must not let a slower candidate win."""
 
     class _DriftOracle:
         def __init__(self) -> None:
             self.call = 0
+            self.seen_warmups: list[int] = []
 
         def benchmark(
             self,
@@ -145,10 +146,13 @@ def test_u2_f001_paired_interleaved_rejects_drifted_candidate() -> None:
             enable_profiling: bool = False,
         ) -> LatencyStats:
             self.call += 1
-            # Candidate is consistently slower (11 ms vs 10 ms) despite any call order.
+            self.seen_warmups.append(warmup_iters)
+            # Strong monotonic drift (+5 ms per call) PLUS candidate is 0.5 ms slower than base.
+            drift = 5.0 * self.call
             m = model_path_or_proto
             ops = [n.op_type for n in m.graph.node]
-            lat = 10.0 if "Relu" in ops else 11.0
+            base_lat = 10.0 if "Relu" in ops else 10.5
+            lat = base_lat + drift
             return compute_latency_stats([lat] * max(1, timed_iters))
 
     base_m = _tiny_relu_model()
@@ -162,16 +166,22 @@ def test_u2_f001_paired_interleaved_rejects_drifted_candidate() -> None:
         ir_version=10,
         opset_imports=[helper.make_opsetid("", 19)],
     )
+    raw = _DriftOracle()
+    cached = CachedRuntimeOracle(raw, TimingCache())
     accepted, base_s, cand_s = _paired_interleaved_accept(
-        _DriftOracle(),
+        cached,
         base_m,
         cand_m,
         {"x": np.ones((1, 4), dtype=np.float32)},
-        pairs=3,
-        warmup_iters=0,
+        pairs=4,
+        warmup_iters=2,
         timed_iters=2,
     )
     assert accepted is False
+    # Must unwrap CachedRuntimeOracle and call live oracle fresh for every pair (4 * 2 = 8).
+    assert raw.call == 8
+    assert cached.hits == 0
+    assert raw.seen_warmups == [2] * 8
     assert base_s.p50_ms < cand_s.p50_ms
 
 
@@ -490,8 +500,13 @@ def test_u2_f009_f010_and_u4_release_registry_gate_fixes(tmp_path: Path) -> None
             ],
         }
 
+    # U2R2-F-002: real ORT appends CPUExecutionProvider after non-CPU primary EP.
     p = _base_proof()
     p["results"][0]["eps_active"] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    gate.verify_release_registry_proof(p, manifest_path=manifest_path)
+
+    p = _base_proof()
+    p["results"][0]["eps_active"] = ["CPUExecutionProvider", "CUDAExecutionProvider"]
     with pytest.raises(gate.ReleaseProofValidationError, match="missing required native EP"):
         gate.verify_release_registry_proof(p, manifest_path=manifest_path)
 
@@ -571,6 +586,8 @@ def test_u2_f006_regimes_rejects_fallback_to_cpu_and_records_real_fingerprint(
         resolve_regimes(ponnx, [regime], output_dir=tmp_path / "r", fallback_to_cpu=True)
 
     class _CpuOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(self, *_a: Any, **_k: Any) -> LatencyStats:
             return compute_latency_stats([1.0, 1.0])
 
@@ -650,3 +667,306 @@ def test_u2_f009_cmd_export_and_local_and_loader_dispatch(
     doc = json.loads(out_json.read_text(encoding="utf-8"))
     assert doc["results"][0]["status"] == "failed"
     assert doc["results"][0]["speedup"] == pytest.approx(0.5)
+
+
+def test_u2r2_paired_interleaved_p50_unmocked_and_ep_tail() -> None:
+    """Direct unmocked test for _paired_interleaved_p50 (unwrap + full warmup) and ORT EP tail."""
+    gate = _load_script_module("reg_gate_u2r2_p50", "scripts/release_registry_gate.py")
+
+    # U2R2-F-002: real ORT appends CPUExecutionProvider on non-CPU sessions.
+    assert gate._ep_matches_backend("cuda", ["CUDAExecutionProvider", "CPUExecutionProvider"]) is True
+    assert gate._ep_matches_backend("cuda", ["CPUExecutionProvider", "CUDAExecutionProvider"]) is False
+    assert gate._ep_matches_backend("trt", ["TensorrtExecutionProvider", "CPUExecutionProvider"]) is True
+    assert gate._ep_matches_backend("tpu", ["TPU:0"]) is True
+    assert gate._ep_matches_backend("tpu", ["TPU:0", "CPUExecutionProvider"]) is False
+    assert gate._ep_matches_backend("cpu", []) is False
+
+    class _CountingOracle:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.warmups: list[int] = []
+
+        def benchmark(
+            self,
+            src: Any,
+            feed: Any,
+            warmup_iters: int = 0,
+            timed_iters: int = 1,
+            enable_profiling: bool = False,
+        ) -> LatencyStats:
+            self.calls += 1
+            self.warmups.append(warmup_iters)
+            lat = 10.0 if src == "base" else 4.0
+            return compute_latency_stats([lat + 0.01 * self.calls] * timed_iters)
+
+    raw = _CountingOracle()
+
+    class _Wrapper:
+        def __init__(self, inner: Any) -> None:
+            self.oracle = inner
+
+    base_p50, win_p50 = gate._paired_interleaved_p50(
+        _Wrapper(raw), "base", "win", {"x": np.ones((1, 4), dtype=np.float32)}, pairs=3, warmup_iters=2, timed_iters=2
+    )
+    assert raw.calls == 6
+    assert raw.warmups == [2] * 6
+    assert base_p50 > win_p50
+    assert base_p50 == pytest.approx(10.035, abs=0.05)
+    assert win_p50 == pytest.approx(4.035, abs=0.05)
+
+
+def test_u2r2_resolve_oracle_providers_fails_closed_for_trtexec_and_hil() -> None:
+    with pytest.raises(RuntimeError, match="TrtexecOracle"):
+        _resolve_oracle_providers(TrtexecOracle())
+    with pytest.raises(RuntimeError, match="RemoteHilOracle"):
+        _resolve_oracle_providers(RemoteHilOracle(transport=lambda req: compute_latency_stats([1.0])))
+
+    class _UnknownOracle:
+        def benchmark(self, *_a: Any, **_k: Any) -> LatencyStats:
+            return compute_latency_stats([1.0])
+
+    with pytest.raises(RuntimeError, match="UnknownOracle"):
+        _resolve_oracle_providers(_UnknownOracle())
+
+
+def test_u2r2_hw_speedup_gate_strict_validation_and_paired_warmup() -> None:
+    hw = _load_script_module("hw_gate_u2r2", "scripts/hw_speedup_gate.py")
+
+    def _base_payload() -> dict[str, Any]:
+        bs = compute_latency_stats([10.0, 10.1, 9.9])
+        ls = compute_latency_stats([12.0, 12.1, 11.9])
+        rs = compute_latency_stats([7.0, 7.1, 6.9])
+        from markat.benchmark.oracle import compare_latencies
+
+        vb = compare_latencies(bs, rs, bootstrap_resamples=50, seed=0)
+        vl = compare_latencies(ls, rs, bootstrap_resamples=50, seed=0)
+        row = {
+            "model": "av_trajectory",
+            "family": "av_trajectory",
+            "backend": "cpu_mlas",
+            "ep_name": "CPUExecutionProvider",
+            "baseline": hw._stats_to_dict(bs),
+            "legacy_aot": hw._stats_to_dict(ls),
+            "resolved": hw._stats_to_dict(rs),
+            "vs_baseline": hw._comparison_to_dict(vb),
+            "vs_legacy_aot": hw._comparison_to_dict(vl),
+            "sqnr_db": 40.0,
+            "cos": 0.999,
+            "finite": True,
+            "parity_ok": True,
+            "regressed_vs_baseline": False,
+            "fell_back_to_baseline": False,
+        }
+        return hw.build_proof_payload(
+            [row], backends=["cpu_mlas"], models=["av_trajectory"], git_sha="a" * 40
+        )
+
+    hw.validate_proof_payload(_base_payload(), expected_sha="A" * 40, strict=True)
+
+    for bad_mode in (None, "mock", "MOCK", "unknown"):
+        p = _base_payload()
+        if bad_mode is None:
+            p.pop("oracle_mode")
+        else:
+            p["oracle_mode"] = bad_mode
+        with pytest.raises(hw.ProofValidationError, match="oracle_mode"):
+            hw.validate_proof_payload(p, strict=True)
+
+    p = _base_payload()
+    p["git_sha"] = "not-a-sha"
+    with pytest.raises(hw.ProofValidationError, match="40-character hex"):
+        hw.validate_proof_payload(p, strict=True)
+
+    p = _base_payload()
+    p["results"][0]["finite"] = False
+    with pytest.raises(hw.ProofValidationError, match="finite"):
+        hw.validate_proof_payload(p, strict=True)
+
+    p = _base_payload()
+    p["results"][0]["parity_ok"] = False
+    with pytest.raises(hw.ProofValidationError, match="parity_ok"):
+        hw.validate_proof_payload(p, strict=True)
+
+    p = _base_payload()
+    p["results"][0]["sqnr_db"] = float("nan")
+    with pytest.raises(hw.ProofValidationError, match="sqnr_db"):
+        hw.validate_proof_payload(p, strict=True)
+
+    p = _base_payload()
+    p["results"][0]["cos"] = -1.5
+    with pytest.raises(hw.ProofValidationError, match="cos"):
+        hw.validate_proof_payload(p, strict=True)
+
+    seen_warmups: list[int] = []
+
+    class _WarmupOracle:
+        def benchmark(self, target: Any, feed: Any, warmup_iters: int = 0, timed_iters: int = 1) -> LatencyStats:
+            seen_warmups.append(warmup_iters)
+            return compute_latency_stats([5.0 if target == "b" else 3.0])
+
+    hw._paired_interleaved_benchmark(
+        _WarmupOracle(), "b", "c", {}, warmup_iters=3, timed_iters=3, alpha=0.05, seed=0
+    )
+    assert seen_warmups == [3] * 6
+
+
+def test_u2r2_trt_prior_remap_and_skip_stage1_filter(tmp_path: Path) -> None:
+    """U2R2-F-003 & F-023: priors remap past illegal candidate; skip_stage1 filters disallowed."""
+    from markat.resolve.cache import WarmStartPriors
+    from markat.resolve.pipeline import _apply_legality_and_trt_filters, _filter_priors_to_allowed
+    from markat.backends.profiles import TargetBackendProfile
+
+    def _cand(op: str, tag: str) -> onnx.GraphProto:
+        return helper.make_graph(
+            [helper.make_node(op, ["x"], ["y"], name=f"{tag}_{op}")],
+            f"c_{tag}",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        )
+
+    # idx 0: Relu (baseline, legal)
+    # idx 1: DynamicQuantizeLinear (illegal on TRT)
+    # idx 2: Tanh (legal, slow prior 9.0ms)
+    # idx 3: Sigmoid (legal, fast prior 1.0ms)
+    w_q = numpy_helper.from_array(np.eye(4, dtype=np.int8), "wq")
+    w_zp = numpy_helper.from_array(np.array(0, dtype=np.int8), "wzp")
+    c_illegal = helper.make_graph(
+        [
+            helper.make_node("DynamicQuantizeLinear", ["x"], ["xq", "xs", "xzp"], name="dql"),
+            helper.make_node("MatMulInteger", ["xq", "wq", "xzp", "wzp"], ["yi32"], name="mmi"),
+            helper.make_node("Cast", ["yi32"], ["yf"], name="cst", to=TensorProto.FLOAT),
+            helper.make_node("Mul", ["yf", "xs"], ["y"], name="ml"),
+        ],
+        "c_ill",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    site = make_choice_site_node(
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[_cand("Relu", "0"), c_illegal, _cand("Tanh", "2"), _cand("Sigmoid", "3")],
+        candidate_meta=[
+            {"precision": "fp32"},
+            {"precision": "int8_dynamic"},
+            {"precision": "fp32"},
+            {"precision": "fp32"},
+        ],
+        inputs=["model_in"],
+        outputs=["model_out"],
+    )
+    ponnx = helper.make_model(
+        helper.make_graph(
+            [site],
+            "remap",
+            [helper.make_tensor_value_info("model_in", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("model_out", TensorProto.FLOAT, [1, 4])],
+            initializer=[w_q, w_zp],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    from markat.resolve.screener import extract_choice_group_candidates
+
+    cands_by_grp = extract_choice_group_candidates(ponnx)
+    priors = WarmStartPriors(
+        rankings={"g0": [3, 1, 2, 0]},
+        predicted_latency_ms={"g0": {0: 5.0, 1: 0.5, 2: 9.0, 3: 1.0}},
+        matched_groups={"g0": 4},
+        total_matched=4,
+    )
+    trt_profile = TargetBackendProfile.for_backend("TensorrtExecutionProvider")
+    allowed, _seeds, leg_filt, _bseed, pruned, _tseed = _apply_legality_and_trt_filters(
+        ponnx,
+        cands_by_grp,
+        canonical_ep="TensorrtExecutionProvider",
+        active_profile=trt_profile,
+        probe_ep=False,
+        use_trt=True,
+        trt_prune_candidates=True,
+        trt_max_candidates_per_group=2,
+        priors=priors,
+    )
+    assert leg_filt == 1
+    assert pruned == 1
+    # Must keep baseline 0 AND original index 3 (fastest legal prior 1.0ms), NOT index 2!
+    assert allowed["g0"] == [0, 3]
+
+    # F-023: filter priors against allowed indices before skip_stage1.
+    filt_priors, ok = _filter_priors_to_allowed(priors, {"g0": [0, 2]})
+    assert ok is True
+    assert filt_priors.rankings["g0"] == [2, 0]
+    assert filt_priors.to_stage1_result().winner_choices["g0"] == 2
+
+
+def test_u2r2_cache_provider_opts_sparse_and_no_wildcard_shape() -> None:
+    """U2R2-F-010 & F-022: provider_options match, no empty-shape wildcard, sparse/fn/meta hash."""
+    from markat.resolve.cache import (
+        _extract_provider_options_from_oracle,
+        _stream_model_hash,
+        canonical_model_hash,
+    )
+
+    assert _extract_provider_options_from_oracle(TrtexecOracle(trtexec_bin="trt_bin"))
+    assert _extract_provider_options_from_oracle(RemoteHilOracle(transport=lambda r: r, target="orin"))
+
+    m1 = _tiny_relu_model()
+    m2 = _tiny_relu_model()
+    p = m2.metadata_props.add()
+    p.key = "k"
+    p.value = "v"
+    assert _stream_model_hash(m1) != _stream_model_hash(m2)
+
+    cache = TimingCache()
+    fp = HardwareFingerprint.detect("CPUExecutionProvider")
+    g_no_shape = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        "ns",
+        [],
+        [],
+    )
+    m_no_shape = helper.make_model(g_no_shape, ir_version=10, opset_imports=[helper.make_opsetid("", 19)])
+    key = TimingCacheKey(
+        subgraph_hash=canonical_model_hash(m_no_shape),
+        input_shapes={"x": (1, 4)},
+        ep_name=fp.ep_name,
+        ep_version=fp.ep_version,
+        device_fingerprint=fp.fingerprint_id(),
+        provider_options={"threads": "2"},
+    )
+    cache.put(key, compute_latency_stats([1.0]))
+    from markat.resolve.cache import _predict_candidate_latency
+
+    assert _predict_candidate_latency(m_no_shape, list(cache._records.values()), by_subgraph_hash=cache._by_subgraph_hash) is None
+
+
+def test_u2r2_release_manifest_duplicate_blocker_and_sha_case(tmp_path: Path) -> None:
+    gate = _load_script_module("reg_gate_u2r2_meta", "scripts/release_registry_gate.py")
+    manifest_path = tmp_path / "m.yaml"
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: m1\n"
+        "    repo: r/m1\n"
+        "    domain: v\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 3, 8, 8]\n"
+        "    min_sqnr_db: 30.0\n"
+        "    min_cosine: 0.99\n"
+        "    required_backends: [cpu]\n"
+        "    colab_gpu: T4\n"
+        "    notes: n\n"
+        "excluded_known_blockers:\n"
+        "  - key: dup_b\n"
+        "    repo: r/b1\n"
+        "    domain: v\n"
+        "    blocker_type: op\n"
+        "    reason: one\n"
+        "  - key: dup_b\n"
+        "    repo: r/b2\n"
+        "    domain: v\n"
+        "    blocker_type: op\n"
+        "    reason: two\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(gate.ReleaseProofValidationError, match="Duplicate excluded_known_blockers"):
+        gate.load_manifest(manifest_path)

@@ -376,6 +376,7 @@ def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
         raise ReleaseProofValidationError(
             "Manifest 'excluded_known_blockers' must be a list"
         )
+    seen_blocker_keys: set[str] = set()
     validated_blockers: list[dict[str, str]] = []
     for idx, blocker in enumerate(raw_blockers):
         if not isinstance(blocker, Mapping):
@@ -388,9 +389,15 @@ def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
                 raise ReleaseProofValidationError(
                     f"excluded_known_blockers[{idx}].{field} must be a non-empty string"
                 )
+        blocker_key = blocker["key"]
+        if blocker_key in seen_blocker_keys:
+            raise ReleaseProofValidationError(
+                f"Duplicate excluded_known_blockers key {blocker_key!r} in manifest"
+            )
+        seen_blocker_keys.add(blocker_key)
         validated_blockers.append(
             {
-                "key": blocker["key"],
+                "key": blocker_key,
                 "repo": blocker["repo"],
                 "domain": blocker["domain"],
                 "blocker_type": blocker["blocker_type"],
@@ -406,17 +413,19 @@ def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
 
 
 def _ep_matches_backend(backend: str, eps_active: Sequence[str]) -> bool:
+    if not eps_active:
+        return False
     if backend == "tpu":
         return (
-            any(ep.startswith(TPU_EP_PREFIX) for ep in eps_active)
+            eps_active[0].startswith(TPU_EP_PREFIX)
             and "CPUExecutionProvider" not in eps_active
         )
     expected = EXACT_NATIVE_EPS.get(backend)
-    if expected is None or expected not in eps_active:
+    if expected is None:
         return False
-    if backend != "cpu" and "CPUExecutionProvider" in eps_active:
-        return False
-    return True
+    # ORT unconditionally appends CPUExecutionProvider to get_providers() on real
+    # non-CPU sessions; enforce that the requested native EP is active FIRST.
+    return eps_active[0] == expected
 
 
 def verify_release_registry_proof(
@@ -470,7 +479,7 @@ def verify_release_registry_proof(
         raise ReleaseProofValidationError(
             f"Release proof 'git_sha' must be a 40-character hex SHA, got {git_sha!r}"
         )
-    if expected_sha is not None and git_sha != expected_sha:
+    if expected_sha is not None and git_sha.strip().lower() != expected_sha.strip().lower():
         raise ReleaseProofValidationError(
             f"Release proof git_sha {git_sha!r} does not match expected {expected_sha!r}"
         )
@@ -586,9 +595,9 @@ def verify_release_registry_proof(
                 f"{label}: sqnr_db must be a finite number, got {sqnr_db!r}"
             )
         cos = row.get("cos")
-        if not _is_real_number(cos) or not (-1.0 <= float(cos) <= 1.0 + 1e-6):
+        if not _is_real_number(cos) or not (-1.0 - 1e-6 <= float(cos) <= 1.0 + 1e-6):
             raise ReleaseProofValidationError(
-                f"{label}: cos must be a finite number in [-1.0, 1.0 + 1e-6], got {cos!r}"
+                f"{label}: cos must be a finite number in [-1.0 - 1e-6, 1.0 + 1e-6], got {cos!r}"
             )
 
         entry = manifest_by_key[model_key]
@@ -895,7 +904,16 @@ def _render_colab_runner_script(
 ) -> str:
     """Render a self-contained runner script for ``colab exec -f``."""
     extra_pkgs = (
-        ["onnx", "onnxscript", "onnxruntime-gpu", "pyyaml", "maturin", "timm", "transformers"]
+        [
+            "onnx",
+            "onnxscript",
+            "onnxruntime-gpu",
+            "pyyaml",
+            "maturin",
+            "timm",
+            "transformers",
+            "huggingface_hub",
+        ]
         if target_kind == "gpu"
         else [
             "onnx",
@@ -906,6 +924,7 @@ def _render_colab_runner_script(
             "maturin",
             "timm",
             "transformers",
+            "huggingface_hub",
         ]
     )
     export_args = (
@@ -1082,8 +1101,34 @@ def dispatch_colab(
         return plan
 
 
+def _collect_external_locations(graph: Any, seen: set[str]) -> None:
+    import onnx
+
+    for init in graph.initializer:
+        if init.data_location == onnx.TensorProto.EXTERNAL:
+            for ext in init.external_data:
+                if ext.key == "location" and ext.value:
+                    seen.add(ext.value)
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.HasField("t") and attr.t.data_location == onnx.TensorProto.EXTERNAL:
+                for ext in attr.t.external_data:
+                    if ext.key == "location" and ext.value:
+                        seen.add(ext.value)
+            for t in attr.tensors:
+                if t.data_location == onnx.TensorProto.EXTERNAL:
+                    for ext in t.external_data:
+                        if ext.key == "location" and ext.value:
+                            seen.add(ext.value)
+            if attr.HasField("g"):
+                _collect_external_locations(attr.g, seen)
+            for sub_g in attr.graphs:
+                _collect_external_locations(sub_g, seen)
+
+
 def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
     """Explicit adapter for external ONNX AV repos (requires ``huggingface_hub``)."""
+    from pathlib import PurePosixPath
     import onnx
 
     repo = entry["repo"]
@@ -1098,12 +1143,28 @@ def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
     if not onnx_files:
         raise RuntimeError(f"No .onnx file found in Hugging Face repo {repo!r} for {entry['key']!r}")
     key_stem = entry["key"].lower()
-    chosen = next(
-        (f for f in onnx_files if key_stem in Path(f).stem.lower()),
-        onnx_files[0],
-    )
-    local_path = hf_hub_download(repo_id=repo, filename=chosen)
-    return onnx.load(local_path, load_external_data=True), ()
+    matched = [f for f in onnx_files if key_stem in Path(f).stem.lower()]
+    if matched:
+        chosen = matched[0]
+    elif len(onnx_files) == 1:
+        chosen = onnx_files[0]
+    else:
+        raise RuntimeError(
+            f"Multiple .onnx files found in {repo!r} for {entry['key']!r} with no stem match: "
+            f"{onnx_files}"
+        )
+    with tempfile.TemporaryDirectory(prefix="markat_hf_onnx_") as tmp_dir:
+        local_path = hf_hub_download(repo_id=repo, filename=chosen, local_dir=tmp_dir)
+        meta_proto = onnx.load(local_path, load_external_data=False)
+        ext_locs: set[str] = set()
+        _collect_external_locations(meta_proto.graph, ext_locs)
+        chosen_parent = PurePosixPath(chosen).parent
+        for rel_loc in sorted(ext_locs):
+            sidecar_repo_path = (
+                rel_loc if str(chosen_parent) == "." else str(chosen_parent / rel_loc)
+            )
+            hf_hub_download(repo_id=repo, filename=sidecar_repo_path, local_dir=tmp_dir)
+        return onnx.load(local_path, load_external_data=True), ()
 
 
 def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
@@ -1273,16 +1334,9 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 for name, t in zip(graph_inputs, inputs)
             }
         else:
-            rng = np.random.default_rng(42)
-            feed = {}
-            for vi in base_onnx.graph.input:
-                if vi.name in init_names:
-                    continue
-                dims = [
-                    int(d.dim_value) if d.HasField("dim_value") and d.dim_value > 0 else 1
-                    for d in vi.type.tensor_type.shape.dim
-                ]
-                feed[vi.name] = rng.standard_normal(size=dims).astype(np.float32)
+            from markat.resolve.pipeline import synthesize_ponnx_input_feed
+
+            feed = synthesize_ponnx_input_feed(base_onnx, seed=42)
         np.savez(out_dir / f"{entry['key']}_feed.npz", **feed)
         print(f"exported {entry['key']} -> {ponnx_path}")
     return 0
@@ -1361,6 +1415,19 @@ def _save_or_bytes_source(model: Any, tmp_dir: Path, stem: str) -> tuple[str | b
     return raw, len(raw)
 
 
+def _unwrap_oracle(oracle: Any) -> Any:
+    """Unwrap caching wrappers (e.g. ``CachedRuntimeOracle``) to reach the live oracle."""
+    cur = oracle
+    for _ in range(4):
+        nxt = getattr(cur, "oracle", None)
+        if nxt is None:
+            nxt = getattr(cur, "_oracle", None)
+        if nxt is None:
+            break
+        cur = nxt
+    return cur
+
+
 def _paired_interleaved_p50(
     oracle: Any,
     base_src: Any,
@@ -1372,23 +1439,39 @@ def _paired_interleaved_p50(
     timed_iters: int = 5,
 ) -> tuple[float, float]:
     """Run paired interleaved ``(base, resolved)`` timing returning ``(base_p50, win_p50)``."""
+    live_oracle = _unwrap_oracle(oracle)
     base_samples: list[float] = []
     win_samples: list[float] = []
     for idx in range(max(1, pairs)):
-        w = warmup_iters if idx == 0 else 0
         if idx % 2 == 0:
-            bs = oracle.benchmark(
-                base_src, feed, warmup_iters=w, timed_iters=timed_iters, enable_profiling=False
+            bs = live_oracle.benchmark(
+                base_src,
+                feed,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
+                enable_profiling=False,
             )
-            ws = oracle.benchmark(
-                win_src, feed, warmup_iters=w, timed_iters=timed_iters, enable_profiling=False
+            ws = live_oracle.benchmark(
+                win_src,
+                feed,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
+                enable_profiling=False,
             )
         else:
-            ws = oracle.benchmark(
-                win_src, feed, warmup_iters=w, timed_iters=timed_iters, enable_profiling=False
+            ws = live_oracle.benchmark(
+                win_src,
+                feed,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
+                enable_profiling=False,
             )
-            bs = oracle.benchmark(
-                base_src, feed, warmup_iters=w, timed_iters=timed_iters, enable_profiling=False
+            bs = live_oracle.benchmark(
+                base_src,
+                feed,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
+                enable_profiling=False,
             )
         base_samples.extend(bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),))
         win_samples.extend(ws.samples_ms if ws.samples_ms else (float(ws.p50_ms),))
@@ -1471,17 +1554,45 @@ def _cmd_local(args: argparse.Namespace) -> int:
                     got_outputs = oracle.run_outputs(win_src, feed)
                 else:
                     primary_provider = oracle.providers[0]
+                    expected_ep = EXACT_NATIVE_EPS[backend]
+                    sess_opts = ort.SessionOptions()
+                    sess_opts.enable_profiling = True
+                    sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")
+                    if backend != "cpu" and hasattr(sess_opts, "add_session_config_entry"):
+                        sess_opts.add_session_config_entry(
+                            "session.disable_cpu_ep_fallback", "1"
+                        )
                     win_sess = ort.InferenceSession(
                         win_src,
+                        sess_options=sess_opts,
                         providers=[primary_provider],
                     )
-                    eps_active = list(win_sess.get_providers())
+                    eps_active = [str(p) for p in win_sess.get_providers()]
                     if not _ep_matches_backend(backend, eps_active):
                         raise RuntimeError(
-                            f"{key}@{backend}: requested native EP not active or hybrid CPU EP "
-                            f"detected; got providers={eps_active}"
+                            f"{key}@{backend}: requested native EP not active first; "
+                            f"got providers={eps_active}"
                         )
                     got_outputs = win_sess.run(None, feed)
+                    profile_path = win_sess.end_profiling()
+                    events = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+                    node_events = [
+                        ev
+                        for ev in events
+                        if isinstance(ev, dict) and ev.get("cat") == "Node"
+                    ]
+                    if not node_events:
+                        raise RuntimeError(
+                            f"{key}@{backend}: no node execution events recorded for {expected_ep!r}"
+                        )
+                    executed_providers = {
+                        str(ev.get("args", {}).get("provider", "")) for ev in node_events
+                    }
+                    if executed_providers != {expected_ep}:
+                        raise RuntimeError(
+                            f"{key}@{backend}: EP fallback or mismatch on {expected_ep!r}: "
+                            f"executed on {sorted(executed_providers)!r}"
+                        )
                 sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
                 base_p50_ms, win_p50_ms = _paired_interleaved_p50(
                     oracle, base_src, win_src, feed

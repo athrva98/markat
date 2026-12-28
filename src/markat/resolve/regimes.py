@@ -28,7 +28,7 @@ from markat.benchmark.oracle import RuntimeOracle, create_oracle
 from markat.ponnx.external_data import DISK_BACKED_WEIGHT_THRESHOLD_BYTES
 from markat.ponnx.schema import validate_ponnx
 from markat.resolve.cache import CachedRuntimeOracle, HardwareFingerprint, TimingCache, canonical_ep_name
-from markat.resolve.pipeline import resolve_ponnx
+from markat.resolve.pipeline import _validate_caller_oracle_ep, resolve_ponnx
 from markat.resolve.trt import DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP
 
 _ONNX_ELEM_TO_NP: dict[int, np.dtype[Any]] = {
@@ -512,6 +512,9 @@ def resolve_regimes(
     base_model = _load_validated_ponnx(ponnx_model, base_dir=base_dir)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    canonical_ep = canonical_ep_name(backend)
+    if oracle is not None:
+        _validate_caller_oracle_ep(oracle, canonical_ep)
     raw_oracle: RuntimeOracle = (
         oracle
         if oracle is not None
@@ -525,7 +528,7 @@ def resolve_regimes(
         )
     )
     shared_cache = TimingCache(cache_dir=cache_dir)
-    hw_fp = HardwareFingerprint.detect(ep_name=canonical_ep_name(backend))
+    hw_fp = HardwareFingerprint.detect(ep_name=canonical_ep)
     active_oracle: RuntimeOracle = (
         raw_oracle
         if isinstance(raw_oracle, CachedRuntimeOracle)

@@ -475,20 +475,48 @@ def _clone_session_options(src: ort.SessionOptions | None) -> ort.SessionOptions
     return cloned
 
 
+def _collect_external_data_files_from_tensor(
+    tensor: onnx.TensorProto,
+    base_dir: Path,
+    seen: set[str],
+    files: list[str],
+) -> None:
+    if tensor.data_location != onnx.TensorProto.EXTERNAL:
+        return
+    for entry in tensor.external_data:
+        if entry.key == "location" and entry.value:
+            candidate = str((base_dir / entry.value).resolve())
+            if candidate not in seen:
+                seen.add(candidate)
+                files.append(candidate)
+
+
+def _collect_external_data_files_from_graph(
+    graph: onnx.GraphProto,
+    base_dir: Path,
+    seen: set[str],
+    files: list[str],
+) -> None:
+    for init in graph.initializer:
+        _collect_external_data_files_from_tensor(init, base_dir, seen, files)
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.HasField("t"):
+                _collect_external_data_files_from_tensor(attr.t, base_dir, seen, files)
+            for tensor in attr.tensors:
+                _collect_external_data_files_from_tensor(tensor, base_dir, seen, files)
+            if attr.HasField("g"):
+                _collect_external_data_files_from_graph(attr.g, base_dir, seen, files)
+            for sub_g in attr.graphs:
+                _collect_external_data_files_from_graph(sub_g, base_dir, seen, files)
+
+
 def _collect_external_data_files(model_path: Path) -> list[str]:
     """Return resolved external-data sidecar file paths referenced by *model_path*."""
     proto = onnx.load(str(model_path), load_external_data=False)
     seen: set[str] = set()
     files: list[str] = []
-    for init in proto.graph.initializer:
-        if init.data_location != onnx.TensorProto.EXTERNAL:
-            continue
-        for entry in init.external_data:
-            if entry.key == "location" and entry.value:
-                candidate = str((model_path.parent / entry.value).resolve())
-                if candidate not in seen:
-                    seen.add(candidate)
-                    files.append(candidate)
+    _collect_external_data_files_from_graph(proto.graph, model_path.parent, seen, files)
     return files
 
 
@@ -624,11 +652,11 @@ class OrtEpOracle:
                 providers=session_providers,
             )
             if self.require_provider:
-                active_providers = list(session.get_providers())
-                if primary_ep not in active_providers:
+                active_providers = [str(p) for p in session.get_providers()]
+                if not active_providers or active_providers[0] != primary_ep:
                     raise RuntimeError(
                         f"Requested primary ONNX Runtime execution provider {primary_ep!r} "
-                        f"is not active in the created InferenceSession "
+                        f"is not active first in the created InferenceSession "
                         f"(active: {active_providers}, requested: {session_providers})."
                     )
             feeds = _build_feeds(session, input_feed)
@@ -1333,6 +1361,8 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             "Pad",
             "Expand",
             "Concat",
+            "Split",
+            "Gather",
             "Add",
             "Sub",
             "Mul",
@@ -1376,7 +1406,10 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             eps_counter += 1
             x_dt = tensor_dtypes.get(x_in, onnx.TensorProto.FLOAT)
             if x_dt == onnx.TensorProto.FLOAT16:
-                eps_tensor = onnx.numpy_helper.from_array(np.array(eps, dtype=np.float16), name=eps_name)
+                fp16_eps = np.float16(eps)
+                if eps > 0.0 and float(fp16_eps) == 0.0:
+                    fp16_eps = np.nextafter(np.float16(0.0), np.float16(1.0))
+                eps_tensor = onnx.numpy_helper.from_array(np.array(fp16_eps, dtype=np.float16), name=eps_name)
             elif x_dt == onnx.TensorProto.DOUBLE:
                 eps_tensor = onnx.numpy_helper.from_array(np.array(eps, dtype=np.float64), name=eps_name)
             elif x_dt == onnx.TensorProto.BFLOAT16:
@@ -1566,6 +1599,18 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                 tensor_dtypes[node.output[0]] = onnx.TensorProto.BOOL
             elif node.op_type in _INT64_OUT_OPS and node.output:
                 tensor_dtypes[node.output[0]] = onnx.TensorProto.INT64
+            elif node.op_type == "Where" and node.output:
+                for inp in node.input[1:3]:
+                    in_dt = tensor_dtypes.get(inp)
+                    if in_dt is not None:
+                        tensor_dtypes[node.output[0]] = in_dt
+                        break
+            elif node.op_type == "Split" and node.input and node.output:
+                in_dt = tensor_dtypes.get(node.input[0])
+                if in_dt is not None:
+                    for out_name in node.output:
+                        if out_name and out_name not in tensor_dtypes:
+                            tensor_dtypes[out_name] = in_dt
             elif node.op_type in _SAME_DTYPE_OPS and node.input and node.output:
                 in_dt = tensor_dtypes.get(node.input[0])
                 if in_dt is not None and node.output[0] not in tensor_dtypes:
@@ -1761,12 +1806,21 @@ class JaxXlaOracle:
             (tuple(int(d) for d in getattr(a, "shape", ())), str(getattr(a, "dtype", "")))
             for a in jax_args
         )
+        model_digest: str | None
         try:
             model_digest = hashlib.sha256(
                 model_proto.SerializeToString(deterministic=True)
             ).hexdigest()
         except Exception:
-            model_digest = str(id(model_proto))
+            try:
+                from markat.resolve.cache import _stream_model_hash
+
+                model_digest = _stream_model_hash(model_proto)
+            except Exception:
+                model_digest = None
+        if model_digest is None:
+            forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
+            return jax_mod.jit(forward_fn)
         cache_key = (model_digest, sig_shapes, str(device), conv_name)
         cached = self._compiled_cache.get(cache_key)
         if cached is not None:
@@ -1811,7 +1865,8 @@ class JaxXlaOracle:
             elif hasattr(cfg_obj, "values") and isinstance(cfg_obj.values, dict) and cfg_key in cfg_obj.values:
                 had_prev = True
                 prev_val = cfg_obj.values[cfg_key]
-            cfg_obj.update(cfg_key, False)
+            if had_prev:
+                cfg_obj.update(cfg_key, False)
         try:
             lowered_proto = _lower_unsupported_ops_for_jaxort(model_proto)
             jax_fn, model_params = call_onnx_model(lowered_proto, jax_args)

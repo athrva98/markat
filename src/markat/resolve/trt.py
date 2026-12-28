@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import json
+import math
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -100,8 +101,20 @@ def build_trt_provider_options(
     return options
 
 
+def _graph_has_trt_unsupported_op(graph: Any) -> bool:
+    for node in graph.node:
+        if node.op_type in _TRT_UNSUPPORTED_OR_FALLBACK_OPS:
+            return True
+        for attr in node.attribute:
+            if attr.HasField("g") and _graph_has_trt_unsupported_op(attr.g):
+                return True
+            if attr.graphs and any(_graph_has_trt_unsupported_op(g) for g in attr.graphs):
+                return True
+    return False
+
+
 def _has_trt_unsupported_op(model: ModelProto) -> bool:
-    return any(node.op_type in _TRT_UNSUPPORTED_OR_FALLBACK_OPS for node in model.graph.node)
+    return _graph_has_trt_unsupported_op(model.graph)
 
 
 def score_trt_candidate(
@@ -220,7 +233,7 @@ def prune_trt_candidates(
         for idx, cand_model in enumerate(cand_models):
             raw_prior = group_priors.get(idx)
             prior_val = float(raw_prior) if raw_prior is not None else float("inf")
-            has_valid_prior = prior_val > 0.0 and prior_val != float("inf")
+            has_valid_prior = math.isfinite(prior_val) and prior_val > 0.0
             s_score = score_trt_candidate(cand_model)
             group_scores[idx] = s_score
             rank_keys[idx] = (
@@ -248,16 +261,18 @@ def prune_trt_candidates(
                     cand_models[0], group_meta[0] if len(group_meta) > 0 else None
                 )
             }
-            # First pass: keep the best candidate from each explicitly tagged precision family.
+            # First pass: keep the best candidate from each precision family.
             for idx in ranked:
                 if len(kept) >= max_candidates_per_group:
                     break
                 if idx == 0:
                     continue
-                raw_prec = group_meta[idx].get("precision") if idx < len(group_meta) else None
-                if isinstance(raw_prec, str) and raw_prec and raw_prec not in seen_precs:
+                cand_prec = _candidate_precision_tag(
+                    cand_models[idx], group_meta[idx] if idx < len(group_meta) else None
+                )
+                if cand_prec not in seen_precs:
                     kept.append(idx)
-                    seen_precs.add(raw_prec)
+                    seen_precs.add(cand_prec)
         # Second pass: fill remaining slots by rank order.
         for idx in ranked:
             if len(kept) >= max_candidates_per_group:

@@ -50,6 +50,7 @@ _EP_CANONICAL_NAMES: dict[str, str] = {
 _ELEM_TYPE_NAMES: dict[int, str] = {
     TensorProto.FLOAT: "float32",
     TensorProto.FLOAT16: "float16",
+    TensorProto.BFLOAT16: "bfloat16",
     TensorProto.DOUBLE: "float64",
     TensorProto.INT8: "int8",
     TensorProto.UINT8: "uint8",
@@ -128,6 +129,8 @@ def _stream_model_hash(model: ModelProto, *, base_dir: Path | None = None) -> st
     hasher.update(f"ir:{model.ir_version}".encode("utf-8"))
     for opset in model.opset_import:
         hasher.update(f"opset:{opset.domain}:{opset.version}".encode("utf-8"))
+    for prop in model.metadata_props:
+        hasher.update(f"meta:{prop.key}:{prop.value}".encode("utf-8"))
     graph = model.graph
     for vi in graph.input:
         hasher.update(b"in:")
@@ -150,6 +153,12 @@ def _stream_model_hash(model: ModelProto, *, base_dir: Path | None = None) -> st
             continue
         else:
             hasher.update(init.SerializeToString(deterministic=True))
+    for sp_init in graph.sparse_initializer:
+        hasher.update(b"sp_init:")
+        hasher.update(sp_init.SerializeToString(deterministic=True))
+    for fn in model.functions:
+        hasher.update(b"fn:")
+        hasher.update(fn.SerializeToString(deterministic=True))
     return hasher.hexdigest()
 
 
@@ -274,12 +283,42 @@ def _detect_tpu_device_name() -> str:
 
 
 def _extract_provider_options_from_oracle(oracle: RuntimeOracle) -> tuple[tuple[str, str], ...]:
-    providers = getattr(oracle, "providers", None)
+    target: Any = oracle
+    for _ in range(4):
+        nxt = getattr(target, "oracle", None)
+        if nxt is None:
+            nxt = getattr(target, "_oracle", None)
+        if nxt is None:
+            break
+        target = nxt
+
+    providers = getattr(target, "providers", None)
     if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
         first = providers[0]
         if isinstance(first, tuple) and len(first) == 2 and isinstance(first[1], Mapping):
             return _normalize_provider_options(first[1])
-    opts = getattr(oracle, "provider_options", None)
+
+    from markat.benchmark.oracle import JaxXlaOracle, RemoteHilOracle, TrtexecOracle
+
+    if isinstance(target, TrtexecOracle):
+        return _normalize_provider_options(
+            {
+                "extra_args": json.dumps(list(target.extra_args)),
+                "timing_cache_file": str(target.timing_cache_file or ""),
+                "trtexec_bin": str(target.trtexec_bin),
+            }
+        )
+    if isinstance(target, JaxXlaOracle):
+        return _normalize_provider_options(
+            {
+                "backend": str(target.backend or ""),
+                "converter": str(target.converter),
+            }
+        )
+    if isinstance(target, RemoteHilOracle):
+        return _normalize_provider_options({"target": str(target.target)})
+
+    opts = getattr(target, "provider_options", None)
     if isinstance(opts, Mapping):
         return _normalize_provider_options(opts)
     return ()
@@ -673,13 +712,14 @@ class TimingCache:
         *,
         ep_name: str | None = None,
         ep_version: str | None = None,
+        provider_options: Any | None = None,
         base_weights: Mapping[str, Any] | None = None,
         candidates_by_group: Mapping[str, Sequence[ModelProto]] | None = None,
     ) -> WarmStartPriors:
         """Transfer candidate latency priors from cached runs onto *ponnx_model*.
 
         Matches each choice-group candidate in *ponnx_model* against cached
-        measurements on the same hardware/EP strictly by exact
+        measurements on the same hardware/EP/provider_options strictly by exact
         ``(subgraph_hash, input_shapes)`` equality.
         """
         if isinstance(fingerprint, HardwareFingerprint):
@@ -691,11 +731,18 @@ class TimingCache:
             target_ep = ep_name
             target_ep_ver = ep_version
 
+        target_opts = (
+            _normalize_provider_options(provider_options)
+            if provider_options is not None
+            else None
+        )
+
         def _hw_matches(rec: _CacheRecord) -> bool:
             return (
                 rec.key.device_fingerprint == dev_fp
                 and (target_ep is None or rec.key.ep_name == target_ep)
                 and (target_ep_ver is None or rec.key.ep_version == target_ep_ver)
+                and (target_opts is None or rec.key.provider_options == target_opts)
             )
 
         matching_records = [rec for rec in self._records.values() if _hw_matches(rec)]
@@ -757,6 +804,8 @@ def _predict_candidate_latency(
         return None
     cand_hash = canonical_model_hash(cand_model)
     cand_shapes = extract_input_shapes(cand_model, None)
+    if not cand_shapes:
+        return None
     if by_subgraph_hash is not None:
         hash_bucket = by_subgraph_hash.get(cand_hash)
         if not hash_bucket:
@@ -765,14 +814,14 @@ def _predict_candidate_latency(
             rec.stats.p50_ms
             for rec in hash_bucket.values()
             if (hw_filter is None or hw_filter(rec))
-            and (not cand_shapes or rec.key.input_shapes == cand_shapes)
+            and rec.key.input_shapes == cand_shapes
         ]
     else:
         exact_matches = [
             rec.stats.p50_ms
             for rec in records
             if rec.key.subgraph_hash == cand_hash
-            and (not cand_shapes or rec.key.input_shapes == cand_shapes)
+            and rec.key.input_shapes == cand_shapes
         ]
     if exact_matches:
         return float(np.median(exact_matches))

@@ -84,6 +84,8 @@ def _make_ponnx_model(
 class _DeterministicCountingOracle:
     """Deterministic runtime oracle that counts benchmark calls."""
 
+    ep_name = "CPUExecutionProvider"
+
     def __init__(self, latency_by_op: dict[str, float] | None = None) -> None:
         self.latency_by_op = latency_by_op or {
             "Relu": 1.0,
@@ -291,10 +293,19 @@ def test_cross_model_warm_start_prior_transfer(tmp_path: Path) -> None:
         candidate_ops=[["Sigmoid"], ["Tanh"], ["Relu"]],
         shape=[1, 4],
     )
+    # Reordered candidate graphs have different internal node names (c0_0_Sigmoid vs
+    # c1_0_Sigmoid), so strict canonical_model_hash matching yields 0 matches.
     exact_priors = cache.warm_start_priors(model_exact, fp_cpu)
-    assert exact_priors.total_matched == 0 or exact_priors.rankings["grp_exact"][0] in (0, 1, 2)
-    stage1_from_priors = exact_priors.to_stage1_result()
-    assert "grp_exact" in stage1_from_priors.winner_choices
+    assert exact_priors.total_matched == 0
+    assert exact_priors.rankings["grp_exact"] == [0, 1, 2]
+
+    # Exact same candidate subgraphs match all 3 cached entries and preserve the
+    # cached latency ranking (Relu=1.0 < Tanh=3.0 < Sigmoid=8.0).
+    match_priors = cache.warm_start_priors(model_a, fp_cpu)
+    assert match_priors.total_matched == 3
+    assert match_priors.rankings["grp_a"] == [0, 2, 1]
+    stage1_from_priors = match_priors.to_stage1_result()
+    assert stage1_from_priors.winner_choices["grp_a"] == 0
 
     # Different hardware fingerprint must not receive CPU priors.
     cuda_priors = cache.warm_start_priors(model_b, fp_cuda)
@@ -342,7 +353,9 @@ def test_resolve_ponnx_and_replay_lock_determinism(tmp_path: Path) -> None:
     assert out_lock.is_file()
     onnx.checker.check_model(onnx.load(str(out_onnx)))
 
-    # Second run with same cache_dir must hit cache and produce zero new oracle calls.
+    # Second run with same cache_dir hits cache for every Stage-1/Stage-2 evaluation
+    # (cache_misses == 0); the 6 live calls are the 3 fresh interleaved acceptance pairs
+    # inside Stage-2's monotonicity floor check (U2R2-F-001 unwraps CachedRuntimeOracle).
     oracle_second = _DeterministicCountingOracle({"Relu": 1.0, "Tanh": 3.0, "Sigmoid": 6.0})
     res2 = resolve_ponnx(
         ponnx_path,
@@ -351,7 +364,7 @@ def test_resolve_ponnx_and_replay_lock_determinism(tmp_path: Path) -> None:
         oracle=oracle_second,
         cache_dir=cache_dir,
     )
-    assert oracle_second.calls == 0
+    assert oracle_second.calls == 6
     assert res2.cache_hits > 0
     assert res2.cache_misses == 0
     assert res2.lockfile.choices == res1.lockfile.choices

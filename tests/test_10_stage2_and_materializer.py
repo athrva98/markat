@@ -71,7 +71,7 @@ def _make_two_cand_ponnx() -> onnx.ModelProto:
     return model
 
 
-def test_run_ort_outputs_falls_back_to_cpu_when_custom_provider_fails(monkeypatch) -> None:
+def test_run_ort_outputs_fails_closed_without_cpu_fallback(monkeypatch) -> None:
     model = helper.make_model(
         helper.make_graph(
             [helper.make_node("Identity", ["x"], ["y"])],
@@ -108,6 +108,8 @@ def test_resolve_whole_graph_fails_closed_when_candidate_unverifiable(monkeypatc
     )
 
     class _FasterBadOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(self, model: onnx.ModelProto, input_feed: object, *, enable_profiling: bool = False) -> LatencyStats:
             is_bad = any(n.op_type == "Div" for n in model.graph.node)
             return _stats(1.0 if is_bad else 10.0)

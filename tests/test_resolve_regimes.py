@@ -81,6 +81,8 @@ def _make_dynamic_ponnx_model(
 class _ShapeAwareOracle:
     """Oracle whose fastest op depends on the sequence length in input_feed."""
 
+    ep_name = "CPUExecutionProvider"
+
     def __init__(self) -> None:
         self.recorded_shapes: list[tuple[int, ...]] = []
 

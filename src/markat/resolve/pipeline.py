@@ -115,28 +115,49 @@ def synthesize_ponnx_input_feed(
             feed[vi.name] = rng.standard_normal(size=dims).astype(dtype)
         elif dtype == np.dtype(np.bool_):
             feed[vi.name] = rng.integers(0, 2, size=dims) == 1
-        elif np.issubdtype(dtype, np.unsignedinteger):
-            feed[vi.name] = rng.integers(1, 4, size=dims, dtype=dtype)
         else:
             feed[vi.name] = rng.integers(1, 4, size=dims, dtype=dtype)
     return feed
 
 
+def _declare_oracle_ep(oracle: Any) -> str | None:
+    raw_ep = getattr(oracle, "ep_name", None)
+    if isinstance(raw_ep, str) and raw_ep.strip():
+        return canonical_ep_name(raw_ep)
+    providers = getattr(oracle, "providers", None)
+    if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
+        first = providers[0]
+        name = first[0] if isinstance(first, (tuple, list)) and first else first
+        return canonical_ep_name(str(name))
+    return None
+
+
 def _validate_caller_oracle_ep(oracle: Any, canonical_ep: str) -> None:
-    """Validate that a caller-provided oracle's declared EP matches *canonical_ep*."""
-    declared_ep: str | None = None
-    if isinstance(oracle, CachedRuntimeOracle):
-        declared_ep = canonical_ep_name(oracle.fingerprint.ep_name)
-    else:
-        raw_ep = getattr(oracle, "ep_name", None)
-        if isinstance(raw_ep, str) and raw_ep.strip():
-            declared_ep = canonical_ep_name(raw_ep)
-        else:
-            providers = getattr(oracle, "providers", None)
-            if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
-                first = providers[0]
-                name = first[0] if isinstance(first, (tuple, list)) and first else first
-                declared_ep = canonical_ep_name(str(name))
+    """Validate that a caller-provided oracle (and any wrapped inner oracle) matches *canonical_ep*."""
+    cur: Any = oracle
+    for _ in range(4):
+        if isinstance(cur, CachedRuntimeOracle):
+            fp_ep = canonical_ep_name(cur.fingerprint.ep_name)
+            if fp_ep != canonical_ep:
+                raise ValueError(
+                    f"Caller-provided CachedRuntimeOracle fingerprint targets EP {fp_ep!r}, "
+                    f"which does not match requested backend EP {canonical_ep!r}"
+                )
+            cur = cur.oracle
+            continue
+        inner = getattr(cur, "oracle", None)
+        if inner is None:
+            inner = getattr(cur, "_oracle", None)
+        if inner is None:
+            break
+        declared = _declare_oracle_ep(cur)
+        if declared is not None and declared != canonical_ep:
+            raise ValueError(
+                f"Caller-provided oracle targets EP {declared!r}, which does not match "
+                f"requested backend EP {canonical_ep!r}"
+            )
+        cur = inner
+    declared_ep = _declare_oracle_ep(cur)
     if declared_ep is not None and declared_ep != canonical_ep:
         raise ValueError(
             f"Caller-provided oracle targets EP {declared_ep!r}, which does not match "
@@ -145,13 +166,72 @@ def _validate_caller_oracle_ep(oracle: Any, canonical_ep: str) -> None:
 
 
 def _extract_provider_options(oracle: Any) -> dict[str, Any] | None:
-    target = oracle.oracle if isinstance(oracle, CachedRuntimeOracle) else oracle
+    target = oracle
+    for _ in range(4):
+        if isinstance(target, CachedRuntimeOracle):
+            target = target.oracle
+            continue
+        nxt = getattr(target, "oracle", None)
+        if nxt is None:
+            nxt = getattr(target, "_oracle", None)
+        if nxt is None:
+            break
+        target = nxt
     providers = getattr(target, "providers", None)
     if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
         first = providers[0]
         if isinstance(first, tuple) and len(first) == 2 and isinstance(first[1], Mapping):
             return dict(first[1])
+    opts = getattr(target, "provider_options", None)
+    if isinstance(opts, Mapping):
+        return dict(opts)
     return None
+
+
+def _filter_priors_to_allowed(
+    priors: WarmStartPriors,
+    allowed_candidates_by_group: Mapping[str, Sequence[int]] | None,
+) -> tuple[WarmStartPriors, bool]:
+    """Filter ``priors`` rankings/latencies against ``allowed_candidates_by_group``."""
+    if allowed_candidates_by_group is None:
+        all_ok = bool(
+            priors.matched_groups
+            and all(count > 0 for count in priors.matched_groups.values())
+        )
+        return priors, all_ok
+
+    filt_rankings: dict[str, list[int]] = {}
+    filt_preds: dict[str, dict[int, float]] = {}
+    filt_matched: dict[str, int] = {}
+    total_matched = 0
+    for gid, ranking in priors.rankings.items():
+        allowed = (
+            set(allowed_candidates_by_group[gid])
+            if gid in allowed_candidates_by_group
+            else set(ranking)
+        )
+        kept_rank = [idx for idx in ranking if idx in allowed]
+        if not kept_rank and allowed:
+            kept_rank = sorted(allowed)
+        preds = {
+            idx: val
+            for idx, val in priors.predicted_latency_ms.get(gid, {}).items()
+            if idx in allowed
+        }
+        matched = sum(1 for val in preds.values() if np.isfinite(val))
+        filt_rankings[gid] = kept_rank
+        filt_preds[gid] = preds
+        filt_matched[gid] = matched
+        total_matched += matched
+
+    filtered = WarmStartPriors(
+        rankings=filt_rankings,
+        predicted_latency_ms=filt_preds,
+        matched_groups=filt_matched,
+        total_matched=total_matched,
+    )
+    all_ok = bool(filt_matched and all(count > 0 for count in filt_matched.values()))
+    return filtered, all_ok
 
 
 def _load_validated_ponnx(
@@ -213,10 +293,38 @@ def _apply_legality_and_trt_filters(
                 g_meta[i] if i < len(g_meta) else {} for i in legal_idxs
             ]
 
+        remapped_prior_lats: dict[str, dict[int, float]] = {}
+        remapped_prior_rankings: dict[str, list[int]] = {}
+        remapped_matched: dict[str, int] = {}
+        remapped_total = 0
+        for gid, legal_idxs in legal_orig_idxs_by_group.items():
+            orig_lats = priors.predicted_latency_ms.get(gid, {})
+            local_lats = {
+                loc: orig_lats.get(orig_idx, float("inf"))
+                for loc, orig_idx in enumerate(legal_idxs)
+            }
+            orig_to_local = {orig_idx: loc for loc, orig_idx in enumerate(legal_idxs)}
+            local_rank = [
+                orig_to_local[orig_idx]
+                for orig_idx in priors.rankings.get(gid, [])
+                if orig_idx in orig_to_local
+            ]
+            local_matched = sum(1 for val in local_lats.values() if np.isfinite(val))
+            remapped_prior_lats[gid] = local_lats
+            remapped_prior_rankings[gid] = local_rank
+            remapped_matched[gid] = local_matched
+            remapped_total += local_matched
+        remapped_priors = WarmStartPriors(
+            rankings=remapped_prior_rankings,
+            predicted_latency_ms=remapped_prior_lats,
+            matched_groups=remapped_matched,
+            total_matched=remapped_total,
+        )
+
         trt_local_allowed, trt_local_scores = prune_trt_candidates(
             legal_models_by_group,
             max_candidates_per_group=trt_max_candidates_per_group,
-            warm_start_priors=priors,
+            warm_start_priors=remapped_priors,
             candidate_meta_by_group=legal_meta_by_group,
         )
         mapped_allowed: dict[str, list[int]] = {}
@@ -340,7 +448,11 @@ def resolve_ponnx(
         active_profile = resolve_profile(target_profile)
     else:
         active_profile = TargetBackendProfile.for_backend(canonical_ep)
-    stage2_timed_iters = int(timed_iters) if timed_iters is not None else int(max_iters)
+    if timed_iters is not None and (
+        isinstance(timed_iters, bool) or not isinstance(timed_iters, int) or timed_iters < 1
+    ):
+        raise ValueError(f"timed_iters must be an integer >= 1, got {timed_iters!r}")
+    stage2_timed_iters = timed_iters if timed_iters is not None else int(max_iters)
     if stage2_timed_iters < 1:
         raise ValueError(f"timed_iters must be an integer >= 1, got {stage2_timed_iters!r}")
     hw_fp = (
@@ -410,6 +522,7 @@ def resolve_ponnx(
                     hw_fp,
                     base_weights=base_weights,
                     candidates_by_group=candidates_by_group,
+                    provider_options=provider_options,
                 )
                 (
                     allowed_candidates_by_group,
@@ -433,12 +546,11 @@ def resolve_ponnx(
                 # Drop extracted candidate graphs once filtering/priors finish so
                 # Stage-1 streams one group at a time in low-RAM disk-backed mode.
                 del candidates_by_group
-                all_groups_matched = bool(
-                    priors.matched_groups
-                    and all(count > 0 for count in priors.matched_groups.values())
+                allowed_priors, all_groups_matched = _filter_priors_to_allowed(
+                    priors, allowed_candidates_by_group
                 )
                 if skip_stage1_with_priors and all_groups_matched:
-                    stage1_result = priors.to_stage1_result()
+                    stage1_result = allowed_priors.to_stage1_result()
                 else:
                     outer_input_names = {vi.name for vi in working_model.graph.input}
                     stage1_feed = (
@@ -487,6 +599,7 @@ def resolve_ponnx(
                     external_data_threshold_bytes=EXTERNAL_DATA_THRESHOLD_BYTES,
                     warmup_iters=warmup_iters,
                     timed_iters=stage2_timed_iters,
+                    seed=seed,
                 )
         else:
             candidates_by_group = extract_choice_group_candidates(model, base_weights)
@@ -495,6 +608,7 @@ def resolve_ponnx(
                 hw_fp,
                 base_weights=base_weights,
                 candidates_by_group=candidates_by_group,
+                provider_options=provider_options,
             )
 
             (
@@ -517,12 +631,11 @@ def resolve_ponnx(
                 priors=priors,
             )
 
-            all_groups_matched = bool(
-                priors.matched_groups
-                and all(count > 0 for count in priors.matched_groups.values())
+            allowed_priors, all_groups_matched = _filter_priors_to_allowed(
+                priors, allowed_candidates_by_group
             )
             if skip_stage1_with_priors and all_groups_matched:
-                stage1_result = priors.to_stage1_result()
+                stage1_result = allowed_priors.to_stage1_result()
             else:
                 outer_input_names = {vi.name for vi in model.graph.input}
                 stage1_feed = (
@@ -563,6 +676,7 @@ def resolve_ponnx(
                 allowed_candidates_by_group=allowed_candidates_by_group,
                 warmup_iters=warmup_iters,
                 timed_iters=stage2_timed_iters,
+                seed=seed,
             )
 
         lock_metadata: dict[str, Any] = {

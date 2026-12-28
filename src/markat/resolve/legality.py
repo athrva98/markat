@@ -9,10 +9,10 @@ from collections.abc import Mapping, Sequence
 import json
 from typing import Any
 
-from onnx import ModelProto, TensorProto
+from onnx import ModelProto, TensorProto, numpy_helper
 import torch
 
-from markat.backends.probe import probe_ep_capabilities
+from markat.backends.probe import EpProbeResult, probe_ep_capabilities
 from markat.backends.profiles import TargetBackendProfile, resolve_profile
 from markat.config import QuantScheme
 from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
@@ -279,12 +279,67 @@ def _check_graph_nodes_legality(
     return None
 
 
+def _graph_has_per_channel_qdq(graph: Any) -> bool:
+    inits = {init.name: init for init in graph.initializer if init.name}
+    for node in graph.node:
+        if node.op_type in _QDQ_OPS:
+            if any(attr.name == "axis" for attr in node.attribute):
+                return True
+            if len(node.input) >= 2 and node.input[1] in inits:
+                s_init = inits[node.input[1]]
+                dims = list(s_init.dims)
+                if len(dims) == 1 and dims[0] > 1:
+                    return True
+        for attr in node.attribute:
+            if attr.HasField("g") and _graph_has_per_channel_qdq(attr.g):
+                return True
+            if attr.graphs and any(_graph_has_per_channel_qdq(g) for g in attr.graphs):
+                return True
+    return False
+
+
+def _graph_has_asymmetric_qdq(graph: Any) -> bool:
+    inits = {init.name: init for init in graph.initializer if init.name}
+    for node in graph.node:
+        if node.op_type in _QDQ_OPS and len(node.input) >= 3 and node.input[2]:
+            zp_init = inits.get(node.input[2])
+            if zp_init is not None:
+                try:
+                    zp_arr = numpy_helper.to_array(zp_init)
+                    if zp_arr.size > 0 and bool((zp_arr != 0).any()):
+                        return True
+                except Exception:
+                    return True
+        for attr in node.attribute:
+            if attr.HasField("g") and _graph_has_asymmetric_qdq(attr.g):
+                return True
+            if attr.graphs and any(_graph_has_asymmetric_qdq(g) for g in attr.graphs):
+                return True
+    return False
+
+
+def _graph_has_conv_fp16(graph: Any, outer_types: Mapping[str, int] | None = None) -> bool:
+    elem_types = _infer_graph_elem_types(graph, outer_types)
+    for node in graph.node:
+        if node.op_type in _CONV_OPS and TensorProto.FLOAT16 in _node_input_elem_types(
+            node, elem_types
+        ):
+            return True
+        for attr in node.attribute:
+            if attr.HasField("g") and _graph_has_conv_fp16(attr.g, elem_types):
+                return True
+            if attr.graphs and any(_graph_has_conv_fp16(g, elem_types) for g in attr.graphs):
+                return True
+    return False
+
+
 def _check_candidate_legality(
     cand_model: ModelProto,
     meta: Mapping[str, Any],
     profile: TargetBackendProfile,
     *,
     probed_precisions: frozenset[str] | None,
+    probe_res: EpProbeResult | None = None,
 ) -> str | None:
     """Return a rejection reason string if *cand_model* violates *profile*, else ``None``."""
     for imp in cand_model.opset_import:
@@ -313,8 +368,22 @@ def _check_candidate_legality(
             return f"precision {raw_prec!r} requires int8_kernels=True"
         if raw_prec == "int8_dynamic" and not profile.allow_dynamic_quant:
             return "precision 'int8_dynamic' disallowed by allow_dynamic_quant=False"
-        if probed_precisions is not None and raw_prec not in probed_precisions:
-            return f"precision {raw_prec!r} failed live probe_ep_capabilities"
+        if probed_precisions is not None:
+            probe_prec_key = "int8_static_qdq" if raw_prec == "int8_qdq" else raw_prec
+            if probe_prec_key not in probed_precisions:
+                return f"precision {raw_prec!r} failed live probe_ep_capabilities"
+
+    if probe_res is not None:
+        if not probe_res.supports_conv_fp16 and _graph_has_conv_fp16(cand_model.graph):
+            return "FP16 Conv/ConvTranspose failed live probe_ep_capabilities (supports_conv_fp16=False)"
+        if not probe_res.supports_int8_per_channel and (
+            meta.get("granularity") == "per_channel" or _graph_has_per_channel_qdq(cand_model.graph)
+        ):
+            return "per-channel INT8 QDQ failed live probe_ep_capabilities (supports_int8_per_channel=False)"
+        if not probe_res.supports_int8_asymmetric_qdq and (
+            raw_sym == "asymmetric" or _graph_has_asymmetric_qdq(cand_model.graph)
+        ):
+            return "asymmetric INT8 QDQ failed live probe_ep_capabilities (supports_int8_asymmetric_qdq=False)"
 
     return _check_graph_nodes_legality(cand_model.graph, profile)
 
@@ -339,13 +408,19 @@ def filter_candidates_for_backend(
         else TargetBackendProfile.for_backend(backend)
     )
     probed_precisions: frozenset[str] | None = None
+    probe_res: EpProbeResult | None = None
     if probe_ep:
         if provider_options is not None:
             probe_res = probe_ep_capabilities(
-                profile.ep_name, provider_options=provider_options
+                profile.ep_name,
+                provider_options=provider_options,
+                opset_version=profile.opset_version,
             )
         else:
-            probe_res = probe_ep_capabilities(profile.ep_name)
+            probe_res = probe_ep_capabilities(
+                profile.ep_name,
+                opset_version=profile.opset_version,
+            )
         if not probe_res.active:
             raise RuntimeError(
                 f"Execution provider {profile.ep_name!r} is not active during live capability probe"
@@ -375,6 +450,7 @@ def filter_candidates_for_backend(
                 meta,
                 profile,
                 probed_precisions=probed_precisions,
+                probe_res=probe_res,
             )
             if reason is None:
                 kept.append(idx)

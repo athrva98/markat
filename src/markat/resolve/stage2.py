@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -130,18 +130,79 @@ def _resolve_oracle_providers(oracle: Any) -> Sequence[Any] | None:
                 f"Oracle {type(obj).__name__} targets non-CPU backend {backend_attr!r} but lacks "
                 "both 'run_outputs' and 'providers'; refusing to fall back to CPUExecutionProvider."
             )
-    return ["CPUExecutionProvider"]
+    # Only explicitly CPU-bound ORT oracles (or test/mock CPU oracles) may default to CPU EP.
+    from markat.benchmark.oracle import MockRuntimeOracle, RemoteHilOracle, TrtexecOracle
+
+    if isinstance(inner, (TrtexecOracle, RemoteHilOracle)):
+        raise RuntimeError(
+            f"Oracle {type(inner).__name__} is not a CPU ORT oracle and lacks both "
+            "'run_outputs' and 'providers'; refusing to fall back to CPUExecutionProvider."
+        )
+    if isinstance(inner, MockRuntimeOracle):
+        return ["CPUExecutionProvider"]
+    for obj in (inner, oracle):
+        ep_attr = getattr(obj, "ep_name", None)
+        if isinstance(ep_attr, str) and ep_attr.strip() == "CPUExecutionProvider":
+            return ["CPUExecutionProvider"]
+        backend_attr = getattr(obj, "backend", None)
+        if isinstance(backend_attr, str) and backend_attr.strip().lower() in (
+            "cpu",
+            "cpu_mlas",
+            "mlas",
+            "cpuexecutionprovider",
+        ):
+            return ["CPUExecutionProvider"]
+    raise RuntimeError(
+        f"Oracle {type(inner).__name__} is not explicitly a CPU ORT oracle and lacks both "
+        "'run_outputs' and 'providers'; refusing to fall back to CPUExecutionProvider."
+    )
+
+
+_HEAVY_COMPUTE_OPS: frozenset[str] = frozenset(
+    {
+        "Conv",
+        "ConvTranspose",
+        "MatMul",
+        "MatMulInteger",
+        "QLinearConv",
+        "QLinearMatMul",
+        "ConvInteger",
+        "Gemm",
+        "Attention",
+        "MultiHeadAttention",
+        "LayerNormalization",
+        "SimplifiedLayerNormalization",
+        "BatchNormalization",
+        "InstanceNormalization",
+        "GroupNormalization",
+        "Softmax",
+        "ReduceMean",
+        "ReduceSum",
+    }
+)
 
 
 def _build_group_cost_vecs(
     group_ids: Sequence[str],
     stage1_result: Stage1ScreeningResult,
     graph: GraphProto,
+    selected_choices: Mapping[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Build real 5-axis ``CostVec`` features per choice group for gray-box attribution."""
+    """Build real 5-axis ``CostVec`` features per choice group for gray-box attribution.
+
+    Uses consistent millisecond units in both ``group_stats[gid]["latency_ms"]``
+    and ``CostVec.latency_ms`` (never dimensionless ``relative_latency_shares``),
+    distinct non-collinear ``compute`` vs ``launch_overhead`` features, and
+    extracts structure from ``selected_choices`` (matching the choice vector
+    that produced ``profile_trace``).
+    """
+    compute_counts: dict[str, int] = {gid: 0 for gid in group_ids}
     node_counts: dict[str, int] = {gid: 0 for gid in group_ids}
     cast_counts: dict[str, int] = {gid: 0 for gid in group_ids}
     init_bytes: dict[str, int] = {gid: 0 for gid in group_ids}
+    choice_map = (
+        selected_choices if selected_choices is not None else stage1_result.winner_choices
+    )
     for node in graph.node:
         if node.op_type != CHOICE_SITE_OP or node.domain != PONNX_DOMAIN:
             continue
@@ -154,32 +215,28 @@ def _build_group_cost_vecs(
         cands_attr = next((a for a in node.attribute if a.name == "candidates"), None)
         if cands_attr is None or not cands_attr.graphs:
             continue
-        sel = int(stage1_result.winner_choices.get(gid, 0))
+        sel = int(choice_map.get(gid, 0))
         sel = max(0, min(sel, len(cands_attr.graphs) - 1))
         g = cands_attr.graphs[sel]
         node_counts[gid] += len(g.node)
+        compute_counts[gid] += sum(1 for n in g.node if n.op_type in _HEAVY_COMPUTE_OPS)
         cast_counts[gid] += sum(1 for n in g.node if n.op_type == "Cast")
         for init in g.initializer:
             init_bytes[gid] += len(init.raw_data) if init.raw_data else int(init.ByteSize())
 
     group_stats: dict[str, dict[str, Any]] = {}
     for gid in group_ids:
-        lat_share = float(stage1_result.relative_latency_shares.get(gid, 0.0))
         cand_stats_map = stage1_result.candidate_stats.get(gid, {})
-        win_idx = int(stage1_result.winner_choices.get(gid, 0))
-        lat_ms = (
-            float(cand_stats_map[win_idx].p50_ms)
-            if win_idx in cand_stats_map
-            else lat_share
-        )
+        sel_idx = int(choice_map.get(gid, 0))
+        lat_ms = float(cand_stats_map[sel_idx].p50_ms) if sel_idx in cand_stats_map else 0.0
         vec = CostVec(
-            compute=float(node_counts[gid]),
+            compute=float(compute_counts[gid]),
             memory_bytes=float(init_bytes[gid]),
             latency_ms=lat_ms,
             launch_overhead=float(node_counts[gid]),
             fusion_penalty=float(cast_counts[gid]),
         )
-        group_stats[gid] = {"latency_ms": lat_share, "cost_vec": vec}
+        group_stats[gid] = {"latency_ms": lat_ms, "cost_vec": vec}
     return group_stats
 
 
@@ -197,10 +254,12 @@ def _paired_interleaved_accept(
 ) -> tuple[bool, LatencyStats, LatencyStats]:
     """Run interleaved ``(base, cand)`` / ``(cand, base)`` pairs to defeat drift.
 
-    Returns ``(accepted, base_stats, cand_stats)``. Accepts strictly only when
-    the paired median difference ``(cand - base) < 0``, aggregate ``p50`` is
-    lower, and Welch's t-test confirms significance at *alpha*.
+    Unwraps caching wrappers (e.g. ``CachedRuntimeOracle``) so every interleaved
+    pair executes a fresh uncached measurement. Returns ``(accepted, base_stats, cand_stats)``.
+    Accepts strictly only when the paired median difference ``(cand - base) < 0``,
+    aggregate ``p50`` is lower, and Welch's t-test confirms significance at *alpha*.
     """
+    live_oracle = _unwrap_inner_oracle(oracle)
     base_samples: list[float] = []
     cand_samples: list[float] = []
     pair_diffs: list[float] = []
@@ -209,20 +268,20 @@ def _paired_interleaved_accept(
     for idx in range(max(1, pairs)):
         if idx % 2 == 0:
             b_s = _call_oracle_benchmark(
-                oracle, base_target, input_feed,
+                live_oracle, base_target, input_feed,
                 warmup_iters=warmup_iters, timed_iters=pair_timed, enable_profiling=False,
             )
             c_s = _call_oracle_benchmark(
-                oracle, cand_target, input_feed,
+                live_oracle, cand_target, input_feed,
                 warmup_iters=warmup_iters, timed_iters=pair_timed, enable_profiling=False,
             )
         else:
             c_s = _call_oracle_benchmark(
-                oracle, cand_target, input_feed,
+                live_oracle, cand_target, input_feed,
                 warmup_iters=warmup_iters, timed_iters=pair_timed, enable_profiling=False,
             )
             b_s = _call_oracle_benchmark(
-                oracle, base_target, input_feed,
+                live_oracle, base_target, input_feed,
                 warmup_iters=warmup_iters, timed_iters=pair_timed, enable_profiling=False,
             )
         pair_diffs.append(float(c_s.p50_ms - b_s.p50_ms))
@@ -287,11 +346,11 @@ def _run_ort_outputs(
                     f"Failed to create InferenceSession on EP {primary_ep!r}: {exc}"
                 ) from exc
             return None
-        active = list(sess.get_providers())
-        if primary_ep not in active:
+        active = [str(p) for p in sess.get_providers()]
+        if not active or active[0] != primary_ep:
             if primary_ep != "CPUExecutionProvider" or is_baseline:
                 raise RuntimeError(
-                    f"Requested target EP {primary_ep!r} is not active (active: {active})"
+                    f"Requested target EP {primary_ep!r} is not active first (active: {active})"
                 )
             return None
         feed = {
@@ -961,6 +1020,7 @@ def _resolve_whole_graph_disk_backed(
     external_data_threshold_bytes: int,
     warmup_iters: int | None = None,
     timed_iters: int | None = None,
+    seed: int = 0,
 ) -> Stage2ResolutionResult:
     """Low-RAM Stage-2 resolution backed by zero-copy external-data sidecars."""
     working_ponnx = ponnx_model
@@ -1332,11 +1392,14 @@ def _resolve_whole_graph_disk_backed(
         elif _is_strictly_faster(seed_stats, best_stats, alpha):
             _try_bisect_fast_seed(norm_seed)
 
-    group_stats = _build_group_cost_vecs(group_ids, stage1_result, working_ponnx.graph)
-    profile_trace = (
-        best_stats.profile_trace_opt
-        if best_stats.profile_trace_opt is not None
-        else baseline_stats.profile_trace_opt
+    if best_stats.profile_trace_opt is not None:
+        profile_trace = best_stats.profile_trace_opt
+        trace_choices: Mapping[str, int] = best_choices
+    else:
+        profile_trace = baseline_stats.profile_trace_opt
+        trace_choices = c_base
+    group_stats = _build_group_cost_vecs(
+        group_ids, stage1_result, working_ponnx.graph, selected_choices=trace_choices
     )
     ordered_groups = rank_groups_with_optional_profile(
         group_stats,
@@ -1466,7 +1529,16 @@ def _resolve_whole_graph_disk_backed(
                         warmup_iters=warmup_iters,
                         timed_iters=timed_iters,
                         alpha=alpha,
+                        seed=seed,
                     )
+                    if paired_base.profile_trace_opt is None and baseline_stats.profile_trace_opt is not None:
+                        paired_base = replace(
+                            paired_base, profile_trace_opt=baseline_stats.profile_trace_opt
+                        )
+                    if paired_win.profile_trace_opt is None and best_stats.profile_trace_opt is not None:
+                        paired_win = replace(
+                            paired_win, profile_trace_opt=best_stats.profile_trace_opt
+                        )
                     baseline_stats = paired_base
                     if paired_ok:
                         best_stats = paired_win
@@ -1516,6 +1588,7 @@ def resolve_whole_graph(
     external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
     warmup_iters: int | None = None,
     timed_iters: int | None = None,
+    seed: int = 0,
 ) -> Stage2ResolutionResult:
     """Run Stage-2 whole-graph coordinate descent, pair swaps, and monotonicity floor.
 
@@ -1586,6 +1659,7 @@ def resolve_whole_graph(
             external_data_threshold_bytes=external_data_threshold_bytes,
             warmup_iters=warmup_iters,
             timed_iters=timed_iters,
+            seed=seed,
         )
     if model_has_external_tensors(ponnx_model):
         with DiskBackedWorkspace(base_dir=resolved_base_dir) as owned_ws:
@@ -1612,6 +1686,7 @@ def resolve_whole_graph(
                 external_data_threshold_bytes=external_data_threshold_bytes,
                 warmup_iters=warmup_iters,
                 timed_iters=timed_iters,
+                seed=seed,
             )
 
     working_ponnx = _prepare_working_ponnx(ponnx_model, base_weights)
@@ -1922,11 +1997,14 @@ def resolve_whole_graph(
             else:
                 _try_bisect_fast_seed(norm_seed)
 
-    group_stats = _build_group_cost_vecs(group_ids, stage1_result, working_ponnx.graph)
-    profile_trace = (
-        best_stats.profile_trace_opt
-        if best_stats.profile_trace_opt is not None
-        else baseline_stats.profile_trace_opt
+    if best_stats.profile_trace_opt is not None:
+        profile_trace = best_stats.profile_trace_opt
+        trace_choices: Mapping[str, int] = best_choices
+    else:
+        profile_trace = baseline_stats.profile_trace_opt
+        trace_choices = c_base
+    group_stats = _build_group_cost_vecs(
+        group_ids, stage1_result, working_ponnx.graph, selected_choices=trace_choices
     )
     ordered_groups = rank_groups_with_optional_profile(
         group_stats,
@@ -2065,7 +2143,16 @@ def resolve_whole_graph(
                 warmup_iters=warmup_iters,
                 timed_iters=timed_iters,
                 alpha=alpha,
+                seed=seed,
             )
+            if paired_base.profile_trace_opt is None and baseline_stats.profile_trace_opt is not None:
+                paired_base = replace(
+                    paired_base, profile_trace_opt=baseline_stats.profile_trace_opt
+                )
+            if paired_win.profile_trace_opt is None and best_stats.profile_trace_opt is not None:
+                paired_win = replace(
+                    paired_win, profile_trace_opt=best_stats.profile_trace_opt
+                )
             baseline_stats = paired_base
             if paired_ok:
                 best_stats = paired_win

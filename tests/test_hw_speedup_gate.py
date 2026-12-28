@@ -49,6 +49,10 @@ def _make_synthetic_result(
         "resolved": gate._stats_to_dict(r_stats),
         "vs_baseline": gate._comparison_to_dict(vs_base),
         "vs_legacy_aot": gate._comparison_to_dict(vs_leg),
+        "sqnr_db": 45.0,
+        "cos": 0.9999,
+        "finite": True,
+        "parity_ok": True,
         "regressed_vs_baseline": gate._is_statistically_significant_regression(vs_base),
         "fell_back_to_baseline": False,
     }

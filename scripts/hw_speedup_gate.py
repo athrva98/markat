@@ -34,6 +34,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -283,6 +284,22 @@ def _save_model_to_temp_if_large(
     return out_path
 
 
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _unwrap_oracle(oracle: Any) -> Any:
+    """Unwrap caching wrappers (e.g. ``CachedRuntimeOracle``) to reach the live oracle."""
+    cur = oracle
+    for _ in range(4):
+        nxt = getattr(cur, "oracle", None)
+        if nxt is None:
+            nxt = getattr(cur, "_oracle", None)
+        if nxt is None:
+            break
+        cur = nxt
+    return cur
+
+
 def _paired_interleaved_benchmark(
     oracle: RuntimeOracle,
     base_target: Any,
@@ -295,16 +312,16 @@ def _paired_interleaved_benchmark(
     seed: int,
 ) -> tuple[LatencyStats, LatencyStats]:
     """Benchmark ``(base, cand)`` in alternating order to cancel thermal/boost drift."""
+    live_oracle = _unwrap_oracle(oracle)
     base_samples: list[float] = []
     cand_samples: list[float] = []
     for idx in range(timed_iters):
-        w = warmup_iters if idx == 0 else 0
         if idx % 2 == 0:
-            bs = oracle.benchmark(base_target, feed, warmup_iters=w, timed_iters=1)
-            cs = oracle.benchmark(cand_target, feed, warmup_iters=w, timed_iters=1)
+            bs = live_oracle.benchmark(base_target, feed, warmup_iters=warmup_iters, timed_iters=1)
+            cs = live_oracle.benchmark(cand_target, feed, warmup_iters=warmup_iters, timed_iters=1)
         else:
-            cs = oracle.benchmark(cand_target, feed, warmup_iters=w, timed_iters=1)
-            bs = oracle.benchmark(base_target, feed, warmup_iters=w, timed_iters=1)
+            cs = live_oracle.benchmark(cand_target, feed, warmup_iters=warmup_iters, timed_iters=1)
+            bs = live_oracle.benchmark(base_target, feed, warmup_iters=warmup_iters, timed_iters=1)
         base_samples.extend(bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),))
         cand_samples.extend(cs.samples_ms if cs.samples_ms else (float(cs.p50_ms),))
     return (
@@ -334,10 +351,10 @@ def _run_outputs_strict(
     primary_ep = providers[0][0] if isinstance(providers[0], tuple) else providers[0]
     src = target.SerializeToString() if hasattr(target, "SerializeToString") else str(target)
     sess = ort.InferenceSession(src, providers=[providers[0]])
-    active = list(sess.get_providers())
-    if primary_ep not in active:
+    active = [str(p) for p in sess.get_providers()]
+    if not active or active[0] != primary_ep:
         raise RuntimeError(
-            f"Requested EP {primary_ep!r} is not active for parity check (active: {active})"
+            f"Requested EP {primary_ep!r} is not active first for parity check (active: {active})"
         )
     return [np.asarray(o) for o in sess.run(None, feed)]
 
@@ -672,15 +689,21 @@ def validate_proof_payload(
     git_sha = payload.get("git_sha")
     if not isinstance(git_sha, str) or not git_sha.strip():
         raise ProofValidationError("Proof missing non-empty 'git_sha'")
-    if expected_sha is not None and git_sha != expected_sha:
+    if strict and not _GIT_SHA_RE.fullmatch(git_sha.strip()):
+        raise ProofValidationError(
+            f"Proof 'git_sha' must be a 40-character hex SHA under --strict validation, got {git_sha!r}"
+        )
+    if expected_sha is not None and git_sha.strip().lower() != expected_sha.strip().lower():
         raise ProofValidationError(
             f"Proof git_sha {git_sha!r} does not match expected {expected_sha!r}"
         )
-    oracle_mode = payload.get("oracle_mode", "auto")
-    if strict and oracle_mode == "mock":
-        raise ProofValidationError(
-            "Proof generated with oracle_mode='mock' is rejected under --strict validation"
-        )
+    if strict:
+        oracle_mode = payload.get("oracle_mode")
+        if oracle_mode != "auto":
+            raise ProofValidationError(
+                f"Proof oracle_mode={oracle_mode!r} is rejected under --strict validation "
+                "(only exact 'auto' is allowed)"
+            )
     alpha = _check_finite_nonneg(payload.get("alpha"), "alpha")
     if not (0.0 < alpha < 1.0):
         raise ProofValidationError(f"alpha must be in (0, 1), got {alpha}")
@@ -712,6 +735,23 @@ def validate_proof_payload(
         _validate_comparison_block(
             entry.get("vs_legacy_aot"), f"{label}.vs_legacy_aot"
         )
+        if strict:
+            if entry.get("finite") is not True:
+                raise ProofValidationError(
+                    f"{label}.finite must be strictly True under --strict validation, "
+                    f"got {entry.get('finite')!r}"
+                )
+            if entry.get("parity_ok") is not True:
+                raise ProofValidationError(
+                    f"{label}.parity_ok must be strictly True under --strict validation, "
+                    f"got {entry.get('parity_ok')!r}"
+                )
+            _check_finite_num(entry.get("sqnr_db"), f"{label}.sqnr_db")
+            cos_val = _check_finite_num(entry.get("cos"), f"{label}.cos")
+            if not (-1.0 - 1e-6 <= cos_val <= 1.0 + 1e-6):
+                raise ProofValidationError(
+                    f"{label}.cos must be in [-1.0 - 1e-6, 1.0 + 1e-6], got {cos_val!r}"
+                )
         regressed = bool(
             vs_base["is_significant"]
             and not vs_base["is_faster"]

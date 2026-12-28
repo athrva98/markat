@@ -122,6 +122,8 @@ def _signature_from_model(model: onnx.ModelProto) -> tuple[str, str]:
 class _LookupOracle:
     """Deterministic table-driven RuntimeOracle keyed by materialized node ops."""
 
+    ep_name = "CPUExecutionProvider"
+
     def __init__(
         self,
         latency_table: dict[tuple[str, str], float],
@@ -244,6 +246,8 @@ def test_stage2_monotonicity_floor_statistical_regression() -> None:
     ponnx_model, _ = _make_two_site_ponnx(num_cands_a=2, num_cands_b=2)
 
     class _SkewedOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(
             self,
             model_path_or_proto: Any,
@@ -298,7 +302,8 @@ def test_stage2_evaluation_budget_enforcement_and_caching() -> None:
     oracle_three = _LookupOracle(table, default_ms=9.0)
     res_three = resolve_whole_graph(ponnx_model, stage1, oracle_three, feed, max_evaluations=3)
     assert res_three.evaluations_used == 3
-    assert len(oracle_three.calls) >= 3
+    # 3 budgeted evals + 3 interleaved acceptance pairs (6 fresh calls).
+    assert len(oracle_three.calls) == 9
     assert res_three.fell_back_to_baseline is False
     assert res_three.winning_choices == {"grp_a": 1, "grp_b": 1}
 
@@ -309,7 +314,8 @@ def test_stage2_evaluation_budget_enforcement_and_caching() -> None:
     )
     res_seven = resolve_whole_graph(ponnx_model, stage1, oracle_seven, feed, max_evaluations=7)
     assert res_seven.evaluations_used == 7
-    assert len(oracle_seven.calls) >= 7
+    # 7 budgeted evals + 3 interleaved acceptance pairs (6 fresh calls).
+    assert len(oracle_seven.calls) == 13
     assert res_seven.fell_back_to_baseline is False
 
 
@@ -592,6 +598,8 @@ def test_stage2_uniform_top_fallback_when_faster_p50_overlaps_ci() -> None:
     ponnx_model, _ = _make_two_site_ponnx(num_cands_a=2, num_cands_b=2)
 
     class _OverlappingOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(
             self,
             model_path_or_proto: Any,
