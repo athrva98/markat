@@ -19,6 +19,12 @@ from onnx import GraphProto, ModelProto
 
 from markat.benchmark.oracle import LatencyStats, RuntimeOracle, compare_latencies
 from markat.benchmark.profiler_attribution import rank_groups_with_optional_profile
+from markat.ponnx.external_data import (
+    DiskBackedWorkspace,
+    ExternalWeightStore,
+    model_has_external_tensors,
+    model_total_weight_bytes,
+)
 from markat.ponnx.materializer import (
     EXTERNAL_DATA_THRESHOLD_BYTES,
     PonnXLockfile,
@@ -49,7 +55,7 @@ class Stage2ResolutionResult:
 
 
 def _run_ort_outputs(
-    model: ModelProto,
+    model: ModelProto | Path | str,
     input_feed: Any,
     providers: Sequence[str] | None = None,
     *,
@@ -69,6 +75,25 @@ def _run_ort_outputs(
     try:
         import onnxruntime as ort
     except Exception:
+        return None
+
+    if isinstance(model, (Path, str)):
+        model_path_str = str(model)
+        for attempt_eps in attempts:
+            try:
+                so = ort.SessionOptions()
+                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                sess = ort.InferenceSession(model_path_str, sess_options=so, providers=attempt_eps)
+                feed = {
+                    vi.name: np.asarray(input_feed[vi.name])
+                    for vi in sess.get_inputs()
+                    if vi.name in input_feed
+                }
+                if len(feed) != len(sess.get_inputs()):
+                    return None
+                return [np.asarray(out) for out in sess.run(None, feed)]
+            except Exception:
+                continue
         return None
 
     use_external = estimate_proto_bytes(model) >= external_data_threshold_bytes
@@ -170,11 +195,14 @@ def _outputs_pass_parity_gate(
 
 
 def _check_model_safe(
-    model: ModelProto,
+    model: ModelProto | Path | str,
     *,
     external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
 ) -> None:
     """Run ``onnx.checker.check_model`` safely even when *model* exceeds 2 GiB."""
+    if isinstance(model, (Path, str)):
+        onnx.checker.check_model(str(model))
+        return
     if estimate_proto_bytes(model) < external_data_threshold_bytes:
         onnx.checker.check_model(model)
         return
@@ -387,6 +415,381 @@ def _violates_monotonicity_floor(
     return bool(cmp.is_significant and cmp.diff_ms > 0.0)
 
 
+def _resolve_whole_graph_disk_backed(
+    ponnx_model: ModelProto,
+    stage1_result: Stage1ScreeningResult,
+    oracle: RuntimeOracle,
+    input_feed: Any,
+    *,
+    base_weights: Mapping[str, Any] | None,
+    max_evaluations: int,
+    adjacent_pairs: Sequence[tuple[str, str]] | None,
+    alpha: float,
+    check_output_finite: bool,
+    min_sqnr_db: float | None,
+    min_cosine: float | None,
+    workspace: DiskBackedWorkspace,
+    weight_store: ExternalWeightStore,
+    output_path: Path | None,
+    external_data_threshold_bytes: int,
+) -> Stage2ResolutionResult:
+    """Low-RAM Stage-2 resolution backed by zero-copy external-data sidecars."""
+    working_ponnx = ponnx_model
+    cached_recipe_table = read_weight_recipes(working_ponnx)
+    group_ids, num_candidates, node_to_site_map, inferred_pairs = _inspect_ponnx_groups(
+        working_ponnx.graph
+    )
+
+    def _finalize(
+        choices: Mapping[str, int],
+        *,
+        baseline_stats: LatencyStats,
+        winning_stats: LatencyStats,
+        evaluations_used: int,
+        fell_back_to_baseline: bool,
+        rejected_for_parity: int,
+    ) -> Stage2ResolutionResult:
+        if output_path is not None:
+            win_model, _ = materialize_onnx(
+                working_ponnx,
+                choices,
+                base_dir=workspace.work_dir,
+                validate_input=False,
+                check_model=True,
+                recipe_table=cached_recipe_table,
+                output_path=output_path,
+                external_data=True,
+                keep_external_data=True,
+                derived_weight_store=weight_store,
+                external_data_threshold_bytes=external_data_threshold_bytes,
+            )
+            win_model = onnx.load(str(output_path), load_external_data=False)
+        else:
+            total_bytes = model_total_weight_bytes(working_ponnx, workspace.work_dir)
+            if total_bytes >= external_data_threshold_bytes:
+                raise ValueError(
+                    "Disk-backed winning model exceeds external_data_threshold_bytes; "
+                    "pass output_path to save the self-contained .onnx and .data sidecar"
+                )
+            win_model, _ = materialize_onnx(
+                working_ponnx,
+                choices,
+                base_dir=workspace.work_dir,
+                validate_input=False,
+                check_model=True,
+                recipe_table=cached_recipe_table,
+                base_weights=None,
+                external_data=False,
+                keep_external_data=False,
+                external_data_threshold_bytes=external_data_threshold_bytes,
+            )
+        lockfile = PonnXLockfile(
+            choices=dict(choices),
+            measured_latency_ms=winning_stats.p50_ms,
+        )
+        return Stage2ResolutionResult(
+            winning_choices=dict(choices),
+            winning_model=win_model,
+            baseline_stats=baseline_stats,
+            winning_stats=winning_stats,
+            evaluations_used=evaluations_used,
+            fell_back_to_baseline=fell_back_to_baseline,
+            lockfile=lockfile,
+            rejected_for_parity=rejected_for_parity,
+        )
+
+    def _materialize_to_path(choices: Mapping[str, int], label: str) -> Path:
+        cand_path = workspace.allocate_candidate_path(label)
+        materialize_onnx(
+            working_ponnx,
+            choices,
+            base_dir=workspace.work_dir,
+            validate_input=False,
+            check_model=False,
+            recipe_table=cached_recipe_table,
+            output_path=cand_path,
+            keep_external_data=True,
+            derived_weight_store=weight_store,
+            external_data_threshold_bytes=external_data_threshold_bytes,
+        )
+        return cand_path
+
+    if not group_ids:
+        base_path = _materialize_to_path({}, "s2_base")
+        try:
+            _check_model_safe(base_path, external_data_threshold_bytes=external_data_threshold_bytes)
+            baseline_stats = oracle.benchmark(base_path, input_feed, enable_profiling=True)
+        finally:
+            workspace.remove_file(base_path)
+        return _finalize(
+            {},
+            baseline_stats=baseline_stats,
+            winning_stats=baseline_stats,
+            evaluations_used=1,
+            fell_back_to_baseline=False,
+            rejected_for_parity=0,
+        )
+
+    c_base: dict[str, int] = {gid: 0 for gid in group_ids}
+    c_init: dict[str, int] = {}
+    for gid in group_ids:
+        choice = int(stage1_result.winner_choices.get(gid, 0))
+        if choice < 0 or choice >= num_candidates[gid]:
+            raise ValueError(
+                f"Stage-1 winner choice {choice} out of range [0, {num_candidates[gid]}) "
+                f"for group {gid!r}"
+            )
+        c_init[gid] = choice
+
+    eval_cache: dict[tuple[tuple[str, int], ...], LatencyStats] = {}
+    evaluations_used = 0
+    rejected_for_parity = 0
+    parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
+    oracle_providers = getattr(oracle, "providers", None)
+    if oracle_providers is None:
+        inner_oracle = getattr(oracle, "oracle", None)
+        if inner_oracle is None:
+            inner_oracle = getattr(oracle, "_oracle", None)
+        if inner_oracle is not None:
+            oracle_providers = getattr(inner_oracle, "providers", None)
+    base_ref_outputs: list[np.ndarray] | None = None
+    baseline_prec_indices = _extract_baseline_prec_indices(working_ponnx.graph)
+
+    def _passes_parity(cand_path: Path, choices: Mapping[str, int]) -> bool:
+        nonlocal rejected_for_parity
+        if not parity_enabled or choices == c_base:
+            return True
+        cand_outputs = _run_ort_outputs(
+            cand_path,
+            input_feed,
+            providers=oracle_providers,
+            external_data_threshold_bytes=external_data_threshold_bytes,
+        )
+        if cand_outputs is None:
+            rejected_for_parity += 1
+            return False
+        if base_ref_outputs is None:
+            if check_output_finite:
+                for cand_arr in cand_outputs:
+                    if np.issubdtype(cand_arr.dtype, np.floating) and not bool(
+                        np.isfinite(cand_arr).all()
+                    ):
+                        rejected_for_parity += 1
+                        return False
+            if min_sqnr_db is not None or min_cosine is not None:
+                rejected_for_parity += 1
+                return False
+            return True
+        ok = _outputs_pass_parity_gate(
+            base_ref_outputs,
+            cand_outputs,
+            check_finite=check_output_finite,
+            min_sqnr_db=min_sqnr_db,
+            min_cosine=min_cosine,
+        )
+        if not ok:
+            rejected_for_parity += 1
+        return ok
+
+    def _evaluate_path(
+        choices: Mapping[str, int],
+        label: str,
+    ) -> tuple[Path | None, LatencyStats] | None:
+        nonlocal evaluations_used
+        key = tuple((gid, choices[gid]) for gid in group_ids)
+        if key in eval_cache:
+            return None, eval_cache[key]
+        if evaluations_used >= max_evaluations:
+            return None
+        cand_path = _materialize_to_path(choices, label)
+        stats = oracle.benchmark(cand_path, input_feed, enable_profiling=False)
+        evaluations_used += 1
+        eval_cache[key] = stats
+        return cand_path, stats
+
+    def _accept_if_better(
+        choices: Mapping[str, int],
+        cand_path: Path | None,
+        cand_stats: LatencyStats,
+        best_stats_ref: LatencyStats,
+        label: str,
+    ) -> bool:
+        if not _is_strictly_faster(cand_stats, best_stats_ref, alpha):
+            if cand_path is not None:
+                workspace.remove_file(cand_path)
+            return False
+        check_path = cand_path if cand_path is not None else _materialize_to_path(choices, label)
+        try:
+            return _passes_parity(check_path, choices)
+        finally:
+            workspace.remove_file(check_path)
+
+    base_eval = _evaluate_path(c_base, "s2_base")
+    assert base_eval is not None
+    base_path, baseline_stats = base_eval
+    assert base_path is not None
+    try:
+        if parity_enabled:
+            base_ref_outputs = _run_ort_outputs(
+                base_path,
+                input_feed,
+                providers=oracle_providers,
+                external_data_threshold_bytes=external_data_threshold_bytes,
+            )
+    finally:
+        workspace.remove_file(base_path)
+
+    fell_back_from_init = False
+    best_choices = dict(c_base)
+    best_stats = baseline_stats
+    if c_init != c_base:
+        init_eval = _evaluate_path(c_init, "s2_init")
+        if init_eval is None:
+            return _finalize(
+                c_base,
+                baseline_stats=baseline_stats,
+                winning_stats=baseline_stats,
+                evaluations_used=evaluations_used,
+                fell_back_to_baseline=True,
+                rejected_for_parity=rejected_for_parity,
+            )
+        init_path, init_stats = init_eval
+        if _accept_if_better(c_init, init_path, init_stats, baseline_stats, "s2_init_p"):
+            best_choices = dict(c_init)
+            best_stats = init_stats
+        else:
+            fell_back_from_init = True
+
+    c_uniform_top: dict[str, int] = {gid: num_candidates[gid] - 1 for gid in group_ids}
+    if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
+        top_eval = _evaluate_path(c_uniform_top, "s2_top")
+        if top_eval is not None:
+            top_path, top_stats = top_eval
+            if _accept_if_better(c_uniform_top, top_path, top_stats, best_stats, "s2_top_p"):
+                best_choices = dict(c_uniform_top)
+                best_stats = top_stats
+
+    c_uniform_base_prec: dict[str, int] = {
+        gid: baseline_prec_indices.get(gid, 0) for gid in group_ids
+    }
+    if (
+        len(group_ids) >= 2
+        and any(v != 0 for v in c_uniform_base_prec.values())
+        and c_uniform_base_prec not in (c_base, c_init, c_uniform_top)
+    ):
+        bp_eval = _evaluate_path(c_uniform_base_prec, "s2_bprec")
+        if bp_eval is not None:
+            bp_path, bp_stats = bp_eval
+            if _accept_if_better(c_uniform_base_prec, bp_path, bp_stats, best_stats, "s2_bprec_p"):
+                best_choices = dict(c_uniform_base_prec)
+                best_stats = bp_stats
+
+    group_stats: dict[str, float] = {
+        gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
+        for gid in group_ids
+    }
+    profile_trace = (
+        best_stats.profile_trace_opt
+        if best_stats.profile_trace_opt is not None
+        else baseline_stats.profile_trace_opt
+    )
+    ordered_groups = rank_groups_with_optional_profile(
+        group_stats,
+        profile_trace_opt=profile_trace,
+        node_to_site_map=node_to_site_map,
+    )
+    resolved_pairs = _normalize_adjacent_pairs(
+        adjacent_pairs, inferred_pairs, set(group_ids)
+    )
+    candidate_orders = {
+        gid: _candidate_order(gid, num_candidates[gid], stage1_result.rankings)
+        for gid in group_ids
+    }
+
+    budget_exhausted = False
+    while not budget_exhausted and evaluations_used < max_evaluations:
+        improved = False
+        for gid in ordered_groups:
+            current_idx = best_choices[gid]
+            for cand_idx in candidate_orders[gid]:
+                if cand_idx == current_idx:
+                    continue
+                trial = dict(best_choices)
+                trial[gid] = cand_idx
+                result = _evaluate_path(trial, f"s2_cd_{gid}_{cand_idx}")
+                if result is None:
+                    budget_exhausted = True
+                    break
+                trial_path, trial_stats = result
+                if _accept_if_better(trial, trial_path, trial_stats, best_stats, "s2_cd_p"):
+                    best_choices = trial
+                    best_stats = trial_stats
+                    current_idx = cand_idx
+                    improved = True
+            if budget_exhausted:
+                break
+
+        if budget_exhausted or evaluations_used >= max_evaluations:
+            break
+
+        for group_a, group_b in resolved_pairs:
+            cur_a = best_choices[group_a]
+            cur_b = best_choices[group_b]
+            for idx_a in candidate_orders[group_a]:
+                if idx_a == cur_a:
+                    continue
+                for idx_b in candidate_orders[group_b]:
+                    if idx_b == cur_b:
+                        continue
+                    trial = dict(best_choices)
+                    trial[group_a] = idx_a
+                    trial[group_b] = idx_b
+                    result = _evaluate_path(trial, f"s2_ps_{group_a}_{group_b}")
+                    if result is None:
+                        budget_exhausted = True
+                        break
+                    trial_path, trial_stats = result
+                    if _accept_if_better(trial, trial_path, trial_stats, best_stats, "s2_ps_p"):
+                        best_choices = trial
+                        best_stats = trial_stats
+                        cur_a = idx_a
+                        cur_b = idx_b
+                        improved = True
+                if budget_exhausted:
+                    break
+            if budget_exhausted:
+                break
+
+        if not improved:
+            break
+
+    fell_back_to_baseline = fell_back_from_init and best_choices == c_base
+    if best_choices != c_base:
+        floor_violated = (
+            best_stats.p50_ms > baseline_stats.p50_ms
+            or _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
+        )
+        if not floor_violated:
+            win_check_path = _materialize_to_path(best_choices, "s2_floor")
+            try:
+                floor_violated = not _passes_parity(win_check_path, best_choices)
+            finally:
+                workspace.remove_file(win_check_path)
+        if floor_violated:
+            best_choices = dict(c_base)
+            best_stats = baseline_stats
+            fell_back_to_baseline = True
+
+    return _finalize(
+        best_choices,
+        baseline_stats=baseline_stats,
+        winning_stats=best_stats,
+        evaluations_used=evaluations_used,
+        fell_back_to_baseline=fell_back_to_baseline,
+        rejected_for_parity=rejected_for_parity,
+    )
+
+
 def resolve_whole_graph(
     ponnx_model: ModelProto,
     stage1_result: Stage1ScreeningResult,
@@ -402,6 +805,11 @@ def resolve_whole_graph(
     min_cosine: float | None = None,
     extra_seeds: Sequence[Mapping[str, int]] | None = None,
     allowed_candidates_by_group: Mapping[str, Sequence[int]] | None = None,
+    base_dir: Path | str | None = None,
+    disk_workspace: DiskBackedWorkspace | None = None,
+    external_weight_store: ExternalWeightStore | None = None,
+    output_path: Path | str | None = None,
+    external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
 ) -> Stage2ResolutionResult:
     """Run Stage-2 whole-graph coordinate descent, pair swaps, and monotonicity floor.
 
@@ -416,6 +824,14 @@ def resolve_whole_graph(
             boundary pair-swap search. When ``None``, adjacent pairs are inferred
             from dataflow edges between ``ChoiceSite`` nodes.
         alpha: Significance level in ``(0, 1)`` for :func:`compare_latencies`.
+        base_dir: Optional directory resolving external ``.ponnx.data`` sidecars.
+        disk_workspace: Optional shared :class:`DiskBackedWorkspace` for zero-copy
+            candidate evaluation without retaining full weight buffers in RAM.
+        external_weight_store: Optional :class:`ExternalWeightStore` bound to
+            *disk_workspace*.
+        output_path: Optional destination ``.onnx`` path for streaming the final
+            self-contained winning model in disk-backed mode.
+        external_data_threshold_bytes: Byte threshold for external-data spill.
 
     Returns:
         :class:`Stage2ResolutionResult` containing the winning choices, materialized
@@ -426,6 +842,53 @@ def resolve_whole_graph(
         raise ValueError(f"max_evaluations must be an integer >= 1, got {max_evaluations!r}")
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+
+    resolved_base_dir = Path(base_dir) if base_dir is not None else None
+    resolved_out_path = Path(output_path) if output_path is not None else None
+    if disk_workspace is not None:
+        ws_store = (
+            external_weight_store
+            if external_weight_store is not None
+            else disk_workspace.create_weight_store(ponnx_model, base_weights=base_weights)
+        )
+        return _resolve_whole_graph_disk_backed(
+            ponnx_model,
+            stage1_result,
+            oracle,
+            input_feed,
+            base_weights=base_weights,
+            max_evaluations=max_evaluations,
+            adjacent_pairs=adjacent_pairs,
+            alpha=alpha,
+            check_output_finite=check_output_finite,
+            min_sqnr_db=min_sqnr_db,
+            min_cosine=min_cosine,
+            workspace=disk_workspace,
+            weight_store=ws_store,
+            output_path=resolved_out_path,
+            external_data_threshold_bytes=external_data_threshold_bytes,
+        )
+    if model_has_external_tensors(ponnx_model):
+        with DiskBackedWorkspace(base_dir=resolved_base_dir) as owned_ws:
+            spilled = owned_ws.spill_inline_model(ponnx_model)
+            owned_store = owned_ws.create_weight_store(spilled, base_weights=base_weights)
+            return _resolve_whole_graph_disk_backed(
+                spilled,
+                stage1_result,
+                oracle,
+                input_feed,
+                base_weights=base_weights,
+                max_evaluations=max_evaluations,
+                adjacent_pairs=adjacent_pairs,
+                alpha=alpha,
+                check_output_finite=check_output_finite,
+                min_sqnr_db=min_sqnr_db,
+                min_cosine=min_cosine,
+                workspace=owned_ws,
+                weight_store=owned_store,
+                output_path=resolved_out_path,
+                external_data_threshold_bytes=external_data_threshold_bytes,
+            )
 
     working_ponnx = _prepare_working_ponnx(ponnx_model, base_weights)
     cached_recipe_table = read_weight_recipes(working_ponnx)

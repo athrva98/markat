@@ -14,9 +14,14 @@ from typing import Any
 import numpy as np
 import onnx
 from onnx import ModelProto, TensorProto
-from onnx.external_data_helper import load_external_data_for_model
 
 from markat.benchmark.oracle import OrtEpOracle, RuntimeOracle, create_oracle
+from markat.ponnx.external_data import (
+    DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
+    DiskBackedWorkspace,
+    model_has_external_tensors,
+    model_total_weight_bytes,
+)
 from markat.ponnx.materializer import (
     EXTERNAL_DATA_THRESHOLD_BYTES,
     MaterializationReport,
@@ -107,11 +112,7 @@ def _load_validated_ponnx(
     if isinstance(ponnx, ModelProto):
         return ponnx
     ponnx_path = Path(ponnx)
-    model = onnx.load(str(ponnx_path), load_external_data=False)
-    resolved_dir = Path(base_dir) if base_dir is not None else ponnx_path.parent
-    if any(init.data_location == TensorProto.EXTERNAL for init in model.graph.initializer):
-        load_external_data_for_model(model, str(resolved_dir))
-    return model
+    return onnx.load(str(ponnx_path), load_external_data=False)
 
 
 def resolve_ponnx(
@@ -144,6 +145,7 @@ def resolve_ponnx(
     trt_max_candidates_per_group: int | None = DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
     trt_prune_candidates: bool = True,
     fallback_to_cpu: bool = False,
+    disk_backed_threshold_bytes: int = DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
 ) -> ResolvePipelineResult:
     """Resolve a ``.ponnx`` model end-to-end and emit ``.onnx`` + ``.ponnx.lock.json``."""
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
@@ -159,6 +161,11 @@ def resolve_ponnx(
         )
 
     model = _load_validated_ponnx(ponnx, base_dir=base_dir)
+    resolved_base_dir: Path | None = (
+        Path(base_dir)
+        if base_dir is not None
+        else (Path(ponnx).parent if isinstance(ponnx, (str, Path)) else None)
+    )
     canonical_ep = canonical_ep_name(backend)
     use_trt = is_trt_backend(canonical_ep)
     hw_fp = (
@@ -198,100 +205,193 @@ def resolve_ponnx(
         )
 
         feed = synthesize_ponnx_input_feed(model) if input_feed is None else input_feed
-        candidates_by_group = extract_choice_group_candidates(model, base_weights)
-        priors = timing_cache.warm_start_priors(
-            model,
-            hw_fp,
-            base_weights=base_weights,
-            candidates_by_group=candidates_by_group,
+        out_path = Path(output_path) if output_path is not None else None
+        use_disk_backed = model_has_external_tensors(model) or (
+            base_weights is None
+            and model_total_weight_bytes(model, resolved_base_dir) >= disk_backed_threshold_bytes
         )
 
         allowed_candidates_by_group: dict[str, list[int]] | None = None
         trt_seeds: list[dict[str, int]] = []
         pruned_count = 0
-        if use_trt:
-            trt_scores: dict[str, dict[int, float]] | None = None
-            if trt_prune_candidates and trt_max_candidates_per_group is not None:
-                allowed_candidates_by_group, trt_scores = prune_trt_candidates(
+
+        if use_disk_backed:
+            with DiskBackedWorkspace(base_dir=resolved_base_dir) as workspace:
+                working_model = workspace.spill_inline_model(model)
+                weight_store = workspace.create_weight_store(working_model, base_weights=base_weights)
+                candidates_by_group = extract_choice_group_candidates(
+                    working_model,
+                    base_weights,
+                    base_dir=workspace.work_dir,
+                    external_weight_store=weight_store,
+                )
+                priors = timing_cache.warm_start_priors(
+                    working_model,
+                    hw_fp,
+                    base_weights=base_weights,
+                    candidates_by_group=candidates_by_group,
+                )
+                if use_trt:
+                    trt_scores: dict[str, dict[int, float]] | None = None
+                    if trt_prune_candidates and trt_max_candidates_per_group is not None:
+                        allowed_candidates_by_group, trt_scores = prune_trt_candidates(
+                            candidates_by_group,
+                            max_candidates_per_group=trt_max_candidates_per_group,
+                            warm_start_priors=priors,
+                        )
+                        total_cands = sum(len(v) for v in candidates_by_group.values())
+                        kept_cands = sum(len(v) for v in allowed_candidates_by_group.values())
+                        pruned_count = total_cands - kept_cands
+                    trt_seeds = extract_trt_boundary_seeds(
+                        working_model,
+                        candidates_by_group,
+                        scores_by_group=trt_scores,
+                        allowed_candidates_by_group=allowed_candidates_by_group,
+                    )
+                all_groups_matched = bool(
+                    priors.matched_groups
+                    and all(count > 0 for count in priors.matched_groups.values())
+                )
+                if skip_stage1_with_priors and all_groups_matched:
+                    stage1_result = priors.to_stage1_result()
+                else:
+                    outer_input_names = {vi.name for vi in working_model.graph.input}
+                    stage1_feed = (
+                        None
+                        if isinstance(feed, Mapping) and any(k in outer_input_names for k in feed)
+                        else feed
+                    )
+                    stage1_result = screen_choice_groups(
+                        working_model,
+                        cached_oracle,
+                        stage1_feed,
+                        base_weights=base_weights,
+                        initial_iters=initial_iters,
+                        max_iters=max_iters,
+                        halving_factor=halving_factor,
+                        warmup_iters=warmup_iters,
+                        alpha=alpha,
+                        seed=seed,
+                        candidates_by_group=None,
+                        candidate_indices_by_group=allowed_candidates_by_group,
+                        warm_start_priors=priors,
+                        base_dir=workspace.work_dir,
+                        external_weight_store=weight_store,
+                        disk_workspace=workspace,
+                    )
+
+                stage2_result = resolve_whole_graph(
+                    working_model,
+                    stage1_result,
+                    cached_oracle,
+                    feed,
+                    base_weights=base_weights,
+                    max_evaluations=budget,
+                    adjacent_pairs=adjacent_pairs,
+                    alpha=alpha,
+                    check_output_finite=check_output_finite,
+                    min_sqnr_db=min_sqnr_db,
+                    min_cosine=min_cosine,
+                    extra_seeds=trt_seeds or None,
+                    allowed_candidates_by_group=allowed_candidates_by_group,
+                    base_dir=workspace.work_dir,
+                    disk_workspace=workspace,
+                    external_weight_store=weight_store,
+                    output_path=out_path,
+                    external_data_threshold_bytes=EXTERNAL_DATA_THRESHOLD_BYTES,
+                )
+        else:
+            candidates_by_group = extract_choice_group_candidates(model, base_weights)
+            priors = timing_cache.warm_start_priors(
+                model,
+                hw_fp,
+                base_weights=base_weights,
+                candidates_by_group=candidates_by_group,
+            )
+
+            if use_trt:
+                trt_scores = None
+                if trt_prune_candidates and trt_max_candidates_per_group is not None:
+                    allowed_candidates_by_group, trt_scores = prune_trt_candidates(
+                        candidates_by_group,
+                        max_candidates_per_group=trt_max_candidates_per_group,
+                        warm_start_priors=priors,
+                    )
+                    total_cands = sum(len(v) for v in candidates_by_group.values())
+                    kept_cands = sum(len(v) for v in allowed_candidates_by_group.values())
+                    pruned_count = total_cands - kept_cands
+                trt_seeds = extract_trt_boundary_seeds(
+                    model,
                     candidates_by_group,
-                    max_candidates_per_group=trt_max_candidates_per_group,
+                    scores_by_group=trt_scores,
+                    allowed_candidates_by_group=allowed_candidates_by_group,
+                )
+
+            all_groups_matched = bool(
+                priors.matched_groups
+                and all(count > 0 for count in priors.matched_groups.values())
+            )
+            if skip_stage1_with_priors and all_groups_matched:
+                stage1_result = priors.to_stage1_result()
+            else:
+                outer_input_names = {vi.name for vi in model.graph.input}
+                stage1_feed = (
+                    None
+                    if isinstance(feed, Mapping) and any(k in outer_input_names for k in feed)
+                    else feed
+                )
+                stage1_result = screen_choice_groups(
+                    model,
+                    cached_oracle,
+                    stage1_feed,
+                    base_weights=base_weights,
+                    initial_iters=initial_iters,
+                    max_iters=max_iters,
+                    halving_factor=halving_factor,
+                    warmup_iters=warmup_iters,
+                    alpha=alpha,
+                    seed=seed,
+                    candidates_by_group=candidates_by_group,
+                    candidate_indices_by_group=allowed_candidates_by_group,
                     warm_start_priors=priors,
                 )
-                total_cands = sum(len(v) for v in candidates_by_group.values())
-                kept_cands = sum(len(v) for v in allowed_candidates_by_group.values())
-                pruned_count = total_cands - kept_cands
-            trt_seeds = extract_trt_boundary_seeds(
+
+            stage2_result = resolve_whole_graph(
                 model,
-                candidates_by_group,
-                scores_by_group=trt_scores,
+                stage1_result,
+                cached_oracle,
+                feed,
+                base_weights=base_weights,
+                max_evaluations=budget,
+                adjacent_pairs=adjacent_pairs,
+                alpha=alpha,
+                check_output_finite=check_output_finite,
+                min_sqnr_db=min_sqnr_db,
+                min_cosine=min_cosine,
+                extra_seeds=trt_seeds or None,
                 allowed_candidates_by_group=allowed_candidates_by_group,
             )
 
-        all_groups_matched = bool(
-            priors.matched_groups
-            and all(count > 0 for count in priors.matched_groups.values())
-        )
-        if skip_stage1_with_priors and all_groups_matched:
-            stage1_result = priors.to_stage1_result()
-        else:
-            outer_input_names = {vi.name for vi in model.graph.input}
-            stage1_feed = (
-                None
-                if isinstance(feed, Mapping) and any(k in outer_input_names for k in feed)
-                else feed
+        lock_metadata: dict[str, Any] = {
+            "ep_name": hw_fp.ep_name,
+            "ep_version": hw_fp.ep_version,
+            "cache_hits": cached_oracle.hits,
+            "cache_misses": cached_oracle.misses,
+            "warm_start_matched": priors.total_matched,
+            "evaluations_used": stage2_result.evaluations_used,
+            "fell_back_to_baseline": stage2_result.fell_back_to_baseline,
+            "rejected_for_parity": stage2_result.rejected_for_parity,
+        }
+        if use_trt:
+            lock_metadata.update(
+                {
+                    "trt_timing_cache_enabled": True,
+                    "trt_engine_cache_enabled": True,
+                    "trt_fp16_enable": bool(trt_fp16_enable),
+                    "trt_candidates_pruned": pruned_count,
+                    "trt_seeds_generated": len(trt_seeds),
+                }
             )
-            stage1_result = screen_choice_groups(
-                model,
-                cached_oracle,
-                stage1_feed,
-                base_weights=base_weights,
-                initial_iters=initial_iters,
-                max_iters=max_iters,
-                halving_factor=halving_factor,
-                warmup_iters=warmup_iters,
-                alpha=alpha,
-                seed=seed,
-                candidates_by_group=candidates_by_group,
-                candidate_indices_by_group=allowed_candidates_by_group,
-                warm_start_priors=priors,
-            )
-
-        stage2_result = resolve_whole_graph(
-            model,
-            stage1_result,
-            cached_oracle,
-            feed,
-            base_weights=base_weights,
-            max_evaluations=budget,
-            adjacent_pairs=adjacent_pairs,
-            alpha=alpha,
-            check_output_finite=check_output_finite,
-            min_sqnr_db=min_sqnr_db,
-            min_cosine=min_cosine,
-            extra_seeds=trt_seeds or None,
-            allowed_candidates_by_group=allowed_candidates_by_group,
-        )
-
-    lock_metadata: dict[str, Any] = {
-        "ep_name": hw_fp.ep_name,
-        "ep_version": hw_fp.ep_version,
-        "cache_hits": cached_oracle.hits,
-        "cache_misses": cached_oracle.misses,
-        "warm_start_matched": priors.total_matched,
-        "evaluations_used": stage2_result.evaluations_used,
-        "fell_back_to_baseline": stage2_result.fell_back_to_baseline,
-        "rejected_for_parity": stage2_result.rejected_for_parity,
-    }
-    if use_trt:
-        lock_metadata.update(
-            {
-                "trt_timing_cache_enabled": True,
-                "trt_engine_cache_enabled": True,
-                "trt_fp16_enable": bool(trt_fp16_enable),
-                "trt_candidates_pruned": pruned_count,
-                "trt_seeds_generated": len(trt_seeds),
-            }
-        )
 
     lockfile = PonnXLockfile(
         choices=stage2_result.winning_choices,
@@ -300,8 +400,7 @@ def resolve_ponnx(
         metadata=lock_metadata,
     )
 
-    out_path = Path(output_path) if output_path is not None else None
-    if out_path is not None:
+    if out_path is not None and not use_disk_backed:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if estimate_proto_bytes(stage2_result.winning_model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
             clone = ModelProto()

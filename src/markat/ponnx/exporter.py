@@ -40,6 +40,7 @@ from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.extract import CostVec5, Island, ParetoCandidate, build_island, extract_pareto_k
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, resolve_attr
+from markat.ponnx.external_data import write_torch_weights_external
 from markat.ponnx.materializer import (
     EXTERNAL_DATA_THRESHOLD_BYTES,
     estimate_proto_bytes,
@@ -3988,13 +3989,26 @@ def export_ponnx(
                     sh, dt = _node_shape_dtype(item)
                     outer_outputs.append(_make_value_info(item.name, sh, dt))
 
-    base_initializers = [_tensor_to_proto(name, base_weights[name]) for name in sorted(base_weights)]
     base_weight_bytes = sum(int(t.numel() * t.element_size()) for t in base_weights.values())
 
-    ext_path_obj: Path | None = None
-    if external_data_path is not None:
-        ext_path_obj = Path(external_data_path)
-        _write_external_data(base_initializers, ext_path_obj)
+    ext_path_obj: Path | None = (
+        Path(external_data_path) if external_data_path is not None else None
+    )
+    if (
+        ext_path_obj is None
+        and output_path is not None
+        and base_weight_bytes >= EXTERNAL_DATA_THRESHOLD_BYTES
+    ):
+        out_p_tmp = Path(output_path)
+        out_p_tmp.parent.mkdir(parents=True, exist_ok=True)
+        ext_path_obj = out_p_tmp.with_name(f"{out_p_tmp.name}.data")
+
+    if ext_path_obj is not None:
+        base_initializers = write_torch_weights_external(base_weights, ext_path_obj)
+    else:
+        base_initializers = [
+            _tensor_to_proto(name, base_weights[name]) for name in sorted(base_weights)
+        ]
 
     # Ensure every ChoiceGroup has uniform candidate menus across all its sites.
     # Sites sharing a structural choice_group_id can diverge when a precision

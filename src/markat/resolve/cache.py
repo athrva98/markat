@@ -117,8 +117,10 @@ def _load_model_proto(model_path_or_proto: Path | str | ModelProto) -> ModelProt
     )
 
 
-def _stream_model_hash(model: ModelProto) -> str:
+def _stream_model_hash(model: ModelProto, *, base_dir: Path | None = None) -> str:
     """Deterministically SHA-256 hash a ModelProto without hitting the 2 GiB protobuf limit."""
+    from markat.ponnx.external_data import stream_external_tensor_to_hash
+
     hasher = hashlib.sha256()
     hasher.update(f"ir:{model.ir_version}".encode("utf-8"))
     for opset in model.opset_import:
@@ -137,6 +139,12 @@ def _stream_model_hash(model: ModelProto) -> str:
         hasher.update(f"init:{init.name}:{init.data_type}:{list(init.dims)}:".encode("utf-8"))
         if init.raw_data:
             hasher.update(init.raw_data)
+        elif (
+            init.data_location == TensorProto.EXTERNAL
+            and base_dir is not None
+            and stream_external_tensor_to_hash(hasher, init, base_dir)
+        ):
+            continue
         else:
             hasher.update(init.SerializeToString(deterministic=True))
     return hasher.hexdigest()
@@ -150,8 +158,16 @@ def canonical_model_hash(model_path_or_proto: Path | str | ModelProto) -> str:
     )
 
     model = _load_model_proto(model_path_or_proto)
-    if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
-        return _stream_model_hash(model)
+    base_dir = (
+        Path(model_path_or_proto).parent
+        if isinstance(model_path_or_proto, (Path, str))
+        else None
+    )
+    if (
+        estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES
+        or _has_external_data(model)
+    ):
+        return _stream_model_hash(model, base_dir=base_dir)
     payload = model.SerializeToString(deterministic=True)
     return hashlib.sha256(payload).hexdigest()
 
@@ -740,19 +756,21 @@ class CachedRuntimeOracle:
         """Return cached :class:`LatencyStats` on hit or measure via wrapped oracle."""
         model = _load_model_proto(model_path_or_proto)
         serialized_payload: bytes | None = None
+        is_path = isinstance(model_path_or_proto, (Path, str))
+        has_ext = _has_external_data(model)
         if isinstance(model_path_or_proto, ModelProto):
             from markat.ponnx.materializer import (
                 EXTERNAL_DATA_THRESHOLD_BYTES,
                 estimate_proto_bytes,
             )
 
-            if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+            if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES or has_ext:
                 subgraph_hash = _stream_model_hash(model)
             else:
                 serialized_payload = model.SerializeToString(deterministic=True)
                 subgraph_hash = hashlib.sha256(serialized_payload).hexdigest()
         else:
-            subgraph_hash = canonical_model_hash(model)
+            subgraph_hash = canonical_model_hash(model_path_or_proto)
         key = TimingCacheKey(
             subgraph_hash=subgraph_hash,
             input_shapes=extract_input_shapes(model, input_feed),
@@ -767,10 +785,12 @@ class CachedRuntimeOracle:
 
         self.misses += 1
         oracle_arg: Any = model
-        if (
+        if is_path and has_ext:
+            oracle_arg = model_path_or_proto
+        elif (
             serialized_payload is not None
             and isinstance(self.oracle, OrtEpOracle)
-            and not _has_external_data(model)
+            and not has_ext
         ):
             oracle_arg = serialized_payload
         stats = self.oracle.benchmark(

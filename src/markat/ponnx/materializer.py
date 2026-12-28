@@ -21,6 +21,12 @@ from onnx.external_data_helper import load_external_data_for_model
 
 from markat.egraph.core import ENode
 from markat.egraph.lazy_weights import WeightRecipeEvaluator
+from markat.ponnx.external_data import (
+    ExternalWeightStore,
+    model_has_external_tensors,
+    tensor_proto_to_torch,
+    write_model_external_streaming,
+)
 
 #: Threshold (bytes) above which materialized protobufs spill to external data.
 EXTERNAL_DATA_THRESHOLD_BYTES = int(1.8 * 1024**3)
@@ -547,6 +553,7 @@ def _materialize_winning_recipes(
     *,
     table: WeightRecipeTable | None = None,
     base_weights: Mapping[str, torch.Tensor] | None = None,
+    weight_store: ExternalWeightStore | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     if table is None:
         table = read_weight_recipes(model)
@@ -568,29 +575,35 @@ def _materialize_winning_recipes(
     skipped = sorted(set(table.recipes.keys()) - needed)
 
     if evaluated:
-        resolved_base_weights = (
-            dict(base_weights)
-            if base_weights is not None
-            else _extract_base_weights(model.graph)
-        )
-        evaluator = WeightRecipeEvaluator(resolved_base_weights)
-        memo: dict[str, torch.Tensor] = {}
-        name_to_id: dict[str, int] = {}
-        for name in evaluated:
-            tensor = _evaluate_recipe_entry(name, table, evaluator, memo, name_to_id)
-            if tensor.dtype == torch.bfloat16:
-                raw = tensor.detach().cpu().contiguous().view(torch.uint16).numpy().tobytes()
-                tp = onnx.helper.make_tensor(
-                    name,
-                    onnx.TensorProto.BFLOAT16,
-                    list(tensor.shape),
-                    raw,
-                    raw=True,
+        if weight_store is not None:
+            for name in evaluated:
+                model.graph.initializer.append(
+                    weight_store.evaluate_recipe_to_proto(name, table)
                 )
-                model.graph.initializer.append(tp)
-            else:
-                np_arr = np.ascontiguousarray(tensor.detach().cpu().numpy())
-                model.graph.initializer.append(numpy_helper.from_array(np_arr, name=name))
+        else:
+            resolved_base_weights = (
+                dict(base_weights)
+                if base_weights is not None
+                else _extract_base_weights(model.graph)
+            )
+            evaluator = WeightRecipeEvaluator(resolved_base_weights)
+            memo: dict[str, torch.Tensor] = {}
+            name_to_id: dict[str, int] = {}
+            for name in evaluated:
+                tensor = _evaluate_recipe_entry(name, table, evaluator, memo, name_to_id)
+                if tensor.dtype == torch.bfloat16:
+                    raw = tensor.detach().cpu().contiguous().view(torch.uint16).numpy().tobytes()
+                    tp = onnx.helper.make_tensor(
+                        name,
+                        onnx.TensorProto.BFLOAT16,
+                        list(tensor.shape),
+                        raw,
+                        raw=True,
+                    )
+                    model.graph.initializer.append(tp)
+                else:
+                    np_arr = np.ascontiguousarray(tensor.detach().cpu().numpy())
+                    model.graph.initializer.append(numpy_helper.from_array(np_arr, name=name))
 
     return tuple(evaluated), tuple(skipped)
 
@@ -719,11 +732,19 @@ def _make_cast_initializer(
     new_name: str,
     prec_tag: str,
     target_dtype: int,
+    *,
+    base_dir: Path | None = None,
+    weight_store: ExternalWeightStore | None = None,
 ) -> onnx.TensorProto:
     """Create a cast clone of a FLOAT initializer without mutating the source."""
-    arr = np.array(numpy_helper.to_array(src_init), copy=True)
     torch_dtype = torch.float16 if prec_tag == "fp16" else torch.bfloat16
-    cast_t = torch.from_numpy(arr).to(torch_dtype)
+    if src_init.data_location == TensorProto.EXTERNAL:
+        cast_t = tensor_proto_to_torch(src_init, base_dir=base_dir).to(torch_dtype)
+    else:
+        arr = np.array(numpy_helper.to_array(src_init), copy=True)
+        cast_t = torch.from_numpy(arr).to(torch_dtype)
+    if weight_store is not None:
+        return weight_store.store_derived(new_name, cast_t)
     if target_dtype == onnx.TensorProto.BFLOAT16:
         raw = cast_t.view(torch.uint16).numpy().tobytes()
         return onnx.helper.make_tensor(
@@ -761,7 +782,12 @@ _PRECISION_PRESERVING_OPS: frozenset[str] = _CAST_PUSH_THROUGH_OPS | frozenset(
 )
 
 
-def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
+def _eliminate_redundant_cast_pairs(
+    graph: onnx.GraphProto,
+    *,
+    base_dir: Path | None = None,
+    weight_store: ExternalWeightStore | None = None,
+) -> int:
     """Bypass adjacent ``Cast(low->fp32) -> Cast(fp32->low)`` pairs and push reduced precision across neutral ops."""
     if not graph.node:
         return 0
@@ -1060,7 +1086,12 @@ def _eliminate_redundant_cast_pairs(graph: onnx.GraphProto) -> int:
                     if cast_name is None:
                         cast_name = f"{inp_name}_cast_{prec_tag}"
                         new_init = _make_cast_initializer(
-                            init_by_name[inp_name], cast_name, prec_tag, expected_to
+                            init_by_name[inp_name],
+                            cast_name,
+                            prec_tag,
+                            expected_to,
+                            base_dir=base_dir,
+                            weight_store=weight_store,
                         )
                         graph.initializer.append(new_init)
                         init_by_name[cast_name] = new_init
@@ -1118,6 +1149,8 @@ def materialize_onnx(
     output_path: str | Path | None = None,
     external_data: bool | None = None,
     external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
+    keep_external_data: bool = False,
+    derived_weight_store: ExternalWeightStore | None = None,
 ) -> tuple[ModelProto, MaterializationReport]:
     """Deterministically materialize a ``.ponnx`` model into a standard ``.onnx`` model.
 
@@ -1138,6 +1171,10 @@ def materialize_onnx(
             re-parsing JSON metadata on repeated materializations.
         base_weights: Optional pre-extracted base weight tensor map to avoid
             re-converting ``graph.initializer`` tensors on repeated calls.
+        keep_external_data: When ``True``, leave disk-backed external tensor
+            descriptors unloaded for zero-copy low-RAM materialization.
+        derived_weight_store: Optional :class:`ExternalWeightStore` used to
+            persist derived recipe weights to a shared sidecar on disk.
 
     Returns:
         ``(materialized_model, report)`` where *materialized_model* is a
@@ -1166,19 +1203,21 @@ def materialize_onnx(
     if not validate_input:
         ponnx_version = _read_ponnx_version(model)
 
-    if _has_external_tensors(ext_check_graph):
+    has_ext = _has_external_tensors(ext_check_graph)
+    if has_ext:
         if resolved_dir is None:
             raise ValueError(
                 "Model contains external tensor data; pass 'base_dir' or a file path to materialize_onnx"
             )
-        if src_graph is not None:
-            # External tensors may live inside selected candidate subgraphs;
-            # resolve choices first when loading from an in-memory ModelProto
-            # only if outer initializers aren't the sole external tensors.
-            del model.graph.node[:]
-            model.graph.node.extend(src_graph.node)
-            src_graph = None
-        load_external_data_for_model(model, str(resolved_dir))
+        if not keep_external_data:
+            if src_graph is not None:
+                # External tensors may live inside selected candidate subgraphs;
+                # resolve choices first when loading from an in-memory ModelProto
+                # only if outer initializers aren't the sole external tensors.
+                del model.graph.node[:]
+                model.graph.node.extend(src_graph.node)
+                src_graph = None
+            load_external_data_for_model(model, str(resolved_dir))
 
     resolved_sites: dict[str, int] = {}
     resolved_groups: dict[str, int] = {}
@@ -1190,10 +1229,18 @@ def materialize_onnx(
     _collect_referenced_tensors(model.graph, referenced)
 
     evaluated_recipes, skipped_recipes = _materialize_winning_recipes(
-        model, referenced, table=recipe_table, base_weights=base_weights
+        model,
+        referenced,
+        table=recipe_table,
+        base_weights=base_weights,
+        weight_store=derived_weight_store if keep_external_data else None,
     )
     _strip_ponnx_metadata_and_opsets(model)
-    _eliminate_redundant_cast_pairs(model.graph)
+    _eliminate_redundant_cast_pairs(
+        model.graph,
+        base_dir=resolved_dir,
+        weight_store=derived_weight_store if keep_external_data else None,
+    )
 
     final_referenced: set[str] = set()
     _collect_referenced_tensors(model.graph, final_referenced)
@@ -1209,32 +1256,49 @@ def materialize_onnx(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         saved_output_path = str(out_p)
         byte_size = estimate_proto_bytes(model)
-        use_ext = (
-            external_data is True
-            or (external_data is None and byte_size >= external_data_threshold_bytes)
-        )
-        if use_ext:
-            data_name = f"{out_p.name}.data"
-            data_path = out_p.parent / data_name
-            if data_path.exists():
-                data_path.unlink()
-            onnx.save_model(
-                model,
-                str(out_p),
-                save_as_external_data=True,
-                all_tensors_to_one_file=True,
-                location=data_name,
-                size_threshold=1024,
-            )
-            used_external_data = True
+        if keep_external_data and external_data is not True:
+            onnx.save_model(model, str(out_p))
+            used_external_data = model_has_external_tensors(model.graph)
             if check_model:
                 onnx.checker.check_model(str(out_p))
         else:
-            onnx.save_model(model, str(out_p))
-            if check_model:
-                onnx.checker.check_model(model)
+            use_ext = (
+                external_data is True
+                or (external_data is None and byte_size >= external_data_threshold_bytes)
+            )
+            if use_ext:
+                data_path = out_p.parent / f"{out_p.name}.data"
+                if keep_external_data or has_ext:
+                    write_model_external_streaming(model, out_p, source_dir=resolved_dir)
+                else:
+                    if data_path.exists():
+                        data_path.unlink()
+                    onnx.save_model(
+                        model,
+                        str(out_p),
+                        save_as_external_data=True,
+                        all_tensors_to_one_file=True,
+                        location=f"{out_p.name}.data",
+                        size_threshold=1024,
+                    )
+                used_external_data = True
+                if check_model:
+                    onnx.checker.check_model(str(out_p))
+            else:
+                onnx.save_model(model, str(out_p))
+                if check_model:
+                    onnx.checker.check_model(model)
     elif check_model:
-        if estimate_proto_bytes(model) >= external_data_threshold_bytes:
+        if keep_external_data and model_has_external_tensors(model.graph):
+            used_external_data = True
+            if resolved_dir is not None and resolved_dir.is_dir():
+                tmp_check = resolved_dir / f".markat_check_{id(model)}.onnx"
+                try:
+                    onnx.save_model(model, str(tmp_check))
+                    onnx.checker.check_model(str(tmp_check))
+                finally:
+                    tmp_check.unlink(missing_ok=True)
+        elif estimate_proto_bytes(model) >= external_data_threshold_bytes:
             # Validate via external-data sidecar on a clone so protobuf's 2 GiB
             # in-memory limit never blocks check_model and callers keep raw_data.
             with tempfile.TemporaryDirectory() as tmpdir:
