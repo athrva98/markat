@@ -691,3 +691,220 @@ def test_choice_partitioner_edge_branches_and_canonical_op() -> None:
     sites_attr = partition_choice_sites(gm_attr)
     assert len(sites_attr) == 1
     assert sites_attr[0].choice_group_id.startswith("cg_")
+
+
+# ---------------------------------------------------------------------------
+# Tensor-sequence boundary invariants & element-spec metadata (QCNet stack)
+# ---------------------------------------------------------------------------
+
+
+def _site_containing(sites: list[ChoiceSiteSpec], node_name: str) -> ChoiceSiteSpec:
+    for site in sites:
+        if any(n.name == node_name for n in site.nodes):
+            return site
+    raise AssertionError(f"node {node_name!r} not found in any ChoiceSite")
+
+
+def test_aten_stack_and_cat_across_scope_boundary_never_split(tmp_path) -> None:
+    """aten.stack/aten.cat consumers must stay grouped with unannotated sequence producers."""
+    from markat.ponnx import export_ponnx
+
+    # unbind -> aten.stack.default across distinct module scopes without val/tensor_meta
+    g = fx.Graph()
+    x = g.placeholder("x")
+    x.meta["markat_shape"] = (4, 3, 4)
+    x.meta["markat_dtype"] = torch.float32
+    u = g.call_function(torch.unbind, args=(x, 1))
+    u.meta["markat_shape"] = (4, 4)
+    u.meta["markat_dtype"] = torch.float32
+    u.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    u_side = g.call_function(torch.neg, args=(x,))
+    u_side.meta["markat_shape"] = (4, 3, 4)
+    u_side.meta["markat_dtype"] = torch.float32
+    u_side.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    s = g.call_function(torch.ops.aten.stack.default, args=(u, 0))
+    s.meta["markat_shape"] = (3, 4, 4)
+    s.meta["markat_dtype"] = torch.float32
+    s.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    s_side = g.call_function(torch.neg, args=(s,))
+    s_side.meta["markat_shape"] = (3, 4, 4)
+    s_side.meta["markat_dtype"] = torch.float32
+    s_side.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    g.output((s_side, u_side))
+    gm = fx.GraphModule(nn.Module(), g)
+
+    sites = partition_choice_sites(gm)
+    assert _site_containing(sites, "unbind").site_id == _site_containing(sites, "stack_default").site_id
+    assert "unbind" not in _site_containing(sites, "stack_default").input_names
+    _assert_convex_sites(gm, sites)
+
+    out_path = tmp_path / "aten_stack.ponnx"
+    proto, report = export_ponnx(
+        gm, (torch.randn(4, 3, 4),), output_path=out_path, enable_precision_choices=True
+    )
+    assert out_path.exists()
+    assert report.validation_report is not None and report.validation_report.valid
+    assert len(proto.graph.node) >= 1
+
+    # split -> aten.cat.default with tensors kwarg across distinct module scopes
+    gc = fx.Graph()
+    xc = gc.placeholder("x")
+    sp = gc.call_function(torch.split, args=(xc, 2, -1))
+    sp.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    sp_side = gc.call_function(torch.neg, args=(xc,))
+    sp_side.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    cat_n = gc.call_function(torch.ops.aten.cat.default, args=(), kwargs={"tensors": sp, "dim": 0})
+    cat_n.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    cat_side = gc.call_function(torch.neg, args=(cat_n,))
+    cat_side.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    gc.output((cat_side, sp_side))
+    gmc = fx.GraphModule(nn.Module(), gc)
+    csites = partition_choice_sites(gmc)
+    assert _site_containing(csites, "split").site_id == _site_containing(csites, "cat_default").site_id
+    _assert_convex_sites(gmc, csites)
+
+
+def test_sequence_wrapper_and_getitem_boundaries() -> None:
+    """List/tuple wrappers and unannotated getitem consumers never split sequence producers."""
+    import operator
+
+    # Single-branch tuple(seq) feeding torch.stack across scopes (no fork-join merge)
+    gw = fx.Graph()
+    xw = gw.placeholder("x")
+    uw = gw.call_function(torch.unbind, args=(xw, 1))
+    uw.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    uw_side = gw.call_function(torch.neg, args=(xw,))
+    uw_side.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    tw = gw.call_function(tuple, args=(uw,))
+    tw.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    stw = gw.call_function(torch.stack, args=(tw,))
+    stw.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    gw.output((stw, uw_side))
+    gmw = fx.GraphModule(nn.Module(), gw)
+    wsites = partition_choice_sites(gmw)
+    assert _site_containing(wsites, "unbind").site_id == _site_containing(wsites, "stack").site_id
+    _assert_convex_sites(gmw, wsites)
+
+    # list(a) + list(b) feeding torch.stack across scopes
+    g = fx.Graph()
+    x = g.placeholder("x")
+    a = g.call_function(torch.unbind, args=(x, 1))
+    a.meta["nn_module_stack"] = {"pa": ("pa", nn.Module)}
+    a_side = g.call_function(torch.neg, args=(x,))
+    a_side.meta["nn_module_stack"] = {"pa": ("pa", nn.Module)}
+    b = g.call_function(torch.unbind, args=(x, 1))
+    b.meta["nn_module_stack"] = {"pb": ("pb", nn.Module)}
+    b_side = g.call_function(torch.sin, args=(x,))
+    b_side.meta["nn_module_stack"] = {"pb": ("pb", nn.Module)}
+    wrapped_a = g.call_function(list, args=(a,))
+    wrapped_a.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    wrapped_b = g.call_function(list, args=(b,))
+    wrapped_b.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    joined = g.call_function(operator.add, args=(wrapped_a, wrapped_b))
+    joined.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    stacked = g.call_function(torch.stack, args=(joined,))
+    stacked.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    g.output((stacked, a_side, b_side))
+    gm = fx.GraphModule(nn.Module(), g)
+    sites = partition_choice_sites(gm)
+    stack_site = _site_containing(sites, "stack")
+    assert _site_containing(sites, "unbind").site_id == stack_site.site_id
+    assert _site_containing(sites, "unbind_1").site_id == stack_site.site_id
+    _assert_convex_sites(gm, sites)
+
+    # Unannotated call_method("unbind") -> operator.getitem across scopes merges
+    gg = fx.Graph()
+    xg = gg.placeholder("x")
+    ug = gg.call_method("unbind", args=(xg, 1))
+    ug.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    ug_side = gg.call_function(torch.neg, args=(xg,))
+    ug_side.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    gi0 = gg.call_function(operator.getitem, args=(ug, 0))
+    gi0.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    gi1 = gg.call_function(operator.getitem, args=(ug, 1))
+    gi1.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    st = gg.call_function(torch.stack, args=([gi0, gi1],))
+    st.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    gg.output((st, ug_side))
+    gmg = fx.GraphModule(nn.Module(), gg)
+    gsites = partition_choice_sites(gmg)
+    assert _site_containing(gsites, "unbind").site_id == _site_containing(gsites, "getitem").site_id
+    assert _site_containing(gsites, "unbind").site_id == _site_containing(gsites, "getitem_1").site_id
+    _assert_convex_sites(gmg, gsites)
+
+    # Regular tensor op (torch.cat) -> tensor slice getitem stays unmerged
+    gt = fx.Graph()
+    xt = gt.placeholder("x")
+    ct = gt.call_function(torch.cat, args=([xt, xt],), kwargs={"dim": -1})
+    ct.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    ct_side = gt.call_function(torch.neg, args=(xt,))
+    ct_side.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    sl = gt.call_function(operator.getitem, args=(ct, (slice(None), 0)))
+    sl.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    sl_side = gt.call_function(torch.neg, args=(sl,))
+    sl_side.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    gt.output((sl_side, ct_side))
+    gmt = fx.GraphModule(nn.Module(), gt)
+    tsites = partition_choice_sites(gmt)
+    assert _site_containing(tsites, "cat").site_id != _site_containing(tsites, "getitem").site_id
+
+
+def test_choice_site_preserves_sequence_element_specs_and_fallbacks() -> None:
+    """Happy path, single-element, empty, mixed, non-tensor, and bool-dim fallback specs."""
+    import operator
+    from types import SimpleNamespace
+
+    # Multi-element sequence with val metadata crossing into getitem consumer site
+    g = fx.Graph()
+    x = g.placeholder("x")
+    u = g.call_function(torch.unbind, args=(x, 1))
+    u.meta["val"] = (torch.empty(4, 2), torch.empty(4, 3), torch.empty(4, 2))
+    u.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    u_side = g.call_function(torch.neg, args=(x,))
+    u_side.meta["nn_module_stack"] = {"prod": ("prod", nn.Module)}
+    gi = g.call_function(operator.getitem, args=(u, 0))
+    gi.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    gi_side = g.call_function(torch.neg, args=(gi,))
+    gi_side.meta["nn_module_stack"] = {"cons": ("cons", nn.Module)}
+    g.output((gi_side, u_side))
+    gm = fx.GraphModule(nn.Module(), g)
+    sites = partition_choice_sites(gm)
+    prod_site = _site_containing(sites, "unbind")
+    cons_site = _site_containing(sites, "getitem")
+    assert prod_site.site_id != cons_site.site_id
+    expected = (
+        ((4, 2), torch.float32),
+        ((4, 3), torch.float32),
+        ((4, 2), torch.float32),
+    )
+    assert dict(prod_site.output_sequence_specs)["unbind"] == expected
+    assert dict(cons_site.input_sequence_specs)["unbind"] == expected
+
+    # Boundary placeholder sequence specs: single-element, mixed, empty, non-tensor, tensor_meta fallback
+    def _specs_for(meta_dict: dict) -> tuple:
+        gp = fx.Graph()
+        p = gp.placeholder("seq")
+        p.meta.update(meta_dict)
+        st = gp.call_function(torch.stack, args=(p,))
+        gp.output(st)
+        sp = partition_choice_sites(fx.GraphModule(nn.Module(), gp))
+        return sp[0].input_sequence_specs
+
+    # Single-element list
+    assert _specs_for({"val": [torch.empty(2, 4, dtype=torch.float16)]}) == (
+        ("seq", (((2, 4), torch.float16),)),
+    )
+    # Mixed sequence preserves None slots for non-tensor items
+    assert _specs_for({"val": [torch.empty(2, 4), None, 42, torch.empty(2, 4, dtype=torch.int64)]}) == (
+        ("seq", (((2, 4), torch.float32), None, None, ((2, 4), torch.int64))),
+    )
+    # Empty list/tuple yields no sequence specs
+    assert _specs_for({"val": []}) == ()
+    assert _specs_for({"val": ()}) == ()
+    # Non-tensor sequence yields no sequence specs
+    assert _specs_for({"val": [1, 2, 3]}) == ()
+    # Empty val falls through to tensor_meta; bool dim falls back to 1
+    tm = [SimpleNamespace(shape=(2, True, 4), dtype=torch.float32)]
+    assert _specs_for({"val": [], "tensor_meta": tm}) == (
+        ("seq", (((2, 1, 4), torch.float32),)),
+    )

@@ -22,6 +22,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
 import heapq
+import operator
 from typing import Any
 
 import torch
@@ -108,6 +109,19 @@ _ATTN_BRIDGE_OPS: frozenset[str] = frozenset(
     {"div", "mul", "add", "reshape", "view", "transpose", "t", "permute", "contiguous"}
 )
 _MAX_MULTISTREAM_HOPS = 8
+_SEQUENCE_CONSUMER_OP_NAMES: frozenset[str] = frozenset(
+    {
+        "stack",
+        "cat",
+        "concat",
+        "concatenate",
+        "hstack",
+        "vstack",
+        "dstack",
+        "column_stack",
+        "row_stack",
+    }
+)
 _SEQUENCE_CONSUMER_OPS: frozenset[Any] = frozenset(
     {
         torch.stack,
@@ -121,6 +135,36 @@ _SEQUENCE_CONSUMER_OPS: frozenset[Any] = frozenset(
         torch.row_stack,
     }
 )
+_SEQUENCE_PRODUCER_OP_NAMES: frozenset[str] = frozenset(
+    {
+        "unbind",
+        "split",
+        "split_with_sizes",
+        "chunk",
+        "tensor_split",
+        "hsplit",
+        "vsplit",
+        "dsplit",
+        "broadcast_tensors",
+    }
+)
+_SEQUENCE_PRODUCER_OPS: frozenset[Any] = frozenset(
+    {
+        torch.unbind,
+        torch.split,
+        torch.chunk,
+        torch.tensor_split,
+        torch.hsplit,
+        torch.vsplit,
+        torch.dsplit,
+        torch.broadcast_tensors,
+    }
+)
+_SEQUENCE_WRAPPER_OPS: frozenset[Any] = frozenset(
+    {list, tuple, operator.add, operator.concat}
+)
+
+SequenceElementSpec = tuple[tuple[int, ...], torch.dtype] | None
 
 
 @dataclass(frozen=True)
@@ -133,6 +177,8 @@ class ChoiceSiteSpec:
     input_names: tuple[str, ...]
     output_names: tuple[str, ...]
     template_signature: str | None = None
+    input_sequence_specs: tuple[tuple[str, tuple[SequenceElementSpec, ...]], ...] = ()
+    output_sequence_specs: tuple[tuple[str, tuple[SequenceElementSpec, ...]], ...] = ()
 
 
 @dataclass
@@ -199,12 +245,7 @@ def _canonical_op(node: fx.Node, modules: Mapping[str, nn.Module]) -> str | None
         return None
 
     if node.op == "call_function":
-        if getattr(node.target, "namespace", None) == "aten":
-            aname = str(getattr(node.target, "_opname", ""))
-        else:
-            packet = getattr(node.target, "overloadpacket", None)
-            qname = str(getattr(packet, "_qualified_op_name", "")) if packet is not None else ""
-            aname = str(getattr(packet, "__name__", "")) if qname.startswith("aten::") else ""
+        aname = _aten_op_name(node.target)
         if aname:
             aten_map = {
                 "linear": "matmul",
@@ -558,12 +599,97 @@ def _descendants_within(
     return visited
 
 
+def _aten_op_name(target: Any) -> str:
+    """Return the base op name for an ``aten`` overload or packet, else ``""``."""
+    if getattr(target, "namespace", None) == "aten":
+        return str(getattr(target, "_opname", ""))
+    if str(getattr(target, "_qualified_op_name", "")).startswith("aten::"):
+        return str(getattr(target, "__name__", ""))
+    packet = getattr(target, "overloadpacket", None)
+    if packet is not None and str(getattr(packet, "_qualified_op_name", "")).startswith("aten::"):
+        return str(getattr(packet, "__name__", ""))
+    return ""
+
+
+def _sequence_element_specs(node: fx.Node) -> tuple[SequenceElementSpec, ...] | None:
+    """Return per-element ``(shape, dtype)`` specs if ``node`` carries tensor-sequence metadata.
+
+    Returns ``None`` when ``node`` has no ``val``/``tensor_meta`` sequence,
+    when the sequence is empty, or when none of its elements are tensors.
+    Non-tensor entries in a mixed sequence are preserved as ``None``.
+    """
+    for key in ("val", "tensor_meta"):
+        meta = node.meta.get(key)
+        if not isinstance(meta, (tuple, list)) or not meta:
+            continue
+        specs: list[SequenceElementSpec] = []
+        has_tensor = False
+        for item in meta:
+            is_elem = isinstance(item, torch.Tensor) or (
+                key == "tensor_meta" and hasattr(item, "shape") and hasattr(item, "dtype")
+            )
+            if is_elem:
+                has_tensor = True
+                shape = tuple(
+                    int(d) if isinstance(d, int) and not isinstance(d, bool) else 1
+                    for d in item.shape
+                )
+                specs.append((shape, item.dtype))
+            else:
+                specs.append(None)
+        if has_tensor:
+            return tuple(specs)
+    return None
+
+
+def _is_sequence_consumer(node: fx.Node) -> bool:
+    """Return True for ``torch.*`` and ``aten.*`` stack/cat-family ops."""
+    if node.op != "call_function":
+        return False
+    return (
+        node.target in _SEQUENCE_CONSUMER_OPS
+        or _aten_op_name(node.target) in _SEQUENCE_CONSUMER_OP_NAMES
+    )
+
+
+def _is_sequence_producer(node: fx.Node) -> bool:
+    """Return True for ops known to return a list/tuple of tensors."""
+    if node.op == "call_method":
+        return str(node.target) in _SEQUENCE_PRODUCER_OP_NAMES
+    if node.op == "call_function":
+        return (
+            node.target in _SEQUENCE_PRODUCER_OPS
+            or node.target in (list, tuple)
+            or _aten_op_name(node.target) in _SEQUENCE_PRODUCER_OP_NAMES
+        )
+    return False
+
+
 def _sequence_input_node(node: fx.Node) -> fx.Node | None:
     """Return the single FX node feeding a stack/cat-family op, if any."""
-    if node.op != "call_function" or node.target not in _SEQUENCE_CONSUMER_OPS:
+    if not _is_sequence_consumer(node):
         return None
     tensors_arg = node.args[0] if node.args else node.kwargs.get("tensors")
     return tensors_arg if isinstance(tensors_arg, fx.Node) else None
+
+
+def _merge_buckets(
+    buckets: list[_SiteBucket],
+    node_to_bucket: dict[fx.Node, int],
+    src: fx.Node,
+    dst: fx.Node,
+) -> bool:
+    bu = node_to_bucket.get(src)
+    bv = node_to_bucket.get(dst)
+    if bu is None or bv is None or bu == bv:
+        return False
+    for n in list(buckets[bv].nodes):
+        buckets[bu].nodes.add(n)
+        node_to_bucket[n] = bu
+    buckets[bv].nodes.clear()
+    buckets[bu].template_signature = None
+    buckets[bu].template_group_id = None
+    return True
 
 
 def _enforce_sequence_boundaries(
@@ -571,14 +697,15 @@ def _enforce_sequence_boundaries(
     node_to_bucket: dict[fx.Node, int],
     gm: fx.GraphModule,
 ) -> None:
-    """Never split a tensor-sequence producer node from a stack/cat consumer.
+    """Never split a tensor-sequence producer node from a stack/cat or unannotated getitem consumer.
 
     When a node returning a ``tuple``/``list`` of tensors (e.g. ``unbind``,
     ``split``, ``chunk``, or an opaque list builder) is split across a
     ``ChoiceSite`` boundary from a ``torch.stack(seq)``/``torch.cat(seq)``
-    consumer, a missing ``val``/``tensor_meta`` annotation causes the site
-    boundary to degrade to a single tensor placeholder (``torch.stack(act_0)``),
-    failing both ``torch.export`` and FX fallback.
+    (or ``aten.stack``/``aten.cat``) consumer — including through sequence
+    wrappers like ``list``/``tuple``/``operator.add`` — a missing
+    ``val``/``tensor_meta`` annotation causes the site boundary to degrade to a
+    single tensor placeholder (``torch.stack(act_0)``).
     """
     changed = True
     while changed:
@@ -587,18 +714,35 @@ def _enforce_sequence_boundaries(
             if not _is_compute_node(node):
                 continue
             src = _sequence_input_node(node)
-            if src is None or not _is_compute_node(src):
+            if src is not None and _is_compute_node(src):
+                worklist = [src]
+                seen: set[fx.Node] = set()
+                while worklist:
+                    curr = worklist.pop()
+                    if curr in seen or not _is_compute_node(curr):
+                        continue
+                    seen.add(curr)
+                    if _merge_buckets(buckets, node_to_bucket, curr, node):
+                        changed = True
+                    if curr.op == "call_function" and curr.target in _SEQUENCE_WRAPPER_OPS:
+                        for inp in curr.all_input_nodes:
+                            if _is_compute_node(inp) and inp not in seen:
+                                worklist.append(inp)
                 continue
-            bu = node_to_bucket.get(src)
-            bv = node_to_bucket.get(node)
-            if bu is not None and bv is not None and bu != bv:
-                for n in list(buckets[bv].nodes):
-                    buckets[bu].nodes.add(n)
-                    node_to_bucket[n] = bu
-                buckets[bv].nodes.clear()
-                buckets[bu].template_signature = None
-                buckets[bu].template_group_id = None
-                changed = True
+            if (
+                node.op == "call_function"
+                and node.target is operator.getitem
+                and node.args
+                and isinstance(node.args[0], fx.Node)
+            ):
+                seq_src = node.args[0]
+                if (
+                    _is_compute_node(seq_src)
+                    and _is_sequence_producer(seq_src)
+                    and _sequence_element_specs(seq_src) is None
+                ):
+                    if _merge_buckets(buckets, node_to_bucket, seq_src, node):
+                        changed = True
 
 
 def _enforce_epilogue_boundaries(
@@ -975,6 +1119,17 @@ def partition_choice_sites(
         site_digest = hashlib.sha256(site_payload.encode("utf-8")).hexdigest()
         site_id = f"site_{idx:04d}_{site_digest[:12]}"
 
+        input_seq_specs: list[tuple[str, tuple[SequenceElementSpec, ...]]] = []
+        for n in boundary_inputs:
+            seq_spec = _sequence_element_specs(n)
+            if seq_spec is not None:
+                input_seq_specs.append((n.name, seq_spec))
+        output_seq_specs: list[tuple[str, tuple[SequenceElementSpec, ...]]] = []
+        for n in boundary_outputs:
+            seq_spec = _sequence_element_specs(n)
+            if seq_spec is not None:
+                output_seq_specs.append((n.name, seq_spec))
+
         specs.append(
             ChoiceSiteSpec(
                 site_id=site_id,
@@ -983,6 +1138,8 @@ def partition_choice_sites(
                 input_names=input_names,
                 output_names=output_names,
                 template_signature=bucket.template_signature,
+                input_sequence_specs=tuple(input_seq_specs),
+                output_sequence_specs=tuple(output_seq_specs),
             )
         )
 

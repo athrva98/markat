@@ -1,0 +1,2 @@
+### Fixed
+- Extend `partition_choice_sites` in `markat.egraph.choice_partitioner` to recognize `aten.*` stack/cat-family sequence consumers (both overloads and packets), follow sequence wrappers (`list`, `tuple`, `operator.add`, `operator.concat`) back to their sequence producers, keep unannotated sequence producers grouped with `operator.getitem` consumers, and preserve per-element `(shape, dtype)` sequence metadata on `ChoiceSiteSpec` (`input_sequence_specs` / `output_sequence_specs`) with empty, single-element, mixed, non-tensor, and `tensor_meta` fallbacks.
