@@ -1059,3 +1059,112 @@ fn contiguity_and_fanout_semilattice_laws() {
     assert_eq!(eg.meta(a).fanout, 2); // contiguous(a) and clone(a, 1)
     let _ = c_b;
 }
+
+#[test]
+fn eager_scalar_dtype_and_overflow_guards() {
+    let mut eg = EGraph::new().with_eager_simplify(true);
+    let mk_s = |eg: &mut EGraph, v: f64, dt: &str| {
+        eg.add(
+            ENode::new("scalar", Vec::new(), vec![Attr::float(v)]),
+            Some(scalar_meta(v, dt)),
+        )
+    };
+    let s_meta = |dt: &str| ClassMeta {
+        shape: Some(Vec::new()),
+        dtype: Some(dt.to_string()),
+        is_const: true,
+        ..ClassMeta::default()
+    };
+
+    // Integer division must not fold to a fractional scalar literal.
+    let i3 = mk_s(&mut eg, 3.0, "torch.int32");
+    let i2 = mk_s(&mut eg, 2.0, "torch.int32");
+    let idiv = eg.add(
+        ENode::new("div", vec![i3, i2], Vec::new()),
+        Some(s_meta("torch.int32")),
+    );
+    assert_eq!(eg.meta(idiv).scalar_val, None);
+
+    // Valid integer arithmetic within dtype bounds folds.
+    let i8_10 = mk_s(&mut eg, 10.0, "torch.int8");
+    let i8_20 = mk_s(&mut eg, 20.0, "torch.int8");
+    let i8_30 = eg.add(
+        ENode::new("add", vec![i8_10, i8_20], Vec::new()),
+        Some(s_meta("torch.int8")),
+    );
+    assert_eq!(eg.meta(i8_30).scalar_val, Some(30.0));
+
+    // Narrow integer overflow and neg(-128) in int8 decline.
+    let i8_100 = mk_s(&mut eg, 100.0, "torch.int8");
+    let i8_ovf = eg.add(
+        ENode::new("add", vec![i8_100, i8_100], Vec::new()),
+        Some(s_meta("torch.int8")),
+    );
+    assert_eq!(eg.meta(i8_ovf).scalar_val, None);
+    let i8_min = mk_s(&mut eg, -128.0, "torch.int8");
+    let i8_neg_ovf = eg.add(
+        ENode::new("neg", vec![i8_min], Vec::new()),
+        Some(s_meta("torch.int8")),
+    );
+    assert_eq!(eg.meta(i8_neg_ovf).scalar_val, None);
+
+    // uint8, int16, uint16, uint32, int64, uint64 bounds checks.
+    for (dt, a, b, op, expected) in [
+        ("torch.uint8", 200.0, 55.0, "add", Some(255.0)),
+        ("torch.uint8", 200.0, 56.0, "add", None),
+        ("torch.int16", 32000.0, 767.0, "add", Some(32767.0)),
+        ("torch.int16", 32000.0, 768.0, "add", None),
+        ("torch.uint16", 65000.0, 535.0, "add", Some(65535.0)),
+        ("torch.uint16", 65000.0, 536.0, "add", None),
+        (
+            "torch.uint32",
+            4_000_000_000.0,
+            294_967_295.0,
+            "add",
+            Some(4_294_967_295.0),
+        ),
+        ("torch.uint32", 4_000_000_000.0, 294_967_296.0, "add", None),
+        ("torch.int64", 1_000_000.0, 2.0, "mul", Some(2_000_000.0)),
+        ("torch.int64", 9_007_199_254_740_992.0, 2.0, "add", None),
+        ("torch.uint64", 10.0, 5.0, "sub", Some(5.0)),
+        ("torch.uint64", 5.0, 10.0, "sub", None),
+        ("torch.float16", 100.0, 200.0, "add", Some(300.0)),
+        ("torch.float16", 50000.0, 50000.0, "add", None),
+        ("torch.bfloat16", 1e30, 1e30, "add", Some(2e30)),
+        ("torch.bfloat16", 3e38, 3e38, "add", None),
+        ("torch.float32", 3e38, 3e38, "add", None),
+        ("torch.float64", 1e300, 1e300, "add", Some(2e300)),
+        ("torch.complex64", 1.0, 2.0, "add", None),
+    ] {
+        let mut g = EGraph::new().with_eager_simplify(true);
+        let la = mk_s(&mut g, a, dt);
+        let lb = mk_s(&mut g, b, dt);
+        let out = g.add(ENode::new(op, vec![la, lb], Vec::new()), Some(s_meta(dt)));
+        assert_eq!(g.meta(out).scalar_val, expected, "case {dt} {a} {op} {b}");
+    }
+
+    // Output dtype mismatch (cast) declines eager scalar fold.
+    let mut eg_cast = EGraph::new().with_eager_simplify(true);
+    let f2 = mk_s(&mut eg_cast, 2.0, "torch.float32");
+    let f3 = mk_s(&mut eg_cast, 3.0, "torch.float32");
+    let cast_out = eg_cast.add(
+        ENode::new("add", vec![f2, f3], Vec::new()),
+        Some(s_meta("torch.float16")),
+    );
+    assert_eq!(eg_cast.meta(cast_out).scalar_val, None);
+
+    // Untyped scalar negation still folds when finite.
+    let mut eg_u = EGraph::new().with_eager_simplify(true);
+    let untyped = eg_u.add(
+        ENode::new("scalar", Vec::new(), vec![Attr::float(2.0)]),
+        Some(ClassMeta {
+            shape: Some(Vec::new()),
+            dtype: None,
+            is_const: true,
+            scalar_val: Some(2.0),
+            ..ClassMeta::default()
+        }),
+    );
+    let untyped_neg = eg_u.add(ENode::new("neg", vec![untyped], Vec::new()), None);
+    assert_eq!(eg_u.meta(untyped_neg).scalar_val, Some(-2.0));
+}

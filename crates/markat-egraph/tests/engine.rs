@@ -8526,3 +8526,459 @@ fn pressured_saturation_runs_shrinking_before_expansive() {
     // the legacy order pins at the 40 cap with the chain unexplored.
     assert_eq!(eg.num_nodes(), 38);
 }
+
+#[test]
+fn flat_ac_mul_const_assoc_gathers_constants_and_guards() {
+    let f32_meta = |s: &[i64], is_const: bool| ClassMeta {
+        shape: shape(s),
+        dtype: Some("torch.float32".to_string()),
+        is_const,
+        ..ClassMeta::default()
+    };
+    let f32_scalar = |eg: &mut EGraph, v: f64| {
+        eg.add(
+            ENode::new("scalar", Vec::new(), vec![Attr::float(v)]),
+            Some(ClassMeta {
+                shape: Some(Vec::new()),
+                dtype: Some("torch.float32".to_string()),
+                is_const: true,
+                scalar_val: Some(v),
+                ..ClassMeta::default()
+            }),
+        )
+    };
+
+    // Happy path: mul(mul(c1, x), mul(c2, mul(c3, y))) gathers all 3 constants in 1 iteration.
+    let mut eg = EGraph::new();
+    let x = leaf(&mut eg, "x", &[4], false);
+    let y = leaf(&mut eg, "y", &[4], false);
+    let c1 = f32_scalar(&mut eg, 2.0);
+    let c2 = f32_scalar(&mut eg, 3.0);
+    let c3 = f32_scalar(&mut eg, 4.0);
+    let c1x = eg.add(
+        ENode::new("mul", vec![c1, x], Vec::new()),
+        Some(f32_meta(&[4], false)),
+    );
+    let c3y = eg.add(
+        ENode::new("mul", vec![c3, y], Vec::new()),
+        Some(f32_meta(&[4], false)),
+    );
+    let c2c3y = eg.add(
+        ENode::new("mul", vec![c2, c3y], Vec::new()),
+        Some(f32_meta(&[4], false)),
+    );
+    let root = eg.add(
+        ENode::new("mul", vec![c1x, c2c3y], Vec::new()),
+        Some(f32_meta(&[4], false)),
+    );
+
+    let triggered = saturate(&mut eg, &["mul_const_assoc".to_string()], 1, 200);
+    assert_eq!(triggered, vec!["mul_const_assoc".to_string()]);
+    let root_id = eg.find(root);
+    let root_nodes = eg.class(root_id).expect("root").nodes.clone();
+    let found_gathered = root_nodes.iter().any(|n| {
+        n.op == "mul"
+            && n.args.len() == 2
+            && eg.meta(n.args[1]).scalar_val == Some(24.0)
+            && eg.meta(n.args[1]).is_const
+    });
+    assert!(
+        found_gathered,
+        "expected gathered constant 24.0 in {root_nodes:?}"
+    );
+
+    // Tensor-constant path with const_bounds + finite interval path.
+    let mut eg_tc = EGraph::new();
+    let bounded_act = |eg: &mut EGraph, name: &str| {
+        eg.add(
+            ENode::new("leaf", Vec::new(), vec![Attr::Str(name.to_string())]),
+            Some(ClassMeta {
+                shape: shape(&[4]),
+                dtype: Some("torch.float32".to_string()),
+                interval: Some((0.5, 2.0)),
+                ..ClassMeta::default()
+            }),
+        )
+    };
+    let bounded_mul = || {
+        Some(ClassMeta {
+            shape: shape(&[4]),
+            dtype: Some("torch.float32".to_string()),
+            interval: Some((0.5, 4.0)),
+            ..ClassMeta::default()
+        })
+    };
+    let tx = bounded_act(&mut eg_tc, "tx");
+    let ty = bounded_act(&mut eg_tc, "ty");
+    let mk_tc = |eg: &mut EGraph, name: &str, lo: f64, hi: f64| {
+        eg.add(
+            ENode::new("const", Vec::new(), vec![Attr::Str(name.to_string())]),
+            Some(ClassMeta {
+                shape: shape(&[4]),
+                dtype: Some("torch.float32".to_string()),
+                is_const: true,
+                const_bounds: Some((hi, lo, false)),
+                interval: Some((lo, hi)),
+                ..ClassMeta::default()
+            }),
+        )
+    };
+    let tc1 = mk_tc(&mut eg_tc, "tc1", 1.0, 2.0);
+    let tc2 = mk_tc(&mut eg_tc, "tc2", 1.0, 3.0);
+    let tc3 = mk_tc(&mut eg_tc, "tc3", 1.0, 4.0);
+    let t1x = eg_tc.add(ENode::new("mul", vec![tc1, tx], Vec::new()), bounded_mul());
+    let t3y = eg_tc.add(ENode::new("mul", vec![tc3, ty], Vec::new()), bounded_mul());
+    let t23y = eg_tc.add(ENode::new("mul", vec![tc2, t3y], Vec::new()), bounded_mul());
+    let troot = eg_tc.add(
+        ENode::new("mul", vec![t1x, t23y], Vec::new()),
+        bounded_mul(),
+    );
+    let triggered_tc = saturate(&mut eg_tc, &["mul_const_assoc".to_string()], 1, 200);
+    assert_eq!(triggered_tc, vec!["mul_const_assoc".to_string()]);
+    let troot_id = eg_tc.find(troot);
+    let tc_nodes = eg_tc.class(troot_id).expect("troot").nodes.clone();
+    assert!(tc_nodes.iter().any(|n| {
+        n.op == "mul"
+            && n.args.len() == 2
+            && eg_tc.meta(n.args[1]).const_bounds == Some((24.0, 1.0, false))
+            && eg_tc.meta(n.args[1]).interval == Some((1.0, 24.0))
+    }));
+
+    // Refusal guards: each must decline without adding nodes.
+    let assert_declines = |setup: &dyn Fn(&mut EGraph)| {
+        let mut eg_r = EGraph::new();
+        setup(&mut eg_r);
+        let before = eg_r.num_nodes();
+        let fired = saturate(&mut eg_r, &["mul_const_assoc".to_string()], 1, 200);
+        assert!(fired.is_empty(), "expected decline, got {fired:?}");
+        assert_eq!(eg_r.num_nodes(), before, "declined rule mutated e-graph");
+    };
+
+    // 1. Overflowing scalar product (1e20 * 1e20 * 2.0 in float32).
+    assert_declines(&|g| {
+        let a = leaf(g, "a", &[4], false);
+        let b = leaf(g, "b", &[4], false);
+        let c1 = f32_scalar(g, 1e20);
+        let c2 = f32_scalar(g, 1e20);
+        let c3 = f32_scalar(g, 2.0);
+        let l = g.add(
+            ENode::new("mul", vec![c1, a], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r0 = g.add(
+            ENode::new("mul", vec![c3, b], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r = g.add(
+            ENode::new("mul", vec![c2, r0], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        g.add(
+            ENode::new("mul", vec![l, r], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+    });
+
+    // 2. Subnormal scalar product (1e-22 * 1e-22 * 2.0 in float32).
+    assert_declines(&|g| {
+        let a = leaf(g, "a", &[4], false);
+        let b = leaf(g, "b", &[4], false);
+        let c1 = f32_scalar(g, 1e-22);
+        let c2 = f32_scalar(g, 1e-22);
+        let c3 = f32_scalar(g, 2.0);
+        let l = g.add(
+            ENode::new("mul", vec![c1, a], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r0 = g.add(
+            ENode::new("mul", vec![c3, b], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r = g.add(
+            ENode::new("mul", vec![c2, r0], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        g.add(
+            ENode::new("mul", vec![l, r], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+    });
+
+    // 3. Non-broadcastable tensor constants (3,) vs (4,).
+    assert_declines(&|g| {
+        let a = leaf(g, "a", &[1], false);
+        let b = leaf(g, "b", &[1], false);
+        let mk = |g: &mut EGraph, n: &str, d: i64| {
+            g.add(
+                ENode::new("const", Vec::new(), vec![Attr::Str(n.to_string())]),
+                Some(ClassMeta {
+                    shape: shape(&[d]),
+                    dtype: Some("torch.float32".to_string()),
+                    is_const: true,
+                    const_bounds: Some((2.0, 1.0, false)),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let c1 = mk(g, "c1", 3);
+        let c2 = mk(g, "c2", 4);
+        let c3 = mk(g, "c3", 1);
+        let l = g.add(
+            ENode::new("mul", vec![c1, a], Vec::new()),
+            Some(f32_meta(&[3], false)),
+        );
+        let r0 = g.add(
+            ENode::new("mul", vec![c3, b], Vec::new()),
+            Some(f32_meta(&[1], false)),
+        );
+        let r = g.add(
+            ENode::new("mul", vec![c2, r0], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        g.add(
+            ENode::new("mul", vec![l, r], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+    });
+
+    // 4. Mixed dtype tag (float16 constant inside float32 mul).
+    assert_declines(&|g| {
+        let a = leaf(g, "a", &[4], false);
+        let b = leaf(g, "b", &[4], false);
+        let c1 = f32_scalar(g, 2.0);
+        let c2 = f32_scalar(g, 3.0);
+        let c3_f16 = g.add(
+            ENode::new("scalar", Vec::new(), vec![Attr::float(4.0)]),
+            Some(ClassMeta {
+                shape: Some(Vec::new()),
+                dtype: Some("torch.float16".to_string()),
+                is_const: true,
+                scalar_val: Some(4.0),
+                ..ClassMeta::default()
+            }),
+        );
+        let l = g.add(
+            ENode::new("mul", vec![c1, a], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r0 = g.add(
+            ENode::new("mul", vec![c3_f16, b], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r = g.add(
+            ENode::new("mul", vec![c2, r0], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        g.add(
+            ENode::new("mul", vec![l, r], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+    });
+
+    // 5. Unbounded interval on non-const term declines.
+    assert_declines(&|g| {
+        let a = g.add(
+            ENode::new("leaf", Vec::new(), vec![Attr::Str("a".to_string())]),
+            Some(ClassMeta {
+                shape: shape(&[4]),
+                dtype: Some("torch.float32".to_string()),
+                interval: Some((f64::NEG_INFINITY, f64::INFINITY)),
+                ..ClassMeta::default()
+            }),
+        );
+        let b = leaf(g, "b", &[4], false);
+        let c1 = f32_scalar(g, 2.0);
+        let c2 = f32_scalar(g, 3.0);
+        let c3 = f32_scalar(g, 4.0);
+        let l = g.add(
+            ENode::new("mul", vec![c1, a], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r0 = g.add(
+            ENode::new("mul", vec![c3, b], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r = g.add(
+            ENode::new("mul", vec![c2, r0], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        g.add(
+            ENode::new("mul", vec![l, r], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+    });
+
+    // 6. Missing const_bounds on tensor constant declines.
+    assert_declines(&|g| {
+        let a = leaf(g, "a", &[4], false);
+        let b = leaf(g, "b", &[4], false);
+        let mk = |g: &mut EGraph, n: &str| {
+            g.add(
+                ENode::new("const", Vec::new(), vec![Attr::Str(n.to_string())]),
+                Some(f32_meta(&[4], true)),
+            )
+        };
+        let c1 = mk(g, "c1");
+        let c2 = mk(g, "c2");
+        let c3 = mk(g, "c3");
+        let l = g.add(
+            ENode::new("mul", vec![c1, a], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r0 = g.add(
+            ENode::new("mul", vec![c3, b], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r = g.add(
+            ENode::new("mul", vec![c2, r0], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        g.add(
+            ENode::new("mul", vec![l, r], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+    });
+
+    // 7. Boundary: only 2 non-adjacent constants declines flat AC path.
+    assert_declines(&|g| {
+        let a = leaf(g, "a", &[4], false);
+        let b = leaf(g, "b", &[4], false);
+        let c1 = f32_scalar(g, 2.0);
+        let c2 = f32_scalar(g, 3.0);
+        let l = g.add(
+            ENode::new("mul", vec![c1, a], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        let r = g.add(
+            ENode::new("mul", vec![c2, b], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+        g.add(
+            ENode::new("mul", vec![l, r], Vec::new()),
+            Some(f32_meta(&[4], false)),
+        );
+    });
+}
+
+#[test]
+fn semi_naive_delta_depth2_and_thread_determinism() {
+    use markat_egraph_rs::ematching::{ematch, ematch_delta, ematch_delta_with_threads, Pattern};
+
+    // Empty graph fallback.
+    let mut empty = EGraph::new();
+    let pat = Pattern::op(
+        "add",
+        vec![
+            Pattern::op(
+                "mul",
+                vec![
+                    Pattern::op("neg", vec![Pattern::var("x")]),
+                    Pattern::var("y"),
+                ],
+            ),
+            Pattern::var("z"),
+        ],
+    );
+    assert_eq!(ematch_delta(&mut empty, &pat, 0), (Vec::new(), 0));
+    assert_eq!(ematch_delta(&mut empty, &pat, 1), (Vec::new(), 0));
+
+    // Build background subgraphs at epoch 1.
+    let mut eg = EGraph::new();
+    for i in 0..8 {
+        let x = leaf(&mut eg, &format!("x{i}"), &[4], false);
+        let y = leaf(&mut eg, &format!("y{i}"), &[4], false);
+        let z = leaf(&mut eg, &format!("z{i}"), &[4], false);
+        let nx = eg.add(
+            ENode::new("neg", vec![x], Vec::new()),
+            Some(meta(&[4], false)),
+        );
+        let m = eg.add(
+            ENode::new("mul", vec![nx, y], Vec::new()),
+            Some(meta(&[4], false)),
+        );
+        eg.add(
+            ENode::new("add", vec![m, z], Vec::new()),
+            Some(meta(&[4], false)),
+        );
+    }
+    let full_e1 = ematch(&mut eg, &pat);
+    assert_eq!(full_e1.len(), 8);
+    let e1 = eg.advance_epoch();
+    let (none_after, none_inspected) = ematch_delta(&mut eg, &pat, e1);
+    assert!(none_after.is_empty());
+    assert_eq!(none_inspected, 0);
+
+    // Update ONLY the deepest `neg` class (depth 2) of item 3 by merging in a new leaf-neg.
+    let target_x = leaf(&mut eg, "x3", &[4], false);
+    let target_nx = eg.add(
+        ENode::new("neg", vec![target_x], Vec::new()),
+        Some(meta(&[4], false)),
+    );
+    let fresh = leaf(&mut eg, "fresh", &[4], false);
+    let fresh_nx = eg.add(
+        ENode::new("neg", vec![fresh], Vec::new()),
+        Some(meta(&[4], false)),
+    );
+    eg.merge(target_nx, fresh_nx);
+    eg.rebuild();
+
+    let (delta_matches, delta_inspected) = ematch_delta(&mut eg, &pat, e1);
+    assert!(!delta_matches.is_empty());
+    assert!(
+        delta_inspected < 8 * 3,
+        "expected delta scan, got {delta_inspected}"
+    );
+    let target_root = full_e1[3].0;
+    assert!(delta_matches
+        .iter()
+        .all(|(cid, _)| eg.find(*cid) == eg.find(target_root)));
+
+    // Exact determinism across thread counts and Pattern::Var fallback with since_epoch > 0.
+    let (m1, i1) = ematch_delta_with_threads(&mut eg, &pat, 0, 1);
+    let (m4, i4) = ematch_delta_with_threads(&mut eg, &pat, 0, 4);
+    assert_eq!(m1, m4);
+    assert_eq!(i1, i4);
+    let (d1, di1) = ematch_delta_with_threads(&mut eg, &pat, e1, 1);
+    let (d4, di4) = ematch_delta_with_threads(&mut eg, &pat, e1, 4);
+    assert_eq!(d1, d4);
+    assert_eq!(di1, di4);
+
+    let var_pat = Pattern::var("any");
+    let (v0, _) = ematch_delta(&mut eg, &var_pat, 0);
+    let (v_pos, _) = ematch_delta(&mut eg, &var_pat, e1);
+    assert_eq!(v0, v_pos);
+}
+
+#[test]
+fn flat_ac_nested_cat_negative_axis_matmul_fuses_in_one_iteration() {
+    let mut eg = EGraph::new();
+    let x0 = leaf(&mut eg, "x0", &[2, 3], false);
+    let x1 = leaf(&mut eg, "x1", &[2, 5], false);
+    let x2 = leaf(&mut eg, "x2", &[2, 4], false);
+    let w0 = leaf(&mut eg, "w0", &[3, 6], true);
+    let w1 = leaf(&mut eg, "w1", &[5, 6], true);
+    let w2 = leaf(&mut eg, "w2", &[4, 6], true);
+    let cat_x01 = eg.add(
+        ENode::new("cat", vec![x0, x1], vec![Attr::Int(-1)]),
+        Some(meta(&[2, 8], false)),
+    );
+    let cat_x = eg.add(
+        ENode::new("cat", vec![cat_x01, x2], vec![Attr::Int(-1)]),
+        Some(meta(&[2, 12], false)),
+    );
+    let cat_w12 = eg.add(
+        ENode::new("cat", vec![w1, w2], vec![Attr::Int(0)]),
+        Some(meta(&[9, 6], true)),
+    );
+    let cat_w = eg.add(
+        ENode::new("cat", vec![w0, cat_w12], vec![Attr::Int(0)]),
+        Some(meta(&[12, 6], true)),
+    );
+    let mm = eg.add(
+        ENode::new("matmul", vec![cat_x, cat_w], Vec::new()),
+        Some(meta(&[2, 6], false)),
+    );
+    let triggered = saturate(&mut eg, &["concat_matmul_fuse".to_string()], 1, 500);
+    assert_eq!(triggered, vec!["concat_matmul_fuse".to_string()]);
+    assert!(node_ops(&mut eg, mm).contains(&"add".to_string()));
+}

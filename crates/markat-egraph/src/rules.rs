@@ -1060,7 +1060,7 @@ pub fn interval_reassoc_check(
 /// materialised in: `(largest finite value, smallest positive subnormal,
 /// smallest positive normal)`.
 /// Mirrors `_FLOAT_EXTREMES` in `rules.py`.
-fn float_extremes(tag: &str) -> Option<(f64, f64, f64)> {
+pub(crate) fn float_extremes(tag: &str) -> Option<(f64, f64, f64)> {
     match tag {
         "float16" => Some((65504.0, 5.960464477539063e-08, 6.103515625e-05)),
         "bfloat16" => Some((
@@ -1560,6 +1560,147 @@ fn flat_const_cancel(eg: &mut EGraph, cid: usize) -> Option<usize> {
         acc = add_node(eg, "sub", vec![acc, n], cid_meta.clone());
     }
     Some(acc)
+}
+
+/// Flatten an associative `mul` chain whose visited classes share `expected_tag`.
+fn flatten_mul_typed(
+    eg: &mut EGraph,
+    cid: usize,
+    expected_tag: &str,
+    visiting: &mut FastSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    let root = eg.find(cid);
+    if visiting.len() >= 64 || !visiting.insert(root) {
+        out.push(root);
+        return;
+    }
+    let root_tag = dtype_tag_of(&meta(eg, root).dtype).to_string();
+    let child_pair = if expected_tag.is_empty() || root_tag.is_empty() || root_tag == expected_tag {
+        nodes_of(eg, root).into_iter().find_map(|n| {
+            if n.op == "mul" && n.args.len() == 2 {
+                Some((n.args[0], n.args[1]))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Some((lhs, rhs)) = child_pair {
+        flatten_mul_typed(eg, lhs, expected_tag, visiting, out);
+        flatten_mul_typed(eg, rhs, expected_tag, visiting, out);
+    } else {
+        out.push(root);
+    }
+    visiting.remove(&root);
+}
+
+/// Flat AC constant-gathering for N-way `mul` chains (>= 3 terms, >= 3 constants).
+///
+/// Pre-validates every pairwise constant combination (broadcast shape, dtype tag,
+/// scalar/tensor overflow and subnormal guards, and interval finiteness) before
+/// inserting any e-node so a refusal leaves the e-graph untouched.
+fn flat_mul_const_assoc(eg: &mut EGraph, cid: usize, cid_meta: ClassMeta) -> Option<usize> {
+    let outer_tag = dtype_tag_of(&cid_meta.dtype).to_string();
+    let mut visiting = FastSet::default();
+    let mut terms = Vec::new();
+    flatten_mul_typed(eg, cid, &outer_tag, &mut visiting, &mut terms);
+    if terms.len() < 3 {
+        return None;
+    }
+    let mut non_consts = Vec::new();
+    let mut consts = Vec::new();
+    let mut any_interval = false;
+    for t in terms {
+        let mt = meta(eg, t);
+        let t_tag = dtype_tag_of(&mt.dtype);
+        if !outer_tag.is_empty() && !t_tag.is_empty() && t_tag != outer_tag {
+            return None;
+        }
+        if mt.interval.is_some() {
+            any_interval = true;
+        }
+        if mt.is_const {
+            consts.push(t);
+        } else {
+            non_consts.push(t);
+        }
+    }
+    if consts.len() < 3 || non_consts.is_empty() {
+        return None;
+    }
+    if any_interval {
+        let non_finite = non_consts.iter().chain(consts.iter()).any(|&t| {
+            let mt = meta(eg, t);
+            matches!(derived_interval(&mt), Some((lo, hi)) if !lo.is_finite() || !hi.is_finite())
+        });
+        if non_finite {
+            return None;
+        }
+    }
+    let mut step_metas: Vec<ClassMeta> = Vec::with_capacity(consts.len() - 1);
+    let mut acc_meta = meta(eg, consts[0]);
+    for &c in &consts[1..] {
+        let mb = meta(eg, c);
+        let comb_shape = infer_broadcast_shape(&acc_meta.shape, &mb.shape);
+        if comb_shape.is_none() && (acc_meta.shape.is_some() || mb.shape.is_some()) {
+            return None;
+        }
+        let tag = const_float_tag(&cid_meta.dtype, &acc_meta.dtype);
+        let mut comb_bounds = None;
+        if let (Some(first), Some(second)) = (acc_meta.scalar_val, mb.scalar_val) {
+            if mul_const_refused(first, second, &tag) {
+                return None;
+            }
+        } else {
+            let bounds = tensor_bounds_or_none(&acc_meta, &mb)?;
+            if mul_tensor_const_refused(&acc_meta, &mb, bounds, &tag) {
+                return None;
+            }
+            comb_bounds = Some(product_const_bounds(bounds.0, bounds.1));
+        }
+        let comb_interval = if acc_meta.interval.is_some() || mb.interval.is_some() {
+            match (derived_interval(&acc_meta), derived_interval(&mb)) {
+                (Some(iy), Some(iz)) => Some(interval_mul(iy, iz)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let comb_val = match (acc_meta.scalar_val, mb.scalar_val) {
+            (Some(a), Some(b)) => Some(a * b),
+            _ => None,
+        };
+        let next_meta = ClassMeta {
+            conflict: None,
+            shape: comb_shape,
+            dtype: acc_meta.dtype.clone().or_else(|| mb.dtype.clone()),
+            is_const: true,
+            scalar_val: comb_val,
+            const_bounds: comb_bounds,
+            interval: comb_interval,
+            contiguity: None,
+            fanout: 0,
+            error_bound: None,
+        };
+        acc_meta = next_meta.clone();
+        step_metas.push(next_meta);
+    }
+    let mut acc_const = consts[0];
+    for (&c, step_meta) in consts[1..].iter().zip(step_metas) {
+        acc_const = add_node(eg, "mul", vec![acc_const, c], step_meta);
+    }
+    let mut acc_non_const = non_consts[0];
+    for &nc in &non_consts[1..] {
+        acc_non_const = add_node(eg, "mul", vec![acc_non_const, nc], cid_meta.clone());
+    }
+    Some(add_node(
+        eg,
+        "mul",
+        vec![acc_non_const, acc_const],
+        cid_meta,
+    ))
 }
 
 /// Flatten an associative binary op (`add` or `mul`) into its leaf operand classes.
@@ -3574,15 +3715,15 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let my = meta(eg, y);
             let mz = meta(eg, z);
             let cid_meta = meta(eg, cid);
-            if !(my.is_const && mz.is_const) {
+            let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
+            if interval_reassoc_check("mul", [&mx, &my, &mz], &tag, 1, 1).is_err() {
                 return None;
+            }
+            if !(my.is_const && mz.is_const) {
+                return flat_mul_const_assoc(eg, cid, cid_meta);
             }
             let comb_shape = infer_broadcast_shape(&my.shape, &mz.shape);
             if comb_shape.is_none() && (my.shape.is_some() || mz.shape.is_some()) {
-                return None;
-            }
-            let tag = const_float_tag(&cid_meta.dtype, &my.dtype);
-            if interval_reassoc_check("mul", [&mx, &my, &mz], &tag, 1, 1).is_err() {
                 return None;
             }
             let mut comb_bounds = None;

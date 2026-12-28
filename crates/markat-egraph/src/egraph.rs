@@ -645,6 +645,29 @@ impl EGraph {
         out.shape.is_some() && out.shape == x_class.meta.shape
     }
 
+    fn eager_scalar_result_ok(op: &str, val: f64, tag: &str) -> bool {
+        if !val.is_finite() {
+            return false;
+        }
+        if let Some((max_finite, _, _)) = crate::rules::float_extremes(tag) {
+            return val.abs() <= max_finite;
+        }
+        if op == "div" || val.fract() != 0.0 {
+            return false;
+        }
+        match tag {
+            "int8" => (-128.0..=127.0).contains(&val),
+            "uint8" => (0.0..=255.0).contains(&val),
+            "int16" => (-32768.0..=32767.0).contains(&val),
+            "uint16" => (0.0..=65535.0).contains(&val),
+            "int32" => (-2_147_483_648.0..=2_147_483_647.0).contains(&val),
+            "uint32" => (0.0..=4_294_967_295.0).contains(&val),
+            "int64" => val.abs() <= 9_007_199_254_740_992.0,
+            "uint64" => (0.0..=9_007_199_254_740_992.0).contains(&val),
+            _ => false,
+        }
+    }
+
     fn try_eager_fold(&mut self, canonical: &ENode, meta: Option<&ClassMeta>) -> Option<usize> {
         match (canonical.op.as_str(), canonical.args.as_slice()) {
             ("neg", &[inner]) => {
@@ -669,8 +692,14 @@ impl EGraph {
                     }
                 }
                 if let (Some(v), Some(sh)) = (scalar_val, inner_shape) {
-                    if sh.is_empty() && (-v).is_finite() {
-                        let out_dtype = meta.and_then(|m| m.dtype.clone()).or(inner_dtype);
+                    let out_dtype = meta.and_then(|m| m.dtype.clone()).or(inner_dtype);
+                    let tag = Self::eager_dtype_tag(&out_dtype);
+                    let ok = if tag.is_empty() {
+                        (-v).is_finite()
+                    } else {
+                        Self::eager_scalar_result_ok("neg", -v, tag)
+                    };
+                    if sh.is_empty() && ok {
                         return Some(self.add_raw(
                             ENode::new("scalar", Vec::new(), vec![Attr::float(-v)]),
                             Some(ClassMeta {
@@ -747,23 +776,32 @@ impl EGraph {
                                 "div" if b != 0.0 => Some(a / b),
                                 _ => None,
                             };
-                            if let Some(val) = res.filter(|v| v.is_finite()) {
-                                let out_dtype = meta.and_then(|m| m.dtype.clone()).or(l_dtype);
-                                return Some(self.add_raw(
-                                    ENode::new("scalar", Vec::new(), vec![Attr::float(val)]),
-                                    Some(ClassMeta {
-                                        conflict: None,
-                                        shape: Some(Vec::new()),
-                                        dtype: out_dtype,
-                                        is_const: true,
-                                        scalar_val: Some(val),
-                                        const_bounds: None,
-                                        interval: None,
-                                        contiguity: None,
-                                        fanout: 0,
-                                        error_bound: None,
-                                    }),
-                                ));
+                            if let Some(val) =
+                                res.filter(|&v| Self::eager_scalar_result_ok(op, v, l_tag))
+                            {
+                                let out_dtype =
+                                    meta.and_then(|m| m.dtype.as_ref()).or(l_dtype.as_ref());
+                                let out_tag = out_dtype
+                                    .map(|d| d.strip_prefix("torch.").unwrap_or(d))
+                                    .unwrap_or("");
+                                if out_tag == l_tag {
+                                    let out_dtype = out_dtype.cloned();
+                                    return Some(self.add_raw(
+                                        ENode::new("scalar", Vec::new(), vec![Attr::float(val)]),
+                                        Some(ClassMeta {
+                                            conflict: None,
+                                            shape: Some(Vec::new()),
+                                            dtype: out_dtype,
+                                            is_const: true,
+                                            scalar_val: Some(val),
+                                            const_bounds: None,
+                                            interval: None,
+                                            contiguity: None,
+                                            fanout: 0,
+                                            error_bound: None,
+                                        }),
+                                    ));
+                                }
                             }
                         }
                     }
