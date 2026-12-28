@@ -283,7 +283,7 @@ _MASK = ("ph", (1, 1, 4, 4), torch.bool)
         (F.scaled_dot_product_attention, _QKV, {"dropout_p": 0.5}, False),
         (F.scaled_dot_product_attention, _QKV + (None, 0.5), {}, False),
         (F.scaled_dot_product_attention, _QKV, {"dropout_p": 0}, True),
-        (F.scaled_dot_product_attention, _QKV, {"enable_gqa": True}, False),
+        (F.scaled_dot_product_attention, _QKV, {"enable_gqa": True}, True),
         (F.scaled_dot_product_attention, _QKV, {"enable_gqa": False}, True),
         (F.scaled_dot_product_attention, _QKV, {"is_causal": True}, True),
         (F.scaled_dot_product_attention, _QKV, {"bogus": 1}, False),

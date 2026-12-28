@@ -1,0 +1,1 @@
+- Enable head-split/merge-aware SDPA restructuring (`sdpa_head_split_transpose`, `sdpa_head_split_permute`) and `enable_gqa=True` SDPA lifting by default, with explicit opt-out via `MARKAT_SDPA_HEAD_RESTRUCTURE=0` (`false`/`no`/`off`), and preserve `enable_gqa=True` when probing or re-emitting non-equal-head `sdpa` e-nodes (`MKT-1405`, `#489`).

@@ -63,8 +63,12 @@ def _run_head_restructure(
     monkeypatch: pytest.MonkeyPatch,
     model: nn.Module,
     *inputs: torch.Tensor,
+    env_value: str | None = None,
 ):
-    monkeypatch.setenv("MARKAT_SDPA_HEAD_RESTRUCTURE", "1")
+    if env_value is None:
+        monkeypatch.delenv("MARKAT_SDPA_HEAD_RESTRUCTURE", raising=False)
+    else:
+        monkeypatch.setenv("MARKAT_SDPA_HEAD_RESTRUCTURE", env_value)
     gm = ingest_model(copy.deepcopy(model), example_inputs=inputs, frontend="symbolic")
     propagate_metadata(gm, example_inputs=inputs)
     with torch.no_grad():
@@ -134,3 +138,51 @@ def test_sdpa_bshd_non_4d_cost_fallback() -> None:
     cost_fn = _make_enode_cost_fn(RooflineCostModel(HardwareProfile()), {})
     cost = cost_fn(enode, eg)
     assert cost > 0.0
+
+
+@pytest.mark.parametrize("opt_out", ["0", "false", "no", "off"])
+def test_sdpa_head_restructure_opt_out(monkeypatch: pytest.MonkeyPatch, opt_out: str) -> None:
+    if not _rs_bridge.rust_extension_available():
+        return
+    from markat.egraph.pass_runner import _sdpa_spelling
+
+    mha = _HeadSplitAttention(dim=32, heads=4, kv_heads=4, is_causal=False, scale=0.125).eval()
+    x = torch.randn(2, 8, 32)
+    events, ref, out = _run_head_restructure(monkeypatch, mha, x, env_value=opt_out)
+    assert not any("sdpa_head_split_transpose" in (e.description or "") for e in events)
+    assert torch.allclose(ref, out, atol=1e-5, rtol=1e-5)
+
+    gqa = _HeadSplitAttention(dim=32, heads=4, kv_heads=2, is_causal=False, scale=0.125).eval()
+    gm_gqa = ingest_model(copy.deepcopy(gqa), example_inputs=(x,), frontend="symbolic")
+    sdpa_node = next(
+        n for n in gm_gqa.graph.nodes if n.op == "call_function" and n.target is F.scaled_dot_product_attention
+    )
+    assert _sdpa_spelling(sdpa_node) is None
+
+
+def test_sdpa_direct_gqa_preserves_enable_gqa_default_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not _rs_bridge.rust_extension_available():
+        return
+    from markat.egraph.pass_runner import _sdpa_needs_enable_gqa
+
+    assert _sdpa_needs_enable_gqa((), ()) is False
+    assert _sdpa_needs_enable_gqa((2, 8), (2, 8)) is False
+    assert _sdpa_needs_enable_gqa((2, True, 4, 8), (2, 2, 4, 8)) is False
+    assert _sdpa_needs_enable_gqa((2, 4, 4, 8), (2, 0, 4, 8)) is False
+    assert _sdpa_needs_enable_gqa((2, 3, 4, 8), (2, 2, 4, 8)) is False
+    assert _sdpa_needs_enable_gqa((2, 4, 4, 8), (2, 4, 4, 8)) is False
+    assert _sdpa_needs_enable_gqa((2, 3, 4, 8), (2, 1, 4, 8)) is False
+    assert _sdpa_needs_enable_gqa((2, 4, 4, 8), (2, 2, 4, 8)) is True
+
+    class _DirectGqa(nn.Module):
+        def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            y = F.scaled_dot_product_attention(q, k, v, scale=0.5, enable_gqa=True)
+            return y.permute(1, 0, 2, 3) * 1.0
+
+    torch.manual_seed(0)
+    q = torch.randn(2, 4, 8, 8)
+    k = torch.randn(2, 2, 8, 8)
+    v = torch.randn(2, 2, 8, 8)
+    events, ref, out = _run_head_restructure(monkeypatch, _DirectGqa().eval(), q, k, v)
+    assert events
+    assert torch.equal(out, ref)

@@ -75,7 +75,8 @@ from markat.report import RewriteEvent
 #: validated to preserve/contiguous by ``_clone_memory_format_kind``.
 #: MKT-1379 adds the whole-block SDPA/LayerNorm keyword sets, validated by
 #: ``_sdpa_spelling`` / ``_layer_norm_spelling`` (dropout must be numeric 0,
-#: ``enable_gqa`` must be False, LayerNorm ``eps`` a finite numeric literal).
+#: ``enable_gqa`` is accepted when ``MARKAT_SDPA_HEAD_RESTRUCTURE`` is enabled,
+#: LayerNorm ``eps`` a finite numeric literal).
 _ACCEPTED_KWARGS: dict[str, frozenset[str]] = {
     "cat": frozenset({"dim"}),
     "split": frozenset({"dim"}),
@@ -396,6 +397,32 @@ _MEASURED_FLOAT_DTYPES = frozenset(
 )
 
 
+def _sdpa_head_restructure_enabled() -> bool:
+    """Whether head-split/merge-aware SDPA restructuring is active.
+
+    Default on (MKT-1405); set ``MARKAT_SDPA_HEAD_RESTRUCTURE=0`` (or
+    ``false``/``no``/``off``) to opt out.
+    """
+    value = os.environ.get("MARKAT_SDPA_HEAD_RESTRUCTURE", "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
+def _sdpa_needs_enable_gqa(q_shape: Any, k_shape: Any) -> bool:
+    """Whether SDPA ``(..., H, S, D)`` shapes require ``enable_gqa=True``."""
+    if not q_shape or not k_shape or len(q_shape) < 3 or len(k_shape) < 3:
+        return False
+    q_h, k_h = q_shape[-3], k_shape[-3]
+    return (
+        isinstance(q_h, int)
+        and isinstance(k_h, int)
+        and not isinstance(q_h, bool)
+        and not isinstance(k_h, bool)
+        and k_h > 1
+        and q_h != k_h
+        and q_h % k_h == 0
+    )
+
+
 def _sdpa_spelling(
     node: fx.Node,
 ) -> tuple[fx.Node | None, tuple[int, int, float]] | None:
@@ -413,7 +440,7 @@ def _sdpa_spelling(
     must be the numeric literal 0 (a stochastic call is not the pure
     function the e-node denotes, and re-emission would re-roll it),
     ``is_causal``/``enable_gqa`` must be bool literals (``enable_gqa=True``
-    declines in this slice: head-ratio broadcasting is not yet modelled),
+    declines when ``MARKAT_SDPA_HEAD_RESTRUCTURE`` is disabled),
     and ``scale`` must be ``None`` or a finite numeric literal. Shape and
     dtype *provability* is the lowering pass's job, mirroring ``select``:
     the gate decides only the syntactic contract above, which is also what
@@ -451,7 +478,7 @@ def _sdpa_spelling(
     if not isinstance(is_causal, bool):
         return None
     enable_gqa = node.kwargs.get("enable_gqa", False)
-    allow_gqa = os.environ.get("MARKAT_SDPA_HEAD_RESTRUCTURE", "").strip().lower() in {"1", "true", "yes", "on"}
+    allow_gqa = _sdpa_head_restructure_enabled()
     if not isinstance(enable_gqa, bool) or (enable_gqa and not allow_gqa):
         return None
     scale_value = node.kwargs.get("scale", None)
@@ -2254,6 +2281,8 @@ def _emitted_dtype(
                 }
                 if attrs and attrs[1]:
                     sdpa_kwargs["scale"] = attrs[2]
+                if len(args) >= 2 and _sdpa_needs_enable_gqa(args[0].shape, args[1].shape):
+                    sdpa_kwargs["enable_gqa"] = True
                 result = F.scaled_dot_product_attention(*args, **sdpa_kwargs)
             elif enode.op == "sdpa_bshd":
                 sdpa_kwargs = {
@@ -4362,6 +4391,7 @@ def run_egraph_simplification(
         propagate_metadata(gm, example_inputs, dynamic_shapes=dynamic_shapes)
     modules = dict(gm.named_modules())
     fx_to_cid: dict[fx.Node, int] = {}
+    sdpa_gqa_cids: set[int] = set()
     cid_to_leaf_fx: dict[int, fx.Node] = {}
     algebraic_nodes: set[fx.Node] = set()
 
@@ -5054,6 +5084,8 @@ def run_egraph_simplification(
                                     is_const=is_const,
                                 ),
                             )
+                            if node.kwargs.get("enable_gqa", False):
+                                sdpa_gqa_cids.add(eg.find(lifted_cid))
             elif op_name == "layer_norm_functional":
                 # MKT-1379: transparent whole-block lift, the norm twin of
                 # the SDPA branch. The gate validated the spelling; lifting
@@ -5459,7 +5491,7 @@ def run_egraph_simplification(
                 for r in rules
                 if "horizontal" not in r and r != "matmul_concat_fuse"
             ]
-    if os.environ.get("MARKAT_SDPA_HEAD_RESTRUCTURE", "").strip().lower() in {"1", "true", "yes", "on"}:
+    if _sdpa_head_restructure_enabled():
         rules.extend(sdpa_head_rule_names())
     cost_model = RooflineCostModel(hardware)
     # MKT-1382: extraction prices epilogue/reformat edge terms from the
@@ -5478,6 +5510,7 @@ def run_egraph_simplification(
         post_best_i: dict[int, tuple[float, ENode]],
         island_sinks: list[fx.Node],
         sink_cid_map: dict[fx.Node, int],
+        gqa_cids_i: set[int] | None = None,
     ) -> tuple[bool, list[RewriteEvent], tuple[str, ...]]:
         """Emit one accepted island's extraction and rewire its sinks.
 
@@ -5495,6 +5528,7 @@ def run_egraph_simplification(
         emitted_dtype: dict[int, Any] = {}
         poisoned_classes: set[int] = set()
         emitted_names: set[str] = set()
+        gqa_roots_i = {eg_i.find(c) for c in (gqa_cids_i or ())}
 
         def _note_emitted_dtype(rcid: int, inferred: Any) -> None:
             emitted_dtype[rcid] = inferred
@@ -5796,16 +5830,21 @@ def run_egraph_simplification(
                         torch.select, (child_vals[0], enode.attrs[0], enode.attrs[1])
                     )
                 elif enode.op == "sdpa":
-                    # MKT-1379: canonical emission is the functional spelling
-                    # over the canonical attrs -- numeric-0 dropout (the
-                    # gate declined every other value), the encoded causal
-                    # flag and scale, GQA off (declined True spellings).
+                    # MKT-1379 / MKT-1405: canonical emission is the functional
+                    # spelling over the canonical attrs -- numeric-0 dropout
+                    # (the gate declined every other value), the encoded causal
+                    # flag and scale, and enable_gqa preserved when lifted with
+                    # enable_gqa=True or required by non-broadcast GQA shapes.
                     sdpa_kwargs: dict[str, Any] = {
                         "dropout_p": 0.0,
                         "is_causal": bool(enode.attrs[0]),
                     }
                     if enode.attrs[1]:
                         sdpa_kwargs["scale"] = enode.attrs[2]
+                    q_meta = eg_i.classes[eg_i.find(enode.args[0])].meta
+                    k_meta = eg_i.classes[eg_i.find(enode.args[1])].meta
+                    if rcid in gqa_roots_i or _sdpa_needs_enable_gqa(q_meta.shape, k_meta.shape):
+                        sdpa_kwargs["enable_gqa"] = True
                     fx_n = gm.graph.call_function(
                         F.scaled_dot_product_attention,
                         tuple(child_vals),
@@ -6075,6 +6114,9 @@ def run_egraph_simplification(
             "sinks": island_sinks,
             "eg_i": eg_i,
             "sink_cid_map": sink_cid_map,
+            "gqa_cids": {
+                cid_map[eg.find(c)] for c in sdpa_gqa_cids if eg.find(c) in cid_map
+            },
             "pre_fx_count": _island_pre_fx_count(gm, island_members),
             "stats": (0, len(eg_i.classes), int(eg_i.num_nodes), 0),
         }
@@ -6298,7 +6340,11 @@ def run_egraph_simplification(
         any_spliced = True
         nodes_before_i = _reachable_call_count(gm)
         accepted_sink, decline_events_i, target_names_i = _splice_island(
-            eg_i, record["post_best"], island_sinks, record["sink_cid_map"]
+            eg_i,
+            record["post_best"],
+            island_sinks,
+            record["sink_cid_map"],
+            record["gqa_cids"],
         )
         if accepted_sink:
             accepted_event = _accepted_event(
