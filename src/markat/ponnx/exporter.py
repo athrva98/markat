@@ -4378,6 +4378,10 @@ def _build_whole_site_precision_candidate(
         return None
     if any(n.op_type in _PRECISION_UNSAFE_OPS for n in src_graph.node):
         return None
+    if precision == "bf16" and any(
+        n.op_type in ("Conv", "ConvTranspose") for n in src_graph.node
+    ):
+        return None
 
     target_onnx_dtype = TensorProto.FLOAT16 if precision == "fp16" else TensorProto.BFLOAT16
     recipe_op = "w_cast_fp16" if precision == "fp16" else "w_cast_bf16"

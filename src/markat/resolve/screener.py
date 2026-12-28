@@ -16,7 +16,7 @@ import onnx
 from onnx import AttributeProto, GraphProto, ModelProto, NodeProto, TensorProto, ValueInfoProto, helper, numpy_helper
 import torch
 
-from markat.benchmark.oracle import LatencyStats, RuntimeOracle, compare_latencies
+from markat.benchmark.oracle import LatencyStats, RuntimeOracle, _is_ep_execution_error, compare_latencies
 from markat.egraph.core import ENode
 from markat.egraph.lazy_weights import WeightRecipeEvaluator
 from markat.ponnx.external_data import (
@@ -776,14 +776,31 @@ def screen_choice_groups(
                 if len(eval_order) > 1:
                     round_rng = np.random.default_rng(seed + num_rounds * 1009)
                     round_rng.shuffle(eval_order)
+                failed_in_round: list[int] = []
                 for cand_idx in eval_order:
-                    stats_map[cand_idx] = oracle.benchmark(
-                        oracle_targets[cand_idx],
-                        feeds[cand_idx],
-                        warmup_iters=warmup_iters,
-                        timed_iters=iters,
-                    )
+                    try:
+                        stats_map[cand_idx] = oracle.benchmark(
+                            oracle_targets[cand_idx],
+                            feeds[cand_idx],
+                            warmup_iters=warmup_iters,
+                            timed_iters=iters,
+                        )
+                    except Exception as exc:
+                        if cand_idx == 0 or not _is_ep_execution_error(exc):
+                            raise
+                        failed_in_round.append(cand_idx)
+                        stopped_at[cand_idx] = 0
+                        continue
                     round_reached[cand_idx] = num_rounds
+
+                if failed_in_round:
+                    failed_set = set(failed_in_round)
+                    active = [idx for idx in active if idx not in failed_set]
+                    evaluated_pool = [idx for idx in evaluated_pool if idx not in failed_set]
+                    for fidx in failed_in_round:
+                        round_reached.pop(fidx, None)
+                    if not active:
+                        break
 
                 ranked_active = sorted(
                     active,

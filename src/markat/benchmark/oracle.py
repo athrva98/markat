@@ -454,6 +454,53 @@ def _provider_name(entry: str | tuple[str, dict[str, Any]]) -> str:
     return entry[0] if isinstance(entry, tuple) else entry
 
 
+def _is_ep_execution_error(exc: BaseException) -> bool:
+    """Return True for runtime/ORT execution or load errors (never programming errors)."""
+    if isinstance(exc, RuntimeError):
+        return True
+    try:
+        import onnxruntime as _ort
+
+        capi = getattr(getattr(_ort, "capi", None), "onnxruntime_pybind11_state", None)
+    except Exception:
+        return False
+    if capi is None:
+        return False
+    ort_err_types = tuple(
+        t
+        for name in (
+            "Fail",
+            "InvalidGraph",
+            "InvalidArgument",
+            "NotImplemented",
+            "RuntimeException",
+            "NoSuchFile",
+        )
+        if isinstance((t := getattr(capi, name, None)), type) and issubclass(t, BaseException)
+    )
+    return bool(ort_err_types and isinstance(exc, ort_err_types))
+
+
+def _inline_external_data_for_openvino(
+    session_source: bytes | str,
+    primary_ep: str,
+) -> bytes | str:
+    """Inline <1.8 GiB external-data .onnx files for OpenVINO EP CWD path resolution."""
+    if primary_ep != "OpenVINOExecutionProvider" or not isinstance(session_source, str):
+        return session_source
+    from markat.ponnx.external_data import model_total_weight_bytes
+    from markat.ponnx.materializer import EXTERNAL_DATA_THRESHOLD_BYTES
+
+    skeleton = onnx.load(session_source, load_external_data=False)
+    if not _has_external_data(skeleton):
+        return session_source
+    base_dir = Path(session_source).parent
+    if model_total_weight_bytes(skeleton, base_dir=base_dir) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+        return session_source
+    inlined = onnx.load(session_source, load_external_data=True)
+    return inlined.SerializeToString()
+
+
 def _maybe_add_openvino_win_libs(
     providers: Sequence[str | tuple[str, dict[str, Any]]],
 ) -> None:
@@ -628,6 +675,7 @@ class OrtEpOracle:
 
         session: ort.InferenceSession | None = None
         try:
+            session_source = _inline_external_data_for_openvino(session_source, primary_ep)
             session_providers = (
                 [self.providers[0]]
                 if self.require_provider and is_non_cpu

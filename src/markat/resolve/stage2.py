@@ -21,6 +21,8 @@ from onnx import GraphProto, ModelProto
 from markat.benchmark.oracle import (
     LatencyStats,
     RuntimeOracle,
+    _inline_external_data_for_openvino,
+    _is_ep_execution_error,
     compare_latencies,
     compute_latency_stats,
     iter_oracle_chain,
@@ -437,6 +439,7 @@ def _run_ort_outputs(
         if primary_ep != "CPUExecutionProvider" and hasattr(so, "add_session_config_entry"):
             so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
         try:
+            source = _inline_external_data_for_openvino(source, primary_ep)
             sess = ort.InferenceSession(source, sess_options=so, providers=strict_eps)
         except Exception as exc:
             if primary_ep != "CPUExecutionProvider" or is_baseline:
@@ -1257,9 +1260,10 @@ def _resolve_whole_graph_disk_backed(
             )
         c_init[gid] = choice
 
+    _FAILED_TRIAL: Any = object()
     eval_cache: dict[
         tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
-        LatencyStats,
+        LatencyStats | None,
     ] = {}
     evaluations_used = 0
     rejected_for_parity = 0
@@ -1326,19 +1330,30 @@ def _resolve_whole_graph_disk_backed(
         choices: Mapping[str, int],
         label: str,
         site_overrides: Mapping[str, int] | None = None,
-    ) -> tuple[Path | None, LatencyStats] | None:
+    ) -> tuple[Path | None, LatencyStats] | Any | None:
         nonlocal evaluations_used
         clean_overrides = _canonical_site_overrides(choices, site_overrides, site_to_group)
         key = _config_key(group_ids, choices, clean_overrides)
         if key in eval_cache:
-            return None, eval_cache[key]
+            cached = eval_cache[key]
+            return _FAILED_TRIAL if cached is None else (None, cached)
         if evaluations_used >= max_evaluations:
             return None
         cand_path = _materialize_to_path(choices, label, clean_overrides)
-        stats = _call_oracle_benchmark(
-            oracle, cand_path, input_feed,
-            warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=False,
-        )
+        is_baseline_trial = choices == c_base and not clean_overrides
+        try:
+            stats = _call_oracle_benchmark(
+                oracle, cand_path, input_feed,
+                warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=False,
+            )
+        except Exception as exc:
+            if is_baseline_trial or not _is_ep_execution_error(exc):
+                workspace.remove_file(cand_path)
+                raise
+            workspace.remove_file(cand_path)
+            evaluations_used += 1
+            eval_cache[key] = None
+            return _FAILED_TRIAL
         evaluations_used += 1
         eval_cache[key] = stats
         return cand_path, stats
@@ -1389,7 +1404,7 @@ def _resolve_whole_graph_disk_backed(
         if cand_key in eval_cache:
             return
         safe_eval = _evaluate_path(cand, "s2_bisect_win", clean_overrides)
-        if safe_eval is None:
+        if safe_eval is None or safe_eval is _FAILED_TRIAL:
             return
         safe_path, safe_stats = safe_eval
         if _accept_if_better(
@@ -1437,15 +1452,18 @@ def _resolve_whole_graph_disk_backed(
                 rejected_for_parity=rejected_for_parity,
                 bisect_probes_used=bisect_probes_used,
             )
-        init_path, init_stats = init_eval
-        if _accept_if_better(c_init, init_path, init_stats, baseline_stats, "s2_init_p"):
-            best_choices = dict(c_init)
-            best_site_overrides = {}
-            best_stats = init_stats
-        else:
+        if init_eval is _FAILED_TRIAL:
             fell_back_from_init = True
-            if _is_strictly_faster(init_stats, baseline_stats, alpha):
-                _try_bisect_fast_seed(c_init)
+        else:
+            init_path, init_stats = init_eval
+            if _accept_if_better(c_init, init_path, init_stats, baseline_stats, "s2_init_p"):
+                best_choices = dict(c_init)
+                best_site_overrides = {}
+                best_stats = init_stats
+            else:
+                fell_back_from_init = True
+                if _is_strictly_faster(init_stats, baseline_stats, alpha):
+                    _try_bisect_fast_seed(c_init)
 
     exclude_seeds_db: list[Mapping[str, int]] = [c_base, c_init]
     c_uniform_top: dict[str, int] = {
@@ -1455,7 +1473,7 @@ def _resolve_whole_graph_disk_backed(
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
         exclude_seeds_db.append(c_uniform_top)
         top_eval = _evaluate_path(c_uniform_top, "s2_top")
-        if top_eval is not None:
+        if top_eval is not None and top_eval is not _FAILED_TRIAL:
             top_path, top_stats = top_eval
             if _accept_if_better(c_uniform_top, top_path, top_stats, best_stats, "s2_top_p"):
                 best_choices = dict(c_uniform_top)
@@ -1478,7 +1496,7 @@ def _resolve_whole_graph_disk_backed(
     ):
         exclude_seeds_db.append(c_uniform_base_prec)
         bp_eval = _evaluate_path(c_uniform_base_prec, "s2_bprec")
-        if bp_eval is not None:
+        if bp_eval is not None and bp_eval is not _FAILED_TRIAL:
             bp_path, bp_stats = bp_eval
             if _accept_if_better(c_uniform_base_prec, bp_path, bp_stats, best_stats, "s2_bprec_p"):
                 best_choices = dict(c_uniform_base_prec)
@@ -1496,6 +1514,8 @@ def _resolve_whole_graph_disk_backed(
         seed_eval = _evaluate_path(norm_seed, "s2_xseed")
         if seed_eval is None:
             break
+        if seed_eval is _FAILED_TRIAL:
+            continue
         seed_path, seed_stats = seed_eval
         if _accept_if_better(norm_seed, seed_path, seed_stats, best_stats, "s2_xseed_p"):
             best_choices = dict(norm_seed)
@@ -1577,6 +1597,8 @@ def _resolve_whole_graph_disk_backed(
                 if result is None:
                     budget_exhausted = True
                     break
+                if result is _FAILED_TRIAL:
+                    continue
                 trial_path, trial_stats = result
                 if _accept_if_better(
                     trial, trial_path, trial_stats, best_stats, "s2_cd_p", trial_overrides
@@ -1615,6 +1637,8 @@ def _resolve_whole_graph_disk_backed(
                     if result is None:
                         budget_exhausted = True
                         break
+                    if result is _FAILED_TRIAL:
+                        continue
                     trial_path, trial_stats = result
                     if _accept_if_better(
                         trial, trial_path, trial_stats, best_stats, "s2_ps_p", trial_overrides
@@ -1879,9 +1903,10 @@ def resolve_whole_graph(
             )
         c_init[gid] = choice
 
+    _FAILED_TRIAL: Any = object()
     eval_cache: dict[
         tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
-        LatencyStats,
+        LatencyStats | None,
     ] = {}
     evaluations_used = 0
     rejected_for_parity = 0
@@ -1955,19 +1980,28 @@ def resolve_whole_graph(
         *,
         site_overrides: Mapping[str, int] | None = None,
         enable_profiling: bool = False,
-    ) -> tuple[ModelProto | None, LatencyStats] | None:
+    ) -> tuple[ModelProto | None, LatencyStats] | Any | None:
         nonlocal evaluations_used
         clean_overrides = _canonical_site_overrides(choices, site_overrides, site_to_group)
         key = _config_key(group_ids, choices, clean_overrides)
         if key in eval_cache:
-            return None, eval_cache[key]
+            cached = eval_cache[key]
+            return _FAILED_TRIAL if cached is None else (None, cached)
         if evaluations_used >= max_evaluations:
             return None
         model = _materialize(choices, clean_overrides)
-        stats = _call_oracle_benchmark(
-            oracle, model, input_feed,
-            warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=enable_profiling,
-        )
+        is_baseline_trial = choices == c_base and not clean_overrides
+        try:
+            stats = _call_oracle_benchmark(
+                oracle, model, input_feed,
+                warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=enable_profiling,
+            )
+        except Exception as exc:
+            if is_baseline_trial or not _is_ep_execution_error(exc):
+                raise
+            evaluations_used += 1
+            eval_cache[key] = None
+            return _FAILED_TRIAL
         evaluations_used += 1
         eval_cache[key] = stats
         return model, stats
@@ -1996,7 +2030,7 @@ def resolve_whole_graph(
         if cand_key in eval_cache:
             return
         safe_eval = _evaluate(cand, site_overrides=clean_overrides)
-        if safe_eval is None:
+        if safe_eval is None or safe_eval is _FAILED_TRIAL:
             return
         safe_model, safe_stats = safe_eval
         if _is_strictly_faster(safe_stats, best_stats, alpha):
@@ -2047,23 +2081,30 @@ def resolve_whole_graph(
                 rejected_for_parity=rejected_for_parity,
                 bisect_probes_used=bisect_probes_used,
             )
-        init_model, init_stats = init_eval
-        init_model_mat = init_model if init_model is not None else _materialize(c_init)
-        if _is_strictly_faster(init_stats, baseline_stats, alpha) and _passes_parity(
-            init_model_mat, c_init
-        ):
-            best_choices = dict(c_init)
-            best_site_overrides = {}
-            best_model = init_model_mat
-            best_stats = init_stats
-        else:
+        if init_eval is _FAILED_TRIAL:
             best_choices = dict(c_base)
             best_site_overrides = {}
             best_model = base_model
             best_stats = baseline_stats
             fell_back_from_init = True
-            if _is_strictly_faster(init_stats, baseline_stats, alpha):
-                _try_bisect_fast_seed(c_init)
+        else:
+            init_model, init_stats = init_eval
+            init_model_mat = init_model if init_model is not None else _materialize(c_init)
+            if _is_strictly_faster(init_stats, baseline_stats, alpha) and _passes_parity(
+                init_model_mat, c_init
+            ):
+                best_choices = dict(c_init)
+                best_site_overrides = {}
+                best_model = init_model_mat
+                best_stats = init_stats
+            else:
+                best_choices = dict(c_base)
+                best_site_overrides = {}
+                best_model = base_model
+                best_stats = baseline_stats
+                fell_back_from_init = True
+                if _is_strictly_faster(init_stats, baseline_stats, alpha):
+                    _try_bisect_fast_seed(c_init)
     # Drop extra reference to base_model when best_model already moved on.
     del base_model
 
@@ -2077,7 +2118,7 @@ def resolve_whole_graph(
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
         exclude_seeds_mem.append(c_uniform_top)
         top_eval = _evaluate(c_uniform_top)
-        if top_eval is not None:
+        if top_eval is not None and top_eval is not _FAILED_TRIAL:
             top_model, top_stats = top_eval
             if _is_strictly_faster(top_stats, best_stats, alpha):
                 top_model_mat = top_model if top_model is not None else _materialize(c_uniform_top)
@@ -2105,7 +2146,7 @@ def resolve_whole_graph(
     ):
         exclude_seeds_mem.append(c_uniform_base_prec)
         bp_eval = _evaluate(c_uniform_base_prec)
-        if bp_eval is not None:
+        if bp_eval is not None and bp_eval is not _FAILED_TRIAL:
             bp_model, bp_stats = bp_eval
             if _is_strictly_faster(bp_stats, best_stats, alpha):
                 bp_model_mat = (
@@ -2129,6 +2170,8 @@ def resolve_whole_graph(
         seed_eval = _evaluate(norm_seed)
         if seed_eval is None:
             break
+        if seed_eval is _FAILED_TRIAL:
+            continue
         seed_model, seed_stats = seed_eval
         if _is_strictly_faster(seed_stats, best_stats, alpha):
             seed_model_mat = seed_model if seed_model is not None else _materialize(norm_seed)
@@ -2211,6 +2254,8 @@ def resolve_whole_graph(
                 if result is None:
                     budget_exhausted = True
                     break
+                if result is _FAILED_TRIAL:
+                    continue
                 trial_model, trial_stats = result
                 if _is_strictly_faster(trial_stats, best_stats, alpha):
                     trial_model_mat = (
@@ -2255,6 +2300,8 @@ def resolve_whole_graph(
                     if result is None:
                         budget_exhausted = True
                         break
+                    if result is _FAILED_TRIAL:
+                        continue
                     trial_model, trial_stats = result
                     if _is_strictly_faster(trial_stats, best_stats, alpha):
                         trial_model_mat = (

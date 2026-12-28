@@ -691,3 +691,146 @@ def test_non_fp8_profiles_and_portable_export_use_opset_18() -> None:
     pm, _ = export_ponnx(model, (example,), portable=True, max_k=4)
     default_opsets = [imp.version for imp in pm.opset_import if imp.domain in ("", "ai.onnx")]
     assert default_opsets == [18]
+
+
+def test_portable_export_skips_bf16_for_conv_but_keeps_bf16_for_linear() -> None:
+    from onnx import TensorProto
+    from markat.ponnx import export_ponnx
+    from markat.ponnx.schema import CHOICE_SITE_OP
+
+    class _ConvAndLinear(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 4, 3, padding=1)
+            self.fc = torch.nn.Linear(4 * 4 * 4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y = torch.relu(self.conv(x))
+            return self.fc(y.reshape(y.shape[0], -1))
+
+    mod = _ConvAndLinear().eval()
+    x = torch.randn(1, 3, 4, 4)
+    pm, _ = export_ponnx(mod, (x,), portable=True, max_k=8)
+    saw_linear_bf16 = False
+    for node in pm.graph.node:
+        if node.op_type != CHOICE_SITE_OP:
+            continue
+        cands = next(a.graphs for a in node.attribute if a.name == "candidates")
+        metas = [json.loads(s.decode()) for s in next(a.strings for a in node.attribute if a.name == "candidate_meta_json")]
+        for cand_g, meta in zip(cands, metas):
+            if meta.get("precision") == "bf16":
+                assert not any(n.op_type in ("Conv", "ConvTranspose") for n in cand_g.node)
+                if any(n.op_type in ("MatMul", "Gemm") for n in cand_g.node):
+                    saw_linear_bf16 = True
+            for n in cand_g.node:
+                if n.op_type in ("Conv", "ConvTranspose"):
+                    for init in cand_g.initializer:
+                        if init.name in n.input:
+                            assert init.data_type != TensorProto.BFLOAT16
+    assert saw_linear_bf16 is True
+
+
+def test_inline_external_data_for_openvino(tmp_path: Path) -> None:
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    from markat.benchmark.oracle import _inline_external_data_for_openvino
+
+    w = numpy_helper.from_array(np.ones((4, 4), dtype=np.float32), "w")
+    g = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "ext_ov",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        initializer=[w],
+    )
+    m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
+    onnx_path = tmp_path / "m.onnx"
+    onnx.save_model(
+        m,
+        str(onnx_path),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location="m.onnx.data",
+        size_threshold=0,
+    )
+    assert _inline_external_data_for_openvino(str(onnx_path), "CPUExecutionProvider") == str(onnx_path)
+    raw_bytes = b"not-a-path"
+    assert _inline_external_data_for_openvino(raw_bytes, "OpenVINOExecutionProvider") is raw_bytes
+    inlined = _inline_external_data_for_openvino(str(onnx_path), "OpenVINOExecutionProvider")
+    assert isinstance(inlined, bytes)
+    loaded = onnx.load_from_string(inlined)
+    assert loaded.graph.initializer[0].data_location != TensorProto.EXTERNAL
+
+
+def test_screener_and_stage2_discard_failing_non_baseline_but_fail_on_baseline() -> None:
+    import onnx
+    from onnx import TensorProto, helper
+    from markat.benchmark.oracle import compute_latency_stats
+    from markat.ponnx import PONNX_DOMAIN, PONNX_OPSET_VERSION, make_choice_site_node
+    from markat.resolve.screener import screen_choice_groups
+    from markat.resolve.stage2 import resolve_whole_graph
+
+    def _op_graph(op: str, tag: str) -> onnx.GraphProto:
+        return helper.make_graph(
+            [helper.make_node(op, ["x"], ["y"], name=f"{tag}_{op}")],
+            f"g_{tag}",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        )
+
+    site = make_choice_site_node(
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[_op_graph("Relu", "c0"), _op_graph("Tanh", "c1"), _op_graph("Sigmoid", "c2")],
+        candidate_meta=[{"precision": "fp32"}, {"precision": "fp32"}, {"precision": "fp32"}],
+        inputs=["inp"],
+        outputs=["out"],
+    )
+    pm = helper.make_model(
+        helper.make_graph(
+            [site],
+            "fail_test",
+            [helper.make_tensor_value_info("inp", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    feed = {"inp": np.ones((1, 4), dtype=np.float32)}
+
+    class _PartialFailOracle:
+        def benchmark(self, target: Any, _feed: Any, **_kw: Any) -> Any:
+            ops = {n.op_type for n in target.graph.node}
+            if "Tanh" in ops:
+                raise RuntimeError("simulated EP node failure")
+            if "Sigmoid" in ops:
+                return compute_latency_stats([1.0, 1.0, 1.0])
+            return compute_latency_stats([5.0, 5.0, 5.0])
+
+    s1 = screen_choice_groups(pm, _PartialFailOracle(), {"g0": {"x": feed["inp"]}}, initial_iters=2, max_iters=2)
+    assert s1.winner_choices["g0"] == 2
+    assert 1 not in s1.rankings["g0"]
+    assert s1.early_stopped["g0"][1] == 0
+
+    s2 = resolve_whole_graph(
+        pm,
+        s1,
+        _PartialFailOracle(),
+        feed,
+        max_evaluations=6,
+        check_output_finite=False,
+        extra_seeds=[{"g0": 1}],
+    )
+    assert s2.winning_choices["g0"] == 2
+
+    class _BaseFailOracle:
+        def benchmark(self, target: Any, _feed: Any, **_kw: Any) -> Any:
+            if "Relu" in {n.op_type for n in target.graph.node}:
+                raise RuntimeError("baseline crashed")
+            return compute_latency_stats([1.0, 1.0, 1.0])
+
+    with pytest.raises(RuntimeError, match="baseline crashed"):
+        screen_choice_groups(pm, _BaseFailOracle(), {"g0": {"x": feed["inp"]}}, initial_iters=2, max_iters=2)
+
+    with pytest.raises(RuntimeError, match="baseline crashed"):
+        resolve_whole_graph(pm, s1, _BaseFailOracle(), feed, max_evaluations=6, check_output_finite=False)
