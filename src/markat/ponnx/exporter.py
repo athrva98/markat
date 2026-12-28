@@ -2141,6 +2141,299 @@ def _materialize_candidate_fx(
     return sub_gm, weight_names, act_examples, weight_examples
 
 
+_FP64_TRIG_OPS: frozenset[str] = frozenset({"Cos", "Sin"})
+_FLOAT_ONNX_ELEMS: frozenset[int] = frozenset(
+    {
+        TensorProto.FLOAT16,
+        TensorProto.FLOAT,
+        TensorProto.DOUBLE,
+        TensorProto.BFLOAT16,
+    }
+)
+_TRIG_DTYPE_PRESERVING_OPS: frozenset[str] = frozenset(
+    {
+        "Cos",
+        "Sin",
+        "Tan",
+        "Sinh",
+        "Cosh",
+        "Tanh",
+        "Asin",
+        "Acos",
+        "Atan",
+        "Exp",
+        "Log",
+        "Sqrt",
+        "Abs",
+        "Neg",
+        "Reciprocal",
+        "Relu",
+        "Sigmoid",
+        "Erf",
+        "Add",
+        "Sub",
+        "Mul",
+        "Div",
+        "Pow",
+        "Max",
+        "Min",
+        "Clip",
+        "Concat",
+        "Identity",
+        "Reshape",
+        "Transpose",
+        "Squeeze",
+        "Unsqueeze",
+        "Expand",
+        "Flatten",
+        "Slice",
+        "Split",
+        "Gather",
+        "Pad",
+        "Where",
+        "ReduceMean",
+        "ReduceSum",
+        "ReduceMax",
+        "ReduceMin",
+        "MatMul",
+        "Gemm",
+        "Conv",
+    }
+)
+
+
+def _constant_node_elem_type(node: NodeProto) -> int | None:
+    for attr in node.attribute:
+        if attr.name == "value":
+            return int(attr.t.data_type)
+    return None
+
+
+def _cast_to_attr(node: NodeProto) -> int | None:
+    if node.op_type != "Cast":
+        return None
+    for attr in node.attribute:
+        if attr.name == "to":
+            return int(attr.i)
+    return None
+
+
+def _graph_attr_subgraphs(node: NodeProto) -> list[GraphProto]:
+    subs: list[GraphProto] = []
+    for attr in node.attribute:
+        if attr.HasField("g"):
+            subs.append(attr.g)
+        elif attr.graphs:
+            subs.extend(attr.graphs)
+    return subs
+
+
+def _subgraph_referenced_names(graph: GraphProto) -> set[str]:
+    names: set[str] = set()
+    for node in graph.node:
+        names.update(inp for inp in node.input if inp)
+        for sub in _graph_attr_subgraphs(node):
+            names.update(_subgraph_referenced_names(sub))
+    return names
+
+
+def _infer_graph_elem_types(
+    graph: GraphProto,
+    outer_elems: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """Infer tensor ONNX element types from declarations, Constants, Casts, and propagation."""
+    elems: dict[str, int] = dict(outer_elems or {})
+    for init in graph.initializer:
+        elems[init.name] = int(init.data_type)
+    for vi in (*graph.input, *graph.output, *graph.value_info):
+        if vi.type.HasField("tensor_type") and vi.type.tensor_type.elem_type != TensorProto.UNDEFINED:
+            elems[vi.name] = int(vi.type.tensor_type.elem_type)
+    for node in graph.node:
+        if not node.output:
+            continue
+        if node.op_type == "Constant":
+            dt = _constant_node_elem_type(node)
+            if dt is not None:
+                elems[node.output[0]] = dt
+        elif node.op_type == "Cast":
+            to_dt = _cast_to_attr(node)
+            if to_dt is not None:
+                elems[node.output[0]] = to_dt
+    changed = True
+    while changed:
+        changed = False
+        for node in graph.node:
+            if node.op_type not in _TRIG_DTYPE_PRESERVING_OPS or not node.input or not node.output:
+                continue
+            float_sources = [
+                elems[name] for name in node.input if name and elems.get(name) in _FLOAT_ONNX_ELEMS
+            ]
+            if not float_sources:
+                continue
+            source = TensorProto.DOUBLE if TensorProto.DOUBLE in float_sources else float_sources[0]
+            for out in node.output:
+                if out and out not in elems:
+                    elems[out] = source
+                    changed = True
+    return elems
+
+
+def _downcast_double_tensor_to_float(src_t: TensorProto) -> TensorProto:
+    arr = np.asarray(numpy_helper.to_array(src_t), dtype=np.float32)
+    return numpy_helper.from_array(arr, name=src_t.name)
+
+
+def _downcast_fp64_trig_ops(
+    graph: GraphProto,
+    *,
+    prefix: str = "",
+    outer_elems: Mapping[str, int] | None = None,
+) -> int:
+    """Downcast ``DOUBLE`` inputs to ``Cos``/``Sin`` to ``FLOAT`` for targets lacking fp64 trig.
+
+    Target-gated by ``not profile.supports_fp64_trig`` (OpenVINO EP CPU rejects
+    opset-7 ``Cos`` over ``TensorProto.DOUBLE`` sinusoidal positional embeddings).
+    Casts outputs back to ``DOUBLE`` unless the sole consumer in the same graph
+    is ``Cast(to=FLOAT)``, in which case the redundant cast pair is elided.
+    """
+    elems = _infer_graph_elem_types(graph, outer_elems=outer_elems)
+    rewritten = 0
+    captured_by_subgraphs: set[str] = set()
+    for node in graph.node:
+        for sub in _graph_attr_subgraphs(node):
+            captured_by_subgraphs.update(_subgraph_referenced_names(sub))
+            rewritten += _downcast_fp64_trig_ops(sub, prefix=f"{prefix}_sub", outer_elems=elems)
+
+    trig_idxs = [
+        idx
+        for idx, node in enumerate(graph.node)
+        if node.op_type in _FP64_TRIG_OPS
+        and node.input
+        and node.output
+        and elems.get(node.input[0]) == TensorProto.DOUBLE
+    ]
+    if not trig_idxs:
+        return rewritten
+
+    trig_idx_set = set(trig_idxs)
+    graph_inputs = {vi.name for vi in graph.input}
+    graph_outputs = {vi.name for vi in graph.output}
+    consumers: dict[str, list[int]] = {}
+    const_node_by_out: dict[str, int] = {}
+    for idx, node in enumerate(graph.node):
+        if node.op_type == "Constant" and node.output:
+            const_node_by_out[node.output[0]] = idx
+        for inp in node.input:
+            if inp:
+                consumers.setdefault(inp, []).append(idx)
+    init_by_name = {init.name: init for init in graph.initializer}
+
+    taken: set[str] = set(elems)
+    taken.update(graph_inputs)
+    taken.update(graph_outputs)
+    for node in graph.node:
+        taken.update(inp for inp in node.input if inp)
+        taken.update(out for out in node.output if out)
+
+    def _fresh(base: str) -> str:
+        cand = base
+        suffix = 0
+        while cand in taken:
+            suffix += 1
+            cand = f"{base}_{suffix}"
+        taken.add(cand)
+        return cand
+
+    # Downcast exclusive Constant / initializer sources in place to avoid extra Cast nodes.
+    converted_sources: set[str] = set()
+    stale_value_info: set[str] = set()
+    for idx in trig_idxs:
+        x_name = graph.node[idx].input[0]
+        if x_name in converted_sources or x_name in graph_outputs or x_name in captured_by_subgraphs:
+            continue
+        x_consumers = consumers.get(x_name, ())
+        if not all(ci in trig_idx_set for ci in x_consumers):
+            continue
+        const_idx = const_node_by_out.get(x_name)
+        if const_idx is not None:
+            for attr in graph.node[const_idx].attribute:
+                if attr.name == "value" and attr.t.data_type == TensorProto.DOUBLE:
+                    attr.t.CopyFrom(_downcast_double_tensor_to_float(attr.t))
+                    converted_sources.add(x_name)
+                    stale_value_info.add(x_name)
+                    break
+        elif x_name in init_by_name and x_name not in graph_inputs:
+            init = init_by_name[x_name]
+            if init.data_type == TensorProto.DOUBLE:
+                init.CopyFrom(_downcast_double_tensor_to_float(init))
+                converted_sources.add(x_name)
+                stale_value_info.add(x_name)
+
+    cast_f32_by_name: dict[str, str] = {}
+    skip_idxs: set[int] = set()
+    new_nodes: list[NodeProto] = []
+    label_prefix = f"{prefix}_" if prefix else ""
+
+    for idx, node in enumerate(graph.node):
+        if idx in skip_idxs:
+            continue
+        if idx not in trig_idx_set:
+            new_nodes.append(node)
+            continue
+
+        x_name = node.input[0]
+        if x_name not in converted_sources:
+            f32_in = cast_f32_by_name.get(x_name)
+            if f32_in is None:
+                f32_in = _fresh(f"{x_name}_f32")
+                cast_f32_by_name[x_name] = f32_in
+                new_nodes.append(
+                    helper.make_node(
+                        "Cast",
+                        inputs=[x_name],
+                        outputs=[f32_in],
+                        name=f"{label_prefix}ov_fp32_{node.op_type.lower()}_in_{idx}",
+                        to=TensorProto.FLOAT,
+                    )
+                )
+            node.input[0] = f32_in
+
+        y_name = node.output[0]
+        y_consumers = consumers.get(y_name, ())
+        if (
+            y_name not in graph_outputs
+            and y_name not in captured_by_subgraphs
+            and len(y_consumers) == 1
+            and _cast_to_attr(graph.node[y_consumers[0]]) == TensorProto.FLOAT
+        ):
+            cast_idx = y_consumers[0]
+            node.output[0] = graph.node[cast_idx].output[0]
+            skip_idxs.add(cast_idx)
+            new_nodes.append(node)
+        else:
+            f32_out = _fresh(f"{y_name}_f32")
+            node.output[0] = f32_out
+            new_nodes.append(node)
+            new_nodes.append(
+                helper.make_node(
+                    "Cast",
+                    inputs=[f32_out],
+                    outputs=[y_name],
+                    name=f"{label_prefix}ov_fp64_{node.op_type.lower()}_out_{idx}",
+                    to=TensorProto.DOUBLE,
+                )
+            )
+        rewritten += 1
+
+    graph.ClearField("node")
+    graph.node.extend(new_nodes)
+    if stale_value_info:
+        kept_vi = [vi for vi in graph.value_info if vi.name not in stale_value_info]
+        graph.ClearField("value_info")
+        graph.value_info.extend(kept_vi)
+    return rewritten
+
+
 def _export_subgraph_to_onnx(
     cand_gm: fx.GraphModule,
     act_names: Sequence[str],
@@ -2149,6 +2442,8 @@ def _export_subgraph_to_onnx(
     weight_examples: Sequence[torch.Tensor],
     opset_version: int,
     prefix: str,
+    *,
+    downcast_fp64_trig: bool = False,
 ) -> GraphProto:
     """Export a stateless candidate FX subgraph to an ONNX ``GraphProto`` with zero initializers."""
     try:
@@ -2246,6 +2541,8 @@ def _export_subgraph_to_onnx(
     out_graph.input.extend(new_inputs)
     out_graph.output.extend(new_outputs)
     out_graph.node.extend(new_nodes)
+    if downcast_fp64_trig:
+        _downcast_fp64_trig_ops(out_graph, prefix=prefix)
     return out_graph
 
 
@@ -3797,6 +4094,7 @@ def export_ponnx(
             base_w_ex,
             profile.opset_version,
             f"{site.site_id}_c0",
+            downcast_fp64_trig=not profile.supports_fp64_trig,
         )
 
         candidates_graphs: list[GraphProto] = [base_graph]
@@ -3865,6 +4163,7 @@ def export_ponnx(
                             cand_w_ex,
                             profile.opset_version,
                             f"{site.site_id}_c{c_idx}",
+                            downcast_fp64_trig=not profile.supports_fp64_trig,
                         )
                         cand_out_types = [o.type.tensor_type.elem_type for o in cand_graph.output]
                         if cand_out_types != base_out_types:

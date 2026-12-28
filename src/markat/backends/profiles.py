@@ -44,6 +44,7 @@ _VALID_YAML_KEYS: frozenset[str] = frozenset(
         "int8_kernels",
         "conv_dtypes",
         "matmul_dtypes",
+        "supports_fp64_trig",
         "ponnx_precision_candidates",
         "allowed_schemes",
     }
@@ -219,6 +220,11 @@ class TargetBackendProfile:
     #: ``Gemm`` compute. bfloat16 is listed only where the EP has a BF16 GEMM
     #: kernel; a bfloat16 Linear is refused everywhere else.
     matmul_dtypes: frozenset[torch.dtype] = frozenset({torch.float32})
+    #: Whether the execution provider executes ``Cos``/``Sin`` in ``float64``.
+    #: OpenVINO EP CPU rejects opset-7 ``Cos`` over ``DOUBLE`` inputs (e.g.
+    #: sinusoidal positional embeddings in RT-DETR v2 / D-FINE); setting this
+    #: to ``False`` gates the float32 downcast in ``export_ponnx()``.
+    supports_fp64_trig: bool = True
     #: Quantized graph representation the provider consumes: explicit QDQ
     #: pairs, QOperator kernels (``QLinearConv``/``QGemm``), or both.
     quant_format: Literal["qdq", "qoperator", "both"] = "qdq"
@@ -283,6 +289,7 @@ class TargetBackendProfile:
             allowed_schemes=allowed_schemes,
             conv_dtypes=conv_dtypes,
             matmul_dtypes=matmul_dtypes,
+            supports_fp64_trig=bool(data["supports_fp64_trig"]),
             quant_format=data["quant_format"],
             int8_kernels=bool(data["int8_kernels"]),
             ponnx_precision_candidates=tuple(data["ponnx_precision_candidates"]),
@@ -466,6 +473,7 @@ class TargetBackendProfile:
             # add it once it also declares the matching ISA.
             conv_dtypes=frozenset({torch.float32, torch.float16}),
             matmul_dtypes=frozenset({torch.float32, torch.float16}),
+            supports_fp64_trig=False,
             quant_format="qdq",
             int8_kernels=True,
             # ORT/OpenVINO fuse MatMul+Bias into Gemm and Conv+Bias+activation
@@ -596,6 +604,7 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
         "int8_kernels": bool(loaded.get("int8_kernels", False)),
         "conv_dtypes": conv_dtypes,
         "matmul_dtypes": matmul_dtypes,
+        "supports_fp64_trig": bool(loaded.get("supports_fp64_trig", True)),
         "ponnx_precision_candidates": ponnx_precs,
         "allowed_schemes": allowed_schemes,
     }
