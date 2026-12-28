@@ -209,5 +209,11 @@ def test_materializer_guards_mixed_pad_clip_pow_and_fp32_exit_suffix() -> None:
     ]
     g = helper.make_graph(nodes, "mixed_ops", [x_vi], [y_vi], inits)
     removed = _eliminate_redundant_cast_pairs(g)
-    assert removed == 0
-    assert len(g.node) == 12
+    # Pass C eliminates the standalone identity Cast(fp32 -> fp32), while the
+    # fp32 -> fp16 entry cast and mixed Pad / Clip / Pow boundaries stay intact.
+    node_names = {n.name for n in g.node}
+    assert removed == 1
+    assert "bad_exit_cast_fp16_to_fp32" not in node_names
+    assert "s1_entry_cast_fp32_to_fp16" in node_names
+    assert {"mixed_pad", "mixed_clip", "mixed_pow"} <= node_names
+    assert len(g.node) == 11
