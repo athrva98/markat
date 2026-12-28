@@ -225,6 +225,16 @@ FORBIDDEN_COMMIT_PATHS = (
     "scripts/.preflight_base_stamp",
 )
 
+# Release Model Registry Gate paths (AGENTS.md Sections 1, 5, 6).
+REGISTRY_MANIFEST_PATH = "benchmarks/registry_manifest.yaml"
+RELEASE_PROOF_PATH = "benchmarks/release_registry_proof.json"
+MODEL_REGISTRY_DOC_PATH = "docs/model_registry.md"
+VERSION_FILE_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("pyproject.toml", "project"),
+    ("crates/markat-egraph/Cargo.toml", "package"),
+)
+_VERSION_LINE_RE = re.compile(r'^\s*version\s*=\s*["\']([^"\']+)["\']\s*$')
+
 # CHANGELOG discipline.
 CHANGELOG_PATH = "CHANGELOG.md"
 RELEASE_NOTES_PREFIX = "release-notes/"
@@ -335,6 +345,157 @@ def changelog_error(changed_paths: list[str]) -> str | None:
     if CHANGELOG_PATH in changed_paths or release_note_paths(changed_paths):
         return None
     return CHANGELOG_RULE_MESSAGE
+
+
+def _load_registry_gate_module(root: Path = ROOT):
+    """Load ``scripts/release_registry_gate.py`` without requiring third-party deps."""
+    import importlib.util
+
+    candidates = (
+        Path(__file__).resolve().parent / "release_registry_gate.py",
+        root / "scripts" / "release_registry_gate.py",
+        ROOT / "scripts" / "release_registry_gate.py",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location(
+                "markat_release_registry_gate", candidate
+            )
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+    raise FileNotFoundError("scripts/release_registry_gate.py not found")
+
+
+def _parse_version_from_toml(text: str, section: str) -> str | None:
+    try:
+        data = tomllib.loads(text)
+    except ValueError:
+        return None
+    value = data.get(section, {}).get("version")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def detect_release_version_bump(base: str, head: str, changed: list[str]) -> str | None:
+    """Return the new version string when ``pyproject.toml`` or Cargo version is bumped.
+
+    Checks ``pyproject.toml`` ``[project].version`` first, then
+    ``crates/markat-egraph/Cargo.toml`` ``[package].version``. Returns ``None``
+    when neither file bumps its version.
+    """
+    norm_changed = {p.replace("\\", "/") for p in changed}
+    for rel_path, section in VERSION_FILE_SECTIONS:
+        if rel_path not in norm_changed:
+            continue
+        base_show = _git("show", f"{base}:{rel_path}", check=False)
+        head_show = _git("show", f"{head}:{rel_path}", check=False)
+        base_ver = (
+            _parse_version_from_toml(base_show.stdout, section)
+            if base_show.returncode == 0
+            else None
+        )
+        head_ver = (
+            _parse_version_from_toml(head_show.stdout, section)
+            if head_show.returncode == 0
+            else None
+        )
+        if base_ver is not None and head_ver is not None:
+            if head_ver != base_ver:
+                return head_ver
+            continue
+
+        # Fallback for diff-only mocks/contexts without full git blobs.
+        diff_text = _diff(base, head, [rel_path])
+        removed_ver: str | None = None
+        added_ver: str | None = None
+        for raw in diff_text.splitlines():
+            if raw.startswith(("+++ ", "--- ")):
+                continue
+            if raw.startswith("-"):
+                match = _VERSION_LINE_RE.match(raw[1:])
+                if match:
+                    removed_ver = match.group(1).strip()
+            elif raw.startswith("+"):
+                match = _VERSION_LINE_RE.match(raw[1:])
+                if match:
+                    added_ver = match.group(1).strip()
+        if added_ver is not None and added_ver != removed_ver:
+            return added_ver
+    return None
+
+
+def check_release_registry_gate(
+    base: str,
+    head: str,
+    changed: list[str],
+    root: Path = ROOT,
+) -> list[str]:
+    """Enforce the Mandatory Release Model Registry Gate on release and registry PRs."""
+    errors: list[str] = []
+    norm_changed = {p.replace("\\", "/") for p in changed}
+    bumped_version = detect_release_version_bump(base, head, changed)
+    touches_manifest = REGISTRY_MANIFEST_PATH in norm_changed
+    touches_proof = RELEASE_PROOF_PATH in norm_changed
+
+    if bumped_version is None and not touches_manifest and not touches_proof:
+        return errors
+
+    try:
+        gate = _load_registry_gate_module(root)
+    except FileNotFoundError as exc:
+        return [f"release registry gate unavailable: {exc}"]
+
+    manifest_path = root / REGISTRY_MANIFEST_PATH
+    proof_path = root / RELEASE_PROOF_PATH
+
+    if bumped_version is not None:
+        if not touches_proof:
+            errors.append(
+                f"release version bump to {bumped_version} must update "
+                f"{RELEASE_PROOF_PATH} with a full verified proof"
+            )
+        if MODEL_REGISTRY_DOC_PATH not in norm_changed:
+            errors.append(
+                f"release version bump to {bumped_version} must update "
+                f"{MODEL_REGISTRY_DOC_PATH} from the verified proof"
+            )
+        if touches_proof:
+            if not proof_path.is_file():
+                errors.append(f"release proof file missing: {RELEASE_PROOF_PATH}")
+            elif not manifest_path.is_file():
+                errors.append(f"registry manifest missing: {REGISTRY_MANIFEST_PATH}")
+            else:
+                try:
+                    gate.verify_release_registry_proof(
+                        proof_path,
+                        manifest_path=manifest_path,
+                        expected_version=bumped_version,
+                        strict=True,
+                    )
+                except ValueError as exc:
+                    errors.append(
+                        f"release registry proof validation failed for v{bumped_version}: {exc}"
+                    )
+        return errors
+
+    if touches_manifest:
+        try:
+            gate.load_manifest(manifest_path)
+        except ValueError as exc:
+            errors.append(f"registry manifest validation failed: {exc}")
+
+    if touches_proof:
+        try:
+            gate.verify_release_registry_proof(
+                proof_path,
+                manifest_path=manifest_path,
+                strict=True,
+            )
+        except ValueError as exc:
+            errors.append(f"release registry proof validation failed: {exc}")
+
+    return errors
 
 
 def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -1068,6 +1229,9 @@ def main(argv: list[str] | None = None) -> int:
             errors.append(
                 "changes under examples/ or docs/examples/ must update README.md in the same PR"
             )
+
+        # Mandatory Release Model Registry Gate (AGENTS.md Sections 1, 5, 6).
+        errors.extend(check_release_registry_gate(base, head, changed, ROOT))
 
     print(f"policy: base={base or 'none'} head={head}")
     print(f"policy: floor={floor if floor is not None else 'missing'} branch={branch}")

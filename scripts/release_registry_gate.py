@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Mandatory Release Model Registry Gate & Multi-Backend Proof Verifier.
+
+Drives full real-weight verification across every runnable model listed in
+``benchmarks/registry_manifest.yaml`` with zero backend emulation and zero
+regressions:
+
+* ``--mode export``: exports portable ``.ponnx`` + ``_feed.npz`` artifacts.
+* ``--mode local``: resolves and verifies native local EPs (``cuda``,
+  ``openvino``, ``cpu``) with ``fallback_to_cpu=False`` and strict provider
+  activation assertions.
+* ``--mode colab``: dispatches shard runs via ``google-colab-cli``
+  (``colab usage`` -> ``colab new`` -> ``colab upload`` -> ``colab exec`` ->
+  ``colab download`` -> guaranteed ``colab stop`` in ``finally:``).
+* ``--mode merge``: merges shard JSON files into
+  ``benchmarks/release_registry_proof.json``.
+* ``--mode render-docs``: renders a deterministic Markdown table between
+  ``<!-- RELEASE_REGISTRY_START -->`` and ``<!-- RELEASE_REGISTRY_END -->``
+  markers in ``docs/model_registry.md`` (or writes to ``--out`` / stdout).
+* ``--verify-proof <path>``: strictly validates a
+  ``markat-release-registry-proof/v1`` JSON proof against the manifest.
+
+Manifest loading and proof verification require only the Python standard
+library so CI's stdlib-only ``policy`` job can enforce this gate directly.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_MANIFEST_PATH = ROOT / "benchmarks" / "registry_manifest.yaml"
+DEFAULT_PROOF_PATH = ROOT / "benchmarks" / "release_registry_proof.json"
+DEFAULT_DOCS_PATH = ROOT / "docs" / "model_registry.md"
+
+PROOF_SCHEMA = "markat-release-registry-proof/v1"
+MANIFEST_SCHEMA = "markat-registry-manifest/v1"
+VALID_BACKENDS: frozenset[str] = frozenset({"cuda", "trt", "openvino", "cpu", "tpu"})
+VALID_COLAB_GPUS: tuple[str, ...] = ("T4", "L4", "A100")
+VALID_COLAB_TPUS: tuple[str, ...] = ("v5e1", "v6e1")
+
+EXACT_NATIVE_EPS: dict[str, str] = {
+    "cuda": "CUDAExecutionProvider",
+    "trt": "TensorrtExecutionProvider",
+    "openvino": "OpenVINOExecutionProvider",
+    "cpu": "CPUExecutionProvider",
+}
+TPU_EP_PREFIX = "TPU:"
+
+DOCS_START_MARKER = "<!-- RELEASE_REGISTRY_START -->"
+DOCS_END_MARKER = "<!-- RELEASE_REGISTRY_END -->"
+
+REQUIRED_MODEL_FIELDS: tuple[str, ...] = (
+    "key",
+    "repo",
+    "domain",
+    "loader",
+    "input_shape",
+    "min_sqnr_db",
+    "min_cosine",
+    "required_backends",
+    "colab_gpu",
+    "notes",
+)
+
+BACKEND_TO_ORACLE_PRESET: dict[str, str] = {
+    "cuda": "gpu_cuda",
+    "trt": "gpu_trt",
+    "openvino": "cpu_openvino",
+    "cpu": "cpu_mlas",
+    "tpu": "tpu_xla",
+}
+
+
+class ReleaseProofValidationError(ValueError):
+    """Raised when a registry manifest or release proof fails validation."""
+
+
+def _parse_scalar(raw: str) -> Any:
+    """Parse a scalar YAML value (string, int, float, bool, null)."""
+    text = raw.strip()
+    if not text:
+        return ""
+    if (text.startswith('"') and text.endswith('"')) or (
+        text.startswith("'") and text.endswith("'")
+    ):
+        if text.startswith('"'):
+            return text[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        return text[1:-1].replace("''", "'")
+    lower = text.lower()
+    if lower in ("true", "yes"):
+        return True
+    if lower in ("false", "no"):
+        return False
+    if lower in ("null", "~"):
+        return None
+    if re.fullmatch(r"[+-]?\d+", text):
+        return int(text)
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?", text):
+        return float(text)
+    return text
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip inline ``#`` comments outside single/double quoted strings."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _parse_yaml_value(raw: str) -> Any:
+    """Parse a scalar or inline flow list ``[a, b, c]``."""
+    text = raw.strip()
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        items: list[Any] = []
+        buf: list[str] = []
+        in_single = False
+        in_double = False
+        for ch in inner:
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                buf.append(ch)
+            elif ch == '"' and not in_single:
+                in_double = not in_double
+                buf.append(ch)
+            elif ch == "," and not in_single and not in_double:
+                items.append(_parse_scalar("".join(buf)))
+                buf = []
+            else:
+                buf.append(ch)
+        items.append(_parse_scalar("".join(buf)))
+        return items
+    return _parse_scalar(text)
+
+
+def _parse_simple_yaml(text: str) -> dict[str, Any]:
+    """Strict stdlib YAML subset parser for ``registry_manifest.yaml``."""
+    root: dict[str, Any] = {}
+    current_section: str | None = None
+    current_item: dict[str, Any] | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        cleaned = _strip_yaml_comment(raw_line)
+        if not cleaned.strip():
+            continue
+        leading_ws = cleaned[: len(cleaned) - len(cleaned.lstrip(" \t"))]
+        if "\t" in leading_ws:
+            raise ReleaseProofValidationError(
+                f"Manifest line {lineno}: tab indentation is not permitted"
+            )
+        indent = len(leading_ws)
+        stripped = cleaned.strip()
+
+        if indent == 0:
+            current_item = None
+            if ":" not in stripped:
+                raise ReleaseProofValidationError(
+                    f"Manifest line {lineno}: expected top-level mapping key, got {stripped!r}"
+                )
+            key, rest = stripped.split(":", 1)
+            key = key.strip()
+            rest = rest.strip()
+            if not key:
+                raise ReleaseProofValidationError(f"Manifest line {lineno}: empty key")
+            if rest:
+                root[key] = _parse_yaml_value(rest)
+                current_section = None
+            else:
+                root[key] = []
+                current_section = key
+            continue
+
+        if current_section is None or not isinstance(root.get(current_section), list):
+            raise ReleaseProofValidationError(
+                f"Manifest line {lineno}: unexpected indented line {stripped!r}"
+            )
+
+        if indent == 2 and stripped.startswith("- "):
+            item_rest = stripped[2:].strip()
+            if ":" not in item_rest:
+                raise ReleaseProofValidationError(
+                    f"Manifest line {lineno}: expected mapping entry after '- '"
+                )
+            k, v = item_rest.split(":", 1)
+            current_item = {k.strip(): _parse_yaml_value(v)}
+            root[current_section].append(current_item)
+            continue
+
+        if indent == 4 and current_item is not None and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            k = k.strip()
+            if not k:
+                raise ReleaseProofValidationError(f"Manifest line {lineno}: empty field key")
+            current_item[k] = _parse_yaml_value(v)
+            continue
+
+        raise ReleaseProofValidationError(
+            f"Manifest line {lineno}: unsupported YAML syntax {stripped!r}"
+        )
+
+    return root
+
+
+def _load_yaml_document(text: str) -> Any:
+    """Parse YAML via PyYAML when installed, else use the strict stdlib parser."""
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ModuleNotFoundError:
+        return _parse_simple_yaml(text)
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ReleaseProofValidationError(f"Invalid YAML in manifest: {exc}") from None
+
+
+def _is_real_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def manifest_sha256(path: Path) -> str:
+    """Return the lowercase SHA-256 hex digest of the manifest file bytes."""
+    if not path.is_file():
+        raise ReleaseProofValidationError(f"Manifest file not found: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
+    """Load and strictly validate ``benchmarks/registry_manifest.yaml``."""
+    if not path.is_file():
+        raise ReleaseProofValidationError(f"Manifest file not found: {path}")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ReleaseProofValidationError(f"Failed to read manifest {path}: {exc}") from None
+
+    data = _load_yaml_document(text)
+    if not isinstance(data, Mapping):
+        raise ReleaseProofValidationError("Manifest root must be a YAML mapping")
+
+    models = data.get("models")
+    if not isinstance(models, list) or not models:
+        raise ReleaseProofValidationError("Manifest 'models' must be a non-empty list")
+
+    seen_keys: set[str] = set()
+    validated_models: list[dict[str, Any]] = []
+    for idx, entry in enumerate(models):
+        if not isinstance(entry, Mapping):
+            raise ReleaseProofValidationError(f"models[{idx}] must be a mapping")
+        for field in REQUIRED_MODEL_FIELDS:
+            if field not in entry:
+                raise ReleaseProofValidationError(
+                    f"models[{idx}] missing required field {field!r}"
+                )
+
+        key = entry["key"]
+        if not isinstance(key, str) or not key.strip():
+            raise ReleaseProofValidationError(f"models[{idx}].key must be a non-empty string")
+        if key in seen_keys:
+            raise ReleaseProofValidationError(f"Duplicate model key {key!r} in manifest")
+        seen_keys.add(key)
+
+        for str_field in ("repo", "domain", "loader", "notes"):
+            val = entry[str_field]
+            if not isinstance(val, str) or not val.strip():
+                raise ReleaseProofValidationError(
+                    f"models[{idx}] ({key}).{str_field} must be a non-empty string"
+                )
+
+        shape = entry["input_shape"]
+        if (
+            not isinstance(shape, list)
+            or not shape
+            or any(isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in shape)
+        ):
+            raise ReleaseProofValidationError(
+                f"models[{idx}] ({key}).input_shape must be a non-empty list of positive ints"
+            )
+
+        min_sqnr = entry["min_sqnr_db"]
+        if not _is_real_number(min_sqnr):
+            raise ReleaseProofValidationError(
+                f"models[{idx}] ({key}).min_sqnr_db must be a finite number, got {min_sqnr!r}"
+            )
+
+        min_cos = entry["min_cosine"]
+        if not _is_real_number(min_cos) or not (-1.0 <= float(min_cos) <= 1.0):
+            raise ReleaseProofValidationError(
+                f"models[{idx}] ({key}).min_cosine must be a finite number in [-1, 1], got {min_cos!r}"
+            )
+
+        req_backends = entry["required_backends"]
+        if not isinstance(req_backends, list) or not req_backends:
+            raise ReleaseProofValidationError(
+                f"models[{idx}] ({key}).required_backends must be a non-empty list"
+            )
+        seen_be: set[str] = set()
+        for be in req_backends:
+            if not isinstance(be, str) or be not in VALID_BACKENDS:
+                raise ReleaseProofValidationError(
+                    f"models[{idx}] ({key}).required_backends contains invalid backend {be!r}; "
+                    f"expected subset of {sorted(VALID_BACKENDS)}"
+                )
+            if be in seen_be:
+                raise ReleaseProofValidationError(
+                    f"models[{idx}] ({key}).required_backends contains duplicate backend {be!r}"
+                )
+            seen_be.add(be)
+
+        colab_gpu = entry["colab_gpu"]
+        if not isinstance(colab_gpu, str) or colab_gpu not in VALID_COLAB_GPUS:
+            raise ReleaseProofValidationError(
+                f"models[{idx}] ({key}).colab_gpu must be one of {VALID_COLAB_GPUS}, got {colab_gpu!r}"
+            )
+
+        validated_models.append(
+            {
+                "key": key,
+                "repo": entry["repo"],
+                "domain": entry["domain"],
+                "loader": entry["loader"],
+                "input_shape": list(shape),
+                "min_sqnr_db": float(min_sqnr),
+                "min_cosine": float(min_cos),
+                "required_backends": list(req_backends),
+                "colab_gpu": colab_gpu,
+                "notes": entry["notes"],
+            }
+        )
+
+    raw_blockers = data.get("excluded_known_blockers", [])
+    if not isinstance(raw_blockers, list):
+        raise ReleaseProofValidationError(
+            "Manifest 'excluded_known_blockers' must be a list"
+        )
+    validated_blockers: list[dict[str, str]] = []
+    for idx, blocker in enumerate(raw_blockers):
+        if not isinstance(blocker, Mapping):
+            raise ReleaseProofValidationError(
+                f"excluded_known_blockers[{idx}] must be a mapping"
+            )
+        for field in ("key", "repo", "domain", "blocker_type", "reason"):
+            val = blocker.get(field)
+            if not isinstance(val, str) or not val.strip():
+                raise ReleaseProofValidationError(
+                    f"excluded_known_blockers[{idx}].{field} must be a non-empty string"
+                )
+        validated_blockers.append(
+            {
+                "key": blocker["key"],
+                "repo": blocker["repo"],
+                "domain": blocker["domain"],
+                "blocker_type": blocker["blocker_type"],
+                "reason": blocker["reason"],
+            }
+        )
+
+    return {
+        "schema": data.get("schema", MANIFEST_SCHEMA),
+        "models": validated_models,
+        "excluded_known_blockers": validated_blockers,
+    }
+
+
+def _ep_matches_backend(backend: str, eps_active: Sequence[str]) -> bool:
+    if backend == "tpu":
+        return any(ep.startswith(TPU_EP_PREFIX) for ep in eps_active)
+    expected = EXACT_NATIVE_EPS.get(backend)
+    return expected is not None and expected in eps_active
+
+
+def verify_release_registry_proof(
+    proof_path_or_dict: Path | str | Mapping[str, Any],
+    *,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    expected_version: str | None = None,
+    expected_sha: str | None = None,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Strictly validate a ``markat-release-registry-proof/v1`` proof payload.
+
+    Raises :class:`ReleaseProofValidationError` on ANY schema, metadata,
+    coverage, emulation, provider, finiteness, speedup, or parity violation.
+    """
+    manifest = load_manifest(manifest_path)
+    expected_manifest_hash = manifest_sha256(manifest_path)
+
+    if isinstance(proof_path_or_dict, Mapping):
+        payload: Any = proof_path_or_dict
+    else:
+        path = Path(proof_path_or_dict)
+        if not path.is_file():
+            raise ReleaseProofValidationError(f"Release proof file not found: {path}")
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ReleaseProofValidationError(
+                f"Failed to parse release proof JSON {path}: {exc}"
+            ) from None
+
+    if not isinstance(payload, Mapping):
+        raise ReleaseProofValidationError("Release proof payload must be a JSON object")
+
+    schema = payload.get("schema")
+    if schema != PROOF_SCHEMA:
+        raise ReleaseProofValidationError(
+            f"Invalid proof schema {schema!r}; expected {PROOF_SCHEMA!r}"
+        )
+
+    markat_version = payload.get("markat_version")
+    if not isinstance(markat_version, str) or not markat_version.strip():
+        raise ReleaseProofValidationError("Release proof missing non-empty 'markat_version'")
+    if expected_version is not None and markat_version != expected_version:
+        raise ReleaseProofValidationError(
+            f"Release proof markat_version {markat_version!r} does not match expected {expected_version!r}"
+        )
+
+    git_sha = payload.get("git_sha")
+    if not isinstance(git_sha, str) or not git_sha.strip():
+        raise ReleaseProofValidationError("Release proof missing non-empty 'git_sha'")
+    if expected_sha is not None and git_sha != expected_sha:
+        raise ReleaseProofValidationError(
+            f"Release proof git_sha {git_sha!r} does not match expected {expected_sha!r}"
+        )
+
+    recorded_hash = payload.get("manifest_sha256")
+    if not isinstance(recorded_hash, str) or recorded_hash != expected_manifest_hash:
+        raise ReleaseProofValidationError(
+            f"Release proof manifest_sha256 {recorded_hash!r} does not match "
+            f"current manifest {expected_manifest_hash!r}"
+        )
+
+    results = payload.get("results")
+    if not isinstance(results, list) or not results:
+        raise ReleaseProofValidationError("Release proof 'results' must be a non-empty list")
+
+    manifest_by_key = {entry["key"]: entry for entry in manifest["models"]}
+    observed: dict[tuple[str, str], Mapping[str, Any]] = {}
+
+    for idx, row in enumerate(results):
+        if not isinstance(row, Mapping):
+            raise ReleaseProofValidationError(f"results[{idx}] must be an object")
+        model_key = row.get("model")
+        backend = row.get("backend")
+        if not isinstance(model_key, str) or not model_key.strip():
+            raise ReleaseProofValidationError(
+                f"results[{idx}].model must be a non-empty string"
+            )
+        if not isinstance(backend, str) or backend not in VALID_BACKENDS:
+            raise ReleaseProofValidationError(
+                f"results[{idx}].backend {backend!r} is not a valid backend"
+            )
+        pair = (model_key, backend)
+        if pair in observed:
+            raise ReleaseProofValidationError(
+                f"Duplicate proof entry for model={model_key!r} backend={backend!r}"
+            )
+        observed[pair] = row
+
+        label = f"{model_key}@{backend}"
+        status = row.get("status")
+        if status != "ok":
+            raise ReleaseProofValidationError(
+                f"{label}: status must be 'ok', got {status!r}"
+            )
+
+        if row.get("emulated") is not False:
+            raise ReleaseProofValidationError(
+                f"{label}: emulated must be strictly False, got {row.get('emulated')!r}"
+            )
+        if row.get("fallback_to_cpu") is not False:
+            raise ReleaseProofValidationError(
+                f"{label}: fallback_to_cpu must be strictly False, got {row.get('fallback_to_cpu')!r}"
+            )
+
+        eps_active = row.get("eps_active")
+        if (
+            not isinstance(eps_active, list)
+            or not eps_active
+            or any(not isinstance(ep, str) or not ep for ep in eps_active)
+        ):
+            raise ReleaseProofValidationError(
+                f"{label}: eps_active must be a non-empty list of provider strings"
+            )
+        if not _ep_matches_backend(backend, eps_active):
+            expected_desc = (
+                f"prefix {TPU_EP_PREFIX!r}"
+                if backend == "tpu"
+                else repr(EXACT_NATIVE_EPS[backend])
+            )
+            raise ReleaseProofValidationError(
+                f"{label}: eps_active {eps_active!r} missing required native EP ({expected_desc})"
+            )
+
+        if row.get("finite") is not True:
+            raise ReleaseProofValidationError(
+                f"{label}: finite must be strictly True, got {row.get('finite')!r}"
+            )
+
+        speedup = row.get("speedup")
+        if not _is_real_number(speedup):
+            raise ReleaseProofValidationError(
+                f"{label}: speedup must be a finite number, got {speedup!r}"
+            )
+        if strict and float(speedup) < 1.0:
+            raise ReleaseProofValidationError(
+                f"{label}: speedup regression detected ({float(speedup):.4f}x < 1.0000x)"
+            )
+
+        sqnr_db = row.get("sqnr_db")
+        if not _is_real_number(sqnr_db):
+            raise ReleaseProofValidationError(
+                f"{label}: sqnr_db must be a finite number, got {sqnr_db!r}"
+            )
+        cos = row.get("cos")
+        if not _is_real_number(cos):
+            raise ReleaseProofValidationError(
+                f"{label}: cos must be a finite number, got {cos!r}"
+            )
+
+        entry = manifest_by_key.get(model_key)
+        if entry is not None:
+            if float(sqnr_db) < entry["min_sqnr_db"]:
+                raise ReleaseProofValidationError(
+                    f"{label}: sqnr_db {float(sqnr_db):.2f} dB below manifest floor "
+                    f"{entry['min_sqnr_db']:.2f} dB"
+                )
+            if float(cos) < entry["min_cosine"]:
+                raise ReleaseProofValidationError(
+                    f"{label}: cos {float(cos):.6f} below manifest floor "
+                    f"{entry['min_cosine']:.6f}"
+                )
+
+    missing_pairs: list[str] = []
+    for entry in manifest["models"]:
+        key = entry["key"]
+        for backend in entry["required_backends"]:
+            if (key, backend) not in observed:
+                missing_pairs.append(f"{key}@{backend}")
+    if missing_pairs:
+        preview = ", ".join(missing_pairs[:10])
+        suffix = f" (+{len(missing_pairs) - 10} more)" if len(missing_pairs) > 10 else ""
+        raise ReleaseProofValidationError(
+            f"Release proof missing {len(missing_pairs)} required model/backend entries: "
+            f"{preview}{suffix}"
+        )
+
+    return dict(payload)
+
+
+def parse_shard(shard: str | None) -> tuple[int, int] | None:
+    """Parse ``i/N`` (0-indexed ``0 <= i < N``)."""
+    if shard is None:
+        return None
+    match = re.fullmatch(r"(\d+)/(\d+)", shard.strip())
+    if not match:
+        raise ValueError(f"Invalid --shard {shard!r}; expected 'i/N' (0-indexed)")
+    idx, total = int(match.group(1)), int(match.group(2))
+    if total < 1 or not (0 <= idx < total):
+        raise ValueError(
+            f"Invalid --shard {shard!r}; expected 0 <= i < N with N >= 1"
+        )
+    return (idx, total)
+
+
+def select_models(
+    manifest: Mapping[str, Any],
+    *,
+    models: Sequence[str] | None = None,
+    shard: str | None = None,
+) -> list[dict[str, Any]]:
+    """Select manifest models by explicit key filter and optional ``i/N`` shard."""
+    entries: list[dict[str, Any]] = list(manifest["models"])
+    if models:
+        wanted = set(models)
+        known = {e["key"] for e in entries}
+        unknown = sorted(wanted - known)
+        if unknown:
+            raise ValueError(f"Unknown model key(s) not in manifest: {unknown}")
+        entries = [e for e in entries if e["key"] in wanted]
+    parsed = parse_shard(shard)
+    if parsed is not None:
+        idx, total = parsed
+        entries = [e for pos, e in enumerate(entries) if pos % total == idx]
+    return entries
+
+
+def read_pyproject_version(root: Path = ROOT) -> str:
+    """Read ``[project].version`` from ``pyproject.toml``."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib  # type: ignore[import-not-found]
+    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    version = data.get("project", {}).get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ReleaseProofValidationError("pyproject.toml missing [project].version")
+    return version.strip()
+
+
+def probe_git_sha(cwd: Path = ROOT) -> str:
+    """Return current 40-char git HEAD SHA, or ``'unknown'`` outside git."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return "unknown"
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else "unknown"
+
+
+def merge_shards(
+    shard_paths: Sequence[Path],
+    *,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    out_path: Path = DEFAULT_PROOF_PATH,
+    markat_version: str | None = None,
+    git_sha: str | None = None,
+) -> dict[str, Any]:
+    """Merge shard JSON result files into a stamped release registry proof."""
+    if not shard_paths:
+        raise ReleaseProofValidationError("At least one shard JSON path is required")
+    merged_rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for path in shard_paths:
+        if not path.is_file():
+            raise ReleaseProofValidationError(f"Shard file not found: {path}")
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ReleaseProofValidationError(
+                f"Failed to parse shard JSON {path}: {exc}"
+            ) from None
+        rows = doc.get("results") if isinstance(doc, Mapping) else None
+        if not isinstance(rows, list):
+            raise ReleaseProofValidationError(
+                f"Shard {path} must contain a JSON object with a 'results' list"
+            )
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise ReleaseProofValidationError(
+                    f"Shard {path} contains non-object result row"
+                )
+            pair = (str(row.get("model", "")), str(row.get("backend", "")))
+            if pair in seen:
+                raise ReleaseProofValidationError(
+                    f"Duplicate shard entry for model={pair[0]!r} backend={pair[1]!r}"
+                )
+            seen.add(pair)
+            merged_rows.append(dict(row))
+
+    merged_rows.sort(key=lambda r: (str(r.get("model", "")), str(r.get("backend", ""))))
+    version = markat_version if markat_version is not None else read_pyproject_version(ROOT)
+    sha = git_sha if git_sha is not None else probe_git_sha(ROOT)
+    payload: dict[str, Any] = {
+        "schema": PROOF_SCHEMA,
+        "markat_version": version,
+        "git_sha": sha,
+        "manifest_sha256": manifest_sha256(manifest_path),
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "results": merged_rows,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
+def render_release_registry_markdown(
+    proof: Mapping[str, Any],
+    *,
+    manifest: Mapping[str, Any] | None = None,
+) -> str:
+    """Deterministically render a release-verified Markdown table from *proof*."""
+    domain_by_key: dict[str, str] = {}
+    repo_by_key: dict[str, str] = {}
+    if manifest is not None:
+        for entry in manifest["models"]:
+            domain_by_key[entry["key"]] = entry["domain"]
+            repo_by_key[entry["key"]] = entry["repo"]
+
+    rows = sorted(
+        proof.get("results", []),
+        key=lambda r: (str(r.get("model", "")), str(r.get("backend", ""))),
+    )
+    lines = [
+        f"### Release-Verified Model Registry (`v{proof['markat_version']}`, `{str(proof['git_sha'])[:12]}`)",
+        "",
+        f"- **Schema:** `{proof['schema']}`",
+        f"- **Manifest SHA-256:** `{proof['manifest_sha256']}`",
+        f"- **Timestamp (UTC):** `{proof.get('timestamp_utc', 'unknown')}`",
+        f"- **Verified Rows:** {len(rows)}",
+        "",
+        "| Model Key | Domain | Source | Backend | Active EPs | Base `p50` (ms) | Resolved `p50` (ms) | Speedup | SQNR (dB) | Cosine | Finite | Status |",
+        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
+    for row in rows:
+        key = str(row["model"])
+        domain = domain_by_key.get(key, str(row.get("domain", "-")))
+        repo = repo_by_key.get(key, str(row.get("repo", "-")))
+        eps = ", ".join(f"`{ep}`" for ep in row.get("eps_active", []))
+        base_ms = row.get("baseline_p50_ms")
+        res_ms = row.get("resolved_p50_ms")
+        base_str = f"{float(base_ms):.3f}" if _is_real_number(base_ms) else "-"
+        res_str = f"{float(res_ms):.3f}" if _is_real_number(res_ms) else "-"
+        lines.append(
+            f"| `{key}` | `{domain}` | `{repo}` | `{row['backend']}` | {eps} | "
+            f"{base_str} | {res_str} | {float(row['speedup']):.2f}x | "
+            f"{float(row['sqnr_db']):.2f} | {float(row['cos']):.6f} | "
+            f"`{row['finite']}` | `{row['status']}` |"
+        )
+    return "\n".join(lines)
+
+
+def render_docs(
+    proof_path: Path = DEFAULT_PROOF_PATH,
+    *,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    docs_path: Path = DEFAULT_DOCS_PATH,
+    out_path: Path | None = None,
+) -> str:
+    """Render the Markdown table into marker-bounded ``docs_path`` or ``out_path``."""
+    manifest = load_manifest(manifest_path)
+    proof = verify_release_registry_proof(
+        proof_path, manifest_path=manifest_path, strict=True
+    )
+    table_md = render_release_registry_markdown(proof, manifest=manifest)
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(table_md + "\n", encoding="utf-8")
+        return table_md
+
+    if docs_path.is_file():
+        doc_text = docs_path.read_text(encoding="utf-8")
+        start_idx = doc_text.find(DOCS_START_MARKER)
+        end_idx = doc_text.find(DOCS_END_MARKER)
+        if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
+            before = doc_text[: start_idx + len(DOCS_START_MARKER)]
+            after = doc_text[end_idx:]
+            updated = f"{before}\n\n{table_md}\n\n{after}"
+            docs_path.write_text(updated, encoding="utf-8")
+    return table_md
+
+
+def validate_colab_target(gpu: str | None, tpu: str | None) -> tuple[str, str]:
+    """Validate mutually exclusive ``--gpu`` / ``--tpu`` Colab target options."""
+    if gpu is not None and tpu is not None:
+        raise ValueError("Specify either --gpu or --tpu, not both")
+    if gpu is None and tpu is None:
+        raise ValueError("--mode colab requires either --gpu or --tpu")
+    if gpu is not None:
+        if gpu not in VALID_COLAB_GPUS:
+            raise ValueError(
+                f"Unsupported Colab GPU {gpu!r}; expected one of {VALID_COLAB_GPUS}"
+            )
+        return ("gpu", gpu)
+    assert tpu is not None
+    if tpu not in VALID_COLAB_TPUS:
+        raise ValueError(
+            f"Unsupported Colab TPU {tpu!r}; expected one of {VALID_COLAB_TPUS}"
+        )
+    return ("tpu", tpu)
+
+
+def build_colab_commands(
+    *,
+    gpu: str | None,
+    tpu: str | None,
+    backends: Sequence[str],
+    models: Sequence[str] | None,
+    shard: str | None,
+    remote_json: str = "/content/registry_shard.json",
+    local_json: Path = Path("registry_shard.json"),
+    archive_path: Path = Path("markat_src.tar.gz"),
+    runner_script: Path = Path("_colab_registry_runner.py"),
+    timeout_seconds: int = 1800,
+) -> dict[str, Any]:
+    """Construct the exact ``google-colab-cli`` command sequence."""
+    target_kind, target_value = validate_colab_target(gpu, tpu)
+    flag = "--gpu" if target_kind == "gpu" else "--tpu"
+    gate_cmd = [
+        "python",
+        "scripts/release_registry_gate.py",
+        "--mode",
+        "local",
+        "--backends",
+        *backends,
+        "--out",
+        remote_json,
+    ]
+    if models:
+        gate_cmd.extend(["--models", *models])
+    if shard is not None:
+        gate_cmd.extend(["--shard", shard])
+
+    return {
+        "preflight": ["colab", "usage"],
+        "accelerator": target_value,
+        "target_kind": target_kind,
+        "gate_cmd": gate_cmd,
+        "new": ["colab", "new", flag, target_value],
+        "upload": ["colab", "upload", str(archive_path), "/content/markat_src.tar.gz"],
+        "exec": ["colab", "exec", "-f", str(runner_script), "--timeout", str(timeout_seconds)],
+        "download": ["colab", "download", remote_json, str(local_json)],
+        "stop": ["colab", "stop"],
+    }
+
+
+def _render_colab_runner_script(target_kind: str, gate_cmd: Sequence[str]) -> str:
+    """Render a self-contained runner script for ``colab exec -f``."""
+    extra_pkgs = (
+        ["onnx", "onnxscript", "onnxruntime-gpu", "pyyaml", "maturin"]
+        if target_kind == "gpu"
+        else ["onnx", "onnxscript", "onnxruntime", "jaxonnxruntime", "pyyaml", "maturin"]
+    )
+    gate_args = [arg if arg != "python" else "__SYS_EXECUTABLE__" for arg in gate_cmd]
+    return f"""import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+repo_dir = Path("/content/markat_repo")
+if repo_dir.exists():
+    shutil.rmtree(repo_dir)
+repo_dir.mkdir(parents=True)
+
+subprocess.run(["tar", "-xzf", "/content/markat_src.tar.gz", "-C", str(repo_dir)], check=True)
+env = os.environ.copy()
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", *{extra_pkgs!r}], check=True, env=env)
+cmd = [sys.executable if a == "__SYS_EXECUTABLE__" else a for a in {gate_args!r}]
+res = subprocess.run(cmd, cwd=str(repo_dir), env=env)
+if res.returncode != 0:
+    raise SystemExit(res.returncode)
+"""
+
+
+def _create_source_archive(archive_path: Path, root: Path = ROOT) -> None:
+    proc = subprocess.run(
+        ["git", "archive", "--format=tar.gz", "-o", str(archive_path), "HEAD"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and archive_path.is_file():
+        return
+    excluded = {".git", "target", ".pytest_cache", "__pycache__", ".mypy_cache", "artifacts"}
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for item in root.iterdir():
+            if item.name in excluded:
+                continue
+            tf.add(item, arcname=item.name)
+
+
+def dispatch_colab(
+    *,
+    gpu: str | None,
+    tpu: str | None,
+    backends: Sequence[str],
+    models: Sequence[str] | None = None,
+    shard: str | None = None,
+    local_json: Path = Path("registry_shard.json"),
+    timeout_seconds: int = 1800,
+    runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Run a shard remotely on Google Colab with guaranteed ``colab stop`` cleanup."""
+    exec_cmd: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = (
+        runner
+        if runner is not None
+        else lambda cmd: subprocess.run(list(cmd), capture_output=True, text=True, check=False)
+    )
+    target_kind, _ = validate_colab_target(gpu, tpu)
+    for backend in backends:
+        if backend not in VALID_BACKENDS:
+            raise ValueError(
+                f"Invalid backend {backend!r}; expected one of {sorted(VALID_BACKENDS)}"
+            )
+
+    with tempfile.TemporaryDirectory(prefix="markat_reg_colab_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        archive_path = tmp_path / "markat_src.tar.gz"
+        runner_script = tmp_path / "colab_registry_runner.py"
+        plan = build_colab_commands(
+            gpu=gpu,
+            tpu=tpu,
+            backends=backends,
+            models=models,
+            shard=shard,
+            local_json=local_json,
+            archive_path=archive_path,
+            runner_script=runner_script,
+            timeout_seconds=timeout_seconds,
+        )
+        runner_script.write_text(
+            _render_colab_runner_script(target_kind, plan["gate_cmd"]),
+            encoding="utf-8",
+        )
+        if runner is None:
+            _create_source_archive(archive_path)
+
+        def _run_checked(cmd: Sequence[str], stage: str) -> subprocess.CompletedProcess[str]:
+            proc = exec_cmd(cmd)
+            if proc.returncode != 0:
+                detail = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+                raise RuntimeError(
+                    f"Colab {stage} failed (exit={proc.returncode}): {' '.join(cmd)}\n{detail}"
+                )
+            return proc
+
+        _run_checked(plan["preflight"], "usage preflight")
+        _run_checked(plan["new"], "new")
+        exec_error: BaseException | None = None
+        try:
+            _run_checked(plan["upload"], "upload")
+            _run_checked(plan["exec"], "exec")
+            _run_checked(plan["download"], "download")
+        except BaseException as exc:
+            exec_error = exc
+            raise
+        finally:
+            stop_proc = exec_cmd(plan["stop"])
+            if stop_proc.returncode != 0 and exec_error is None:
+                raise RuntimeError(
+                    f"Colab stop failed (exit={stop_proc.returncode}): "
+                    f"{stop_proc.stderr or stop_proc.stdout}"
+                )
+        return plan
+
+
+def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
+    """Load real pretrained weights and deterministic inputs for a manifest entry."""
+    import torch
+
+    torch.manual_seed(42)
+    loader = entry["loader"]
+    repo = entry["repo"]
+    shape = tuple(int(d) for d in entry["input_shape"])
+
+    if loader == "timm":
+        import timm  # type: ignore[import-not-found]
+
+        model = timm.create_model(repo.removeprefix("timm/"), pretrained=True).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader in ("hf_image", "hf_seg", "hf_depth", "hf_pose", "hf_det"):
+        from transformers import AutoModel  # type: ignore[import-not-found]
+
+        model = AutoModel.from_pretrained(repo).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader in ("hf_clip_vis", "hf_vlm_vision"):
+        from transformers import AutoModel  # type: ignore[import-not-found]
+
+        full = AutoModel.from_pretrained(repo).eval()
+        model = getattr(full, "vision_model", full).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "hf_audio":
+        from transformers import AutoModel  # type: ignore[import-not-found]
+
+        full = AutoModel.from_pretrained(repo).eval()
+        model = getattr(full, "encoder", getattr(full, "audio_model", full)).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader in ("hf_slm", "hf_timeseries"):
+        from transformers import AutoModel  # type: ignore[import-not-found]
+
+        full = AutoModel.from_pretrained(repo).eval()
+        model = getattr(full, "encoder", full).eval()
+        return model, (torch.randint(0, 1000, shape, dtype=torch.long),)
+
+    raise ValueError(
+        f"Loader {loader!r} for model {entry['key']!r} ({repo}) requires its dedicated "
+        f"export adapter in the runtime environment"
+    )
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    import numpy as np
+    from markat.ponnx import export_ponnx, materialize_onnx, validate_ponnx
+
+    manifest = load_manifest(args.manifest)
+    entries = select_models(manifest, models=args.models, shard=args.shard)
+    out_dir: Path = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    for entry in entries:
+        model, inputs = _load_real_model_and_inputs(entry)
+        ponnx_model, _ = export_ponnx(model, inputs)
+        report = validate_ponnx(ponnx_model)
+        if not report.valid:
+            raise ValueError(f"Export validation failed for {entry['key']}: {report.issues}")
+        ponnx_path = out_dir / f"{entry['key']}.ponnx"
+        ponnx_path.write_bytes(ponnx_model.SerializeToString())
+
+        base_onnx, _ = materialize_onnx(ponnx_model, {})
+        init_names = {init.name for init in base_onnx.graph.initializer if init.name}
+        graph_inputs = [vi.name for vi in base_onnx.graph.input if vi.name not in init_names]
+        feed = {
+            name: t.detach().cpu().numpy()
+            for name, t in zip(graph_inputs, inputs)
+        }
+        np.savez(out_dir / f"{entry['key']}_feed.npz", **feed)
+        print(f"exported {entry['key']} -> {ponnx_path}")
+    return 0
+
+
+def _compute_parity(ref: Sequence[Any], got: Sequence[Any]) -> tuple[float, float, bool]:
+    import numpy as np
+
+    if not ref or len(ref) != len(got):
+        return (float("-inf"), 0.0, False)
+    ref_flat = np.concatenate([np.asarray(r, dtype=np.float64).ravel() for r in ref])
+    got_flat = np.concatenate([np.asarray(g, dtype=np.float64).ravel() for g in got])
+    if ref_flat.shape != got_flat.shape or not (
+        np.all(np.isfinite(ref_flat)) and np.all(np.isfinite(got_flat))
+    ):
+        return (float("-inf"), 0.0, False)
+    diff = ref_flat - got_flat
+    sig_pow = float(np.dot(ref_flat, ref_flat))
+    noise_pow = float(np.dot(diff, diff))
+    sqnr = 150.0 if noise_pow == 0.0 else float(10.0 * math.log10(max(sig_pow, 1e-30) / noise_pow))
+    denom = float(np.linalg.norm(ref_flat) * np.linalg.norm(got_flat))
+    cos = 1.0 if denom == 0.0 else float(np.dot(ref_flat, got_flat) / denom)
+    return (sqnr, cos, True)
+
+
+def _cmd_local(args: argparse.Namespace) -> int:
+    import numpy as np
+    import onnx
+    import onnxruntime as ort
+    from markat.benchmark.oracle import create_oracle
+    from markat.ponnx import materialize_onnx
+    from markat.resolve import resolve_ponnx
+
+    manifest = load_manifest(args.manifest)
+    entries = select_models(manifest, models=args.models, shard=args.shard)
+    backends: list[str] = list(args.backends)
+    for be in backends:
+        if be not in VALID_BACKENDS:
+            raise ValueError(f"Unsupported backend {be!r}; expected one of {sorted(VALID_BACKENDS)}")
+
+    rows: list[dict[str, Any]] = []
+    for entry in entries:
+        key = entry["key"]
+        ponnx_path = args.ponnx_dir / f"{key}.ponnx"
+        feed_path = args.ponnx_dir / f"{key}_feed.npz"
+        if not ponnx_path.is_file() or not feed_path.is_file():
+            raise FileNotFoundError(
+                f"Missing exported artifact for {key!r} under {args.ponnx_dir}; run --mode export first"
+            )
+        ponnx_model = onnx.load(str(ponnx_path))
+        npz = np.load(str(feed_path))
+        feed = {name: npz[name] for name in npz.files}
+        base_onnx, _ = materialize_onnx(ponnx_model, {})
+
+        cpu_sess = ort.InferenceSession(
+            base_onnx.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        ref_outputs = cpu_sess.run(None, feed)
+
+        for backend in backends:
+            preset_name = BACKEND_TO_ORACLE_PRESET[backend]
+            oracle = create_oracle(preset_name, fallback_to_cpu=False)
+            result = resolve_ponnx(
+                ponnx_model,
+                backend=preset_name,
+                input_feed=feed,
+                oracle=oracle,
+                min_sqnr_db=entry["min_sqnr_db"],
+                min_cosine=entry["min_cosine"],
+            )
+            win_bytes = result.winning_model.SerializeToString()
+            if backend == "tpu":
+                import jax  # type: ignore[import-not-found]
+
+                devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
+                if not devices:
+                    raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
+                eps_active = [f"TPU:{devices[0].id}"]
+                got_outputs = oracle.run_outputs(result.winning_model, feed)
+            else:
+                primary_provider = oracle.providers[0]
+                win_sess = ort.InferenceSession(
+                    win_bytes,
+                    providers=[primary_provider],
+                )
+                eps_active = list(win_sess.get_providers())
+                if not _ep_matches_backend(backend, eps_active):
+                    raise RuntimeError(
+                        f"{key}@{backend}: requested native EP not active; got providers={eps_active}"
+                    )
+                got_outputs = win_sess.run(None, feed)
+            sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
+            base_stats = oracle.benchmark(base_onnx, feed)
+            win_stats = oracle.benchmark(result.winning_model, feed)
+            speedup = float(base_stats.p50_ms) / max(float(win_stats.p50_ms), 1e-12)
+            rows.append(
+                {
+                    "model": key,
+                    "backend": backend,
+                    "status": "ok",
+                    "emulated": False,
+                    "fallback_to_cpu": False,
+                    "eps_active": eps_active,
+                    "baseline_p50_ms": float(base_stats.p50_ms),
+                    "resolved_p50_ms": float(win_stats.p50_ms),
+                    "speedup": speedup,
+                    "sqnr_db": sqnr_db,
+                    "cos": cos,
+                    "finite": finite,
+                    "artifact_bytes": len(win_bytes),
+                }
+            )
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps({"results": rows}, indent=2) + "\n", encoding="utf-8")
+    print(f"wrote {len(rows)} rows to {args.out}")
+    return 0
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Mandatory Release Model Registry Gate & Proof Verifier.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("export", "local", "colab", "merge", "render-docs"),
+        default=None,
+        help="Execution mode.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=DEFAULT_MANIFEST_PATH,
+        help="Path to benchmarks/registry_manifest.yaml.",
+    )
+    parser.add_argument("--models", nargs="+", default=None, help="Filter model keys.")
+    parser.add_argument("--shard", default=None, help="Shard selector i/N (0-indexed).")
+    parser.add_argument(
+        "--backends",
+        nargs="+",
+        default=["cuda", "openvino", "cpu"],
+        help="Target backends (subset of cuda, trt, openvino, cpu, tpu).",
+    )
+    parser.add_argument("--out-dir", type=Path, default=Path("artifacts/registry_ponnx"))
+    parser.add_argument("--ponnx-dir", type=Path, default=Path("artifacts/registry_ponnx"))
+    parser.add_argument("--out", type=Path, default=Path("registry_shard.json"))
+    parser.add_argument("--shards", nargs="+", type=Path, default=[])
+    parser.add_argument("--proof", type=Path, default=DEFAULT_PROOF_PATH)
+    parser.add_argument("--docs", type=Path, default=DEFAULT_DOCS_PATH)
+    parser.add_argument("--gpu", default=None, help=f"Colab GPU ({', '.join(VALID_COLAB_GPUS)}).")
+    parser.add_argument("--tpu", default=None, help=f"Colab TPU ({', '.join(VALID_COLAB_TPUS)}).")
+    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument(
+        "--verify-proof",
+        type=Path,
+        default=None,
+        help="Validate a markat-release-registry-proof/v1 JSON proof file and exit.",
+    )
+    parser.add_argument("--expected-version", default=None)
+    parser.add_argument("--expected-sha", default=None)
+    parser.add_argument("--strict", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``scripts/release_registry_gate.py``."""
+    args = _parse_args(argv)
+
+    if args.verify_proof is not None:
+        try:
+            payload = verify_release_registry_proof(
+                args.verify_proof,
+                manifest_path=args.manifest,
+                expected_version=args.expected_version,
+                expected_sha=args.expected_sha,
+                strict=args.strict,
+            )
+        except ReleaseProofValidationError as exc:
+            print(f"RELEASE PROOF VERIFICATION FAILED: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"RELEASE PROOF OK: v{payload['markat_version']} "
+            f"({len(payload['results'])} rows verified)"
+        )
+        return 0
+
+    if args.mode == "export":
+        return _cmd_export(args)
+    if args.mode == "local":
+        return _cmd_local(args)
+    if args.mode == "colab":
+        dispatch_colab(
+            gpu=args.gpu,
+            tpu=args.tpu,
+            backends=args.backends,
+            models=args.models,
+            shard=args.shard,
+            local_json=args.out,
+            timeout_seconds=args.timeout,
+        )
+        return 0
+    if args.mode == "merge":
+        payload = merge_shards(
+            args.shards,
+            manifest_path=args.manifest,
+            out_path=args.out if args.out != Path("registry_shard.json") else DEFAULT_PROOF_PATH,
+            markat_version=args.expected_version,
+            git_sha=args.expected_sha,
+        )
+        print(f"merged {len(payload['results'])} rows (v{payload['markat_version']})")
+        return 0
+    if args.mode == "render-docs":
+        out_path = None if args.out == Path("registry_shard.json") else args.out
+        md = render_docs(
+            args.proof,
+            manifest_path=args.manifest,
+            docs_path=args.docs,
+            out_path=out_path,
+        )
+        if out_path is None:
+            print(md)
+        return 0
+
+    print("Specify --mode or --verify-proof", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

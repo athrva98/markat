@@ -33,6 +33,7 @@ Markat exports quantized models for **safety-critical automotive and robotics wo
 - **Green CI before AND after merge is mandatory.** Both the PR check suite and the post-merge `main` run are the author's responsibility.
 - **No releases until all current issues are fixed.** No version bump, release tag, or package publish is permitted while known bugs, `< 1.00x` regressions, unwired or un-ablated `.yaml` target profiles, or open review findings/nits remain.
 - **No backend emulation (exact target EP only).** A `.ponnx` artifact MUST ONLY be resolved using the exact target Execution Provider it is meant for. Emulating TensorRT with CUDA, OpenVINO with CPU, or silently falling back from any non-CPU Execution Provider to another Execution Provider (including `CPUExecutionProvider`) is strictly forbidden. `fallback_to_cpu=True` is rejected; missing target providers or sessions that drop the requested primary EP MUST fail loudly.
+- **Release Gate — Full Model Registry Verification.** Every release PR that bumps `version` in `pyproject.toml` or `crates/markat-egraph/Cargo.toml` MUST refresh `benchmarks/release_registry_proof.json` (`markat-release-registry-proof/v1`) and `docs/model_registry.md` across **all** runnable models in `benchmarks/registry_manifest.yaml` via `scripts/release_registry_gate.py` (using `google-colab-cli` for GPU TensorRT 10 / CUDA and Cloud TPU `v5e1`, plus local CPU / OpenVINO), with 100% model/backend coverage, zero emulation (`emulated=false`, `fallback_to_cpu=false`), exact native EP activation, finite outputs, `speedup >= 1.0`, and parity meeting every manifest `min_sqnr_db` / `min_cosine` floor. No release may merge with a missing, stale, partial, emulated, or regressed registry proof.
 
 ---
 
@@ -255,6 +256,7 @@ An automated agent may squash-merge a PR autonomously once **ALL** of the follow
 5. **PR Body Schema** (Section 4) is complete with raw, unedited command outputs.
 6. **Tests are behavioral:** New/updated tests explicitly assert the happy path, fallback path, and invalid/boundary inputs.
 7. **A reviewer's recorded approval exists** on the final tree (Phase 5).
+8. **Release Model Registry Gate (on version-bump PRs):** `benchmarks/release_registry_proof.json` and `docs/model_registry.md` are refreshed in the same PR and pass strict validation via `scripts/release_registry_gate.py --verify-proof ... --strict` against `benchmarks/registry_manifest.yaml`.
 
 If **any** single condition fails or is uncertain, **do not merge** — fix the failing gate first.
 
@@ -262,7 +264,7 @@ If **any** single condition fails or is uncertain, **do not merge** — fix the 
 
 ## 6. Mechanical Enforcement & Delivery Rules
 
-- **Enforcement:** `scripts/policy_check.py` enforces Section 3 (diff & AST scanning), Section 4 (PR body schema validation), and coverage/workflow invariants in CI.
+- **Enforcement:** `scripts/policy_check.py` enforces Section 3 (diff & AST scanning), Section 4 (PR body schema validation), coverage/workflow invariants, and the Release Model Registry Gate (`benchmarks/registry_manifest.yaml`, `benchmarks/release_registry_proof.json`, `docs/model_registry.md`) in CI.
 - **Branch protection:** `main` requires a PR, all 4 checks, an up-to-date branch, and linear history. Force-pushes and branch deletion are disabled for everyone, including administrators.
 - **No overrides:** There are no label, CLI, or local bypasses. To change a rule, open a dedicated PR modifying `AGENTS.md` and `scripts/policy_check.py`.
 - **Remote write scope:** Agents may push to feature branches, open PRs, and squash-merge compliant PRs. Issues, releases, deployments, force-pushes, and other remote writes require explicit human approval.

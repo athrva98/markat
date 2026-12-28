@@ -553,3 +553,202 @@ def test_ci_step_guards_live_and_regressions() -> None:
     assert any("missing required job 'wheels'" in e for e in policy.check_ci_step_guards("jobs:\n  cargo:\n    steps:\n      - name: Only\n        run: echo hi\n"))
     assert any("has no guarded steps" in e for e in policy.check_ci_step_guards("jobs:\n  cargo:\n    steps:\n      - name: Only\n        run: echo hi\n"))
 
+
+def test_detect_release_version_bump(monkeypatch) -> None:
+    def _git_with_blobs(blobs: dict[str, str], diffs: dict[str, str] | None = None):
+        def fake(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            if args[0] == "show":
+                key = args[1]
+                return _completed(0, blobs[key]) if key in blobs else _completed(1, "")
+            if args[0] == "diff":
+                path = args[-1]
+                return _completed(0, (diffs or {}).get(path, ""))
+            return _completed(0, "")
+
+        return fake
+
+    monkeypatch.setattr(
+        policy,
+        "_git",
+        _git_with_blobs(
+            {
+                "base:pyproject.toml": '[project]\nname = "markat"\nversion = "1.1.0"\n',
+                "head:pyproject.toml": '[project]\nname = "markat"\nversion = "1.2.0"\n',
+            }
+        ),
+    )
+    assert policy.detect_release_version_bump("base", "head", ["pyproject.toml"]) == "1.2.0"
+
+    monkeypatch.setattr(
+        policy,
+        "_git",
+        _git_with_blobs(
+            {
+                "base:crates/markat-egraph/Cargo.toml": '[package]\nname = "m"\nversion = "1.1.0"\n',
+                "head:crates/markat-egraph/Cargo.toml": '[package]\nname = "m"\nversion = "1.2.0"\n',
+            }
+        ),
+    )
+    assert (
+        policy.detect_release_version_bump("base", "head", ["crates/markat-egraph/Cargo.toml"])
+        == "1.2.0"
+    )
+
+    monkeypatch.setattr(
+        policy,
+        "_git",
+        _git_with_blobs(
+            {
+                "base:pyproject.toml": '[project]\nname = "markat"\nversion = "1.1.0"\n',
+                "head:pyproject.toml": '[project]\nname = "markat"\nversion = "1.1.0"\n',
+            }
+        ),
+    )
+    assert policy.detect_release_version_bump("base", "head", ["pyproject.toml"]) is None
+
+    # Diff-only fallback when git blobs are absent.
+    monkeypatch.setattr(
+        policy,
+        "_git",
+        _git_with_blobs(
+            {},
+            diffs={
+                "pyproject.toml": '-version = "1.1.0"\n+version = "1.3.0"\n',
+            },
+        ),
+    )
+    assert policy.detect_release_version_bump("base", "head", ["pyproject.toml"]) == "1.3.0"
+
+
+def test_check_release_registry_gate(monkeypatch, tmp_path: Path) -> None:
+    import hashlib
+    import json
+
+    manifest_path = tmp_path / "benchmarks" / "registry_manifest.yaml"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: tiny_model\n"
+        "    repo: org/tiny\n"
+        "    domain: vision_backbone\n"
+        "    loader: hf_image\n"
+        "    input_shape: [1, 3, 224, 224]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [cuda, cpu]\n"
+        "    colab_gpu: T4\n"
+        "    notes: fixture\n",
+        encoding="utf-8",
+    )
+    manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    proof_path = tmp_path / "benchmarks" / "release_registry_proof.json"
+    docs_path = tmp_path / "docs" / "model_registry.md"
+    docs_path.parent.mkdir(parents=True)
+    docs_path.write_text("# Model Registry\n", encoding="utf-8")
+
+    def _write_proof(version: str = "1.2.0", *, emulated: bool = False, speedup: float = 1.5) -> None:
+        payload = {
+            "schema": "markat-release-registry-proof/v1",
+            "markat_version": version,
+            "git_sha": "f" * 40,
+            "manifest_sha256": manifest_hash,
+            "timestamp_utc": "2026-12-28T00:00:00Z",
+            "results": [
+                {
+                    "model": "tiny_model",
+                    "backend": "cuda",
+                    "status": "ok",
+                    "emulated": emulated,
+                    "fallback_to_cpu": False,
+                    "eps_active": ["CUDAExecutionProvider"],
+                    "speedup": speedup,
+                    "sqnr_db": 45.0,
+                    "cos": 0.9999,
+                    "finite": True,
+                },
+                {
+                    "model": "tiny_model",
+                    "backend": "cpu",
+                    "status": "ok",
+                    "emulated": False,
+                    "fallback_to_cpu": False,
+                    "eps_active": ["CPUExecutionProvider"],
+                    "speedup": 1.2,
+                    "sqnr_db": 50.0,
+                    "cos": 0.99999,
+                    "finite": True,
+                },
+            ],
+        }
+        proof_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def _bump_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args[0] == "show" and args[1] == "base:pyproject.toml":
+            return _completed(0, '[project]\nversion = "1.1.0"\n')
+        if args[0] == "show" and args[1] == "head:pyproject.toml":
+            return _completed(0, '[project]\nversion = "1.2.0"\n')
+        return _completed(0, "")
+
+    monkeypatch.setattr(policy, "_git", _bump_git)
+
+    # 1. Release PR missing proof and docs must be rejected.
+    errs = policy.check_release_registry_gate("base", "head", ["pyproject.toml"], root=tmp_path)
+    assert any("release_registry_proof.json" in e for e in errs)
+    assert any("docs/model_registry.md" in e for e in errs)
+
+    # 2. Release PR with stale version / emulated / regressed proof must be rejected.
+    release_changed = [
+        "pyproject.toml",
+        "benchmarks/release_registry_proof.json",
+        "docs/model_registry.md",
+    ]
+    _write_proof(version="1.1.0")
+    errs = policy.check_release_registry_gate("base", "head", release_changed, root=tmp_path)
+    assert any("markat_version" in e for e in errs)
+
+    _write_proof(version="1.2.0", emulated=True)
+    errs = policy.check_release_registry_gate("base", "head", release_changed, root=tmp_path)
+    assert any("emulated" in e for e in errs)
+
+    _write_proof(version="1.2.0", speedup=0.85)
+    errs = policy.check_release_registry_gate("base", "head", release_changed, root=tmp_path)
+    assert any("speedup regression" in e for e in errs)
+
+    # 3. Release PR with valid proof + docs update is accepted.
+    _write_proof(version="1.2.0", emulated=False, speedup=1.5)
+    assert policy.check_release_registry_gate("base", "head", release_changed, root=tmp_path) == []
+
+    # 4. Non-release PR untouched is accepted.
+    assert policy.check_release_registry_gate("base", "head", ["src/markat/cli.py"], root=tmp_path) == []
+
+    # 5. Non-release PR modifying manifest with invalid YAML is rejected.
+    manifest_path.write_text("schema: markat-registry-manifest/v1\nmodels: []\n", encoding="utf-8")
+    errs = policy.check_release_registry_gate(
+        "base", "head", ["benchmarks/registry_manifest.yaml"], root=tmp_path
+    )
+    assert any("registry manifest validation failed" in e for e in errs)
+
+    # 6. Non-release PR modifying proof with failing row is rejected.
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: tiny_model\n"
+        "    repo: org/tiny\n"
+        "    domain: vision_backbone\n"
+        "    loader: hf_image\n"
+        "    input_shape: [1, 3, 224, 224]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [cuda, cpu]\n"
+        "    colab_gpu: T4\n"
+        "    notes: fixture\n",
+        encoding="utf-8",
+    )
+    _write_proof(version="1.2.0", speedup=0.9)
+    errs = policy.check_release_registry_gate(
+        "base", "head", ["benchmarks/release_registry_proof.json"], root=tmp_path
+    )
+    assert any("release registry proof validation failed" in e for e in errs)
+
+
