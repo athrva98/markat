@@ -884,6 +884,33 @@ def _warnings_call_label(
     return None
 
 
+def _collect_scope_warnings_imports(
+    node: ast.AST,
+    warnings_mods: set[str],
+    filter_funcs: set[str],
+    star_import: bool,
+) -> bool:
+    """Collect warnings imports/aliases visible in a single scope before recursion."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(child, ast.Import):
+            for alias in child.names:
+                if alias.name == "warnings":
+                    warnings_mods.add(alias.asname or alias.name)
+        elif isinstance(child, ast.ImportFrom) and child.module == "warnings":
+            for alias in child.names:
+                if alias.name == "*":
+                    star_import = True
+                elif alias.name in {"filterwarnings", "simplefilter"}:
+                    filter_funcs.add(alias.asname or alias.name)
+        else:
+            star_import = _collect_scope_warnings_imports(
+                child, warnings_mods, filter_funcs, star_import
+            )
+    return star_import
+
+
 def _walk_warnings_scope(
     node: ast.AST,
     warnings_mods: set[str],
@@ -895,6 +922,10 @@ def _walk_warnings_scope(
     errors: list[str],
 ) -> bool:
     """Walk statements/expressions in a single scope tracking warnings imports."""
+    if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        star_import = _collect_scope_warnings_imports(
+            node, warnings_mods, filter_funcs, star_import
+        )
     for child in ast.iter_child_nodes(node):
         if isinstance(child, ast.Import):
             for alias in child.names:
@@ -1061,21 +1092,29 @@ def _record_clock_targets(
     clock_cmp_vars: set[str],
     time_modules: set[str],
     clock_funcs: set[str],
+    *,
+    preserve_existing: bool = False,
 ) -> None:
     if isinstance(target, ast.Name):
         if _expr_has_clock_compare(value, clock_vars, clock_cmp_vars, time_modules, clock_funcs):
             clock_cmp_vars.add(target.id)
-        else:
+        elif not preserve_existing:
             clock_cmp_vars.discard(target.id)
         if _expr_uses_clock(value, clock_vars, time_modules, clock_funcs):
             clock_vars.add(target.id)
-        else:
+        elif not preserve_existing:
             clock_vars.discard(target.id)
     elif isinstance(target, (ast.Tuple, ast.List)):
         if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
             for sub_t, sub_v in zip(target.elts, value.elts):
                 _record_clock_targets(
-                    sub_t, sub_v, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+                    sub_t,
+                    sub_v,
+                    clock_vars,
+                    clock_cmp_vars,
+                    time_modules,
+                    clock_funcs,
+                    preserve_existing=preserve_existing,
                 )
         else:
             has_cmp = _expr_has_clock_compare(
@@ -1150,7 +1189,13 @@ def _walk_timing_stmts(
                 stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
             )
             _record_clock_targets(
-                stmt.target, stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+                stmt.target,
+                stmt.value,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                preserve_existing=True,
             )
         elif isinstance(stmt, ast.Assert):
             _record_named_exprs(
@@ -1622,6 +1667,16 @@ def _has_substantive_inline_rust_test(diff_text: str, source: str | None) -> boo
         saw_fn = False
         end_idx = idx
         has_should_panic = bool(re.search(r"#\[\s*should_panic\b", token_lines[idx]))
+        prev = idx - 1
+        while prev >= 0:
+            stripped_prev = token_lines[prev].strip()
+            if not stripped_prev or not stripped_prev.startswith("#["):
+                break
+            attr_lineno = prev + 1
+            fn_start = prev
+            if re.search(r"#\[\s*should_panic\b", stripped_prev):
+                has_should_panic = True
+            prev -= 1
         while end_idx < total:
             tline = token_lines[end_idx]
             if re.search(r"#\[\s*should_panic\b", tline):
@@ -1690,7 +1745,6 @@ def check_rust_diff(
         if is_prod and lineno not in cfg_test_lines:
             if _RUST_STUB_COMMENT_RE.search(comment_text):
                 errors.append(f"Rust TODO/FIXME/HACK/XXX added in {path}: {line.strip()}")
-                continue
             for pattern, label in RUST_PROD_BANNED_PATTERNS:
                 if re.search(pattern, code_line):
                     errors.append(f"{label} in {path}: {line.strip()}")
@@ -1743,7 +1797,7 @@ def _is_broad_except_type(exc_type: ast.expr | None) -> bool:
     return False
 
 
-def _is_noop_except_stmt(stmt: ast.stmt, exc_name: str | None) -> bool:
+def _is_noop_except_stmt(stmt: ast.stmt) -> bool:
     if isinstance(stmt, (ast.Pass, ast.Continue)):
         return True
     if isinstance(stmt, ast.Return) and (
@@ -1753,23 +1807,9 @@ def _is_noop_except_stmt(stmt: ast.stmt, exc_name: str | None) -> bool:
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
         return True
     if isinstance(stmt, ast.Assign):
-        if not all(isinstance(t, ast.Name) for t in stmt.targets):
-            return False
-        if all(isinstance(t, ast.Name) and t.id == "_" for t in stmt.targets):
-            return True
-        if isinstance(stmt.value, ast.Constant):
-            return True
-        if exc_name and isinstance(stmt.value, ast.Name) and stmt.value.id == exc_name:
-            return True
-        return False
-    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-        if stmt.target.id == "_":
-            return True
-        if isinstance(stmt.value, ast.Constant):
-            return True
-        if exc_name and isinstance(stmt.value, ast.Name) and stmt.value.id == exc_name:
-            return True
-        return False
+        return all(isinstance(t, ast.Name) and t.id == "_" for t in stmt.targets)
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return stmt.target.id == "_"
     return False
 
 
@@ -1779,7 +1819,7 @@ def _is_swallowed_except(handler: ast.ExceptHandler) -> bool:
         return False
     if isinstance(handler.body[-1], ast.Pass):
         return True
-    return all(_is_noop_except_stmt(s, handler.name) for s in handler.body)
+    return all(_is_noop_except_stmt(s) for s in handler.body)
 
 
 def check_test_file_ast(source: str, *, path: str) -> list[str]:
@@ -2147,14 +2187,18 @@ def main(argv: list[str] | None = None) -> int:
             f"unable to resolve base ref '{args.base_ref}' (pass --allow-no-base to bypass)"
         )
 
-    current_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    floor, branch = parse_coverage_settings(current_text)
-    if floor is None:
-        errors.append("pyproject.toml does not set [tool.coverage.report] fail_under")
-    elif floor < MIN_TOTAL_COVERAGE:
-        errors.append(f"coverage floor {floor:.1f} is below the required {MIN_TOTAL_COVERAGE:.1f}")
-    if not branch:
-        errors.append("branch coverage is disabled in [tool.coverage.run]")
+    current_text = _read_head_text(head, "pyproject.toml")
+    if current_text is None:
+        errors.append(f"unable to read pyproject.toml at ref '{head}'")
+        floor, branch = None, False
+    else:
+        floor, branch = parse_coverage_settings(current_text)
+        if floor is None:
+            errors.append("pyproject.toml does not set [tool.coverage.report] fail_under")
+        elif floor < MIN_TOTAL_COVERAGE:
+            errors.append(f"coverage floor {floor:.1f} is below the required {MIN_TOTAL_COVERAGE:.1f}")
+        if not branch:
+            errors.append("branch coverage is disabled in [tool.coverage.run]")
 
     if base is not None:
         base_pyproject = _git("show", f"{base}:pyproject.toml", check=False)
@@ -2233,11 +2277,11 @@ def main(argv: list[str] | None = None) -> int:
                 if re.search(pattern, line, re.IGNORECASE):
                     errors.append(f"workflow bypass added: {line.strip()}")
                     break
-        ci_workflow = ROOT / ".github" / "workflows" / "ci.yml"
-        if ci_workflow.is_file():
-            errors.extend(
-                check_ci_step_guards(ci_workflow.read_text(encoding="utf-8"))
-            )
+        ci_text = _read_head_text(head, ".github/workflows/ci.yml")
+        if ci_text is None:
+            errors.append(f"unable to read .github/workflows/ci.yml at ref '{head}'")
+        else:
+            errors.extend(check_ci_step_guards(ci_text))
 
         # Banned wording / AI attribution scan on added diff lines, including
         # scripts/policy_check.py outside its BANNED_WORDING_PATTERNS literals.

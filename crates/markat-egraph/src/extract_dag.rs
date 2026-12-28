@@ -2241,6 +2241,7 @@ fn hash_attr(state: u64, attr: &crate::egraph::Attr) -> u64 {
             s
         }
         crate::egraph::Attr::Other(o) => hash_bytes(hash_mix_u64(state, 5), o.as_bytes()),
+        crate::egraph::Attr::Bool(b) => hash_mix_u64(hash_mix_u64(state, 6), u64::from(*b)),
     }
 }
 

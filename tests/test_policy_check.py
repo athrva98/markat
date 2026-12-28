@@ -1305,3 +1305,232 @@ def test_u4r3_f007_read_head_text_uses_git_show_for_non_head_ref(monkeypatch) ->
     assert ("show", "deadbeef:missing.py") in seen
 
 
+def test_u4r4_f001_augassign_preserves_clock_taint() -> None:
+    aug_elapsed = (
+        "import time\n"
+        "def test_aug_elapsed():\n"
+        "    t0 = time." + "perf_counter()\n"
+        "    elapsed = time." + "perf_counter() - t0\n"
+        "    elapsed += 0.0\n"
+        "    assert elapsed < 1.0\n"
+    )
+    aug_bool = (
+        "import time\n"
+        "def test_aug_bool():\n"
+        "    t0 = time." + "perf_counter()\n"
+        "    elapsed = time." + "perf_counter() - t0\n"
+        "    ok = elapsed < 1.0\n"
+        "    ok &= True\n"
+        "    assert ok\n"
+    )
+    assert any(
+        "multi-line" in e
+        for e in policy.check_python_multiline_timing_assertions(aug_elapsed, path="tests/t.py")
+    )
+    assert any(
+        "multi-line" in e
+        for e in policy.check_python_multiline_timing_assertions(aug_bool, path="tests/t.py")
+    )
+
+
+def test_u4r4_f002_swallowed_except_allows_capture_rejects_noops() -> None:
+    capture_bool = (
+        "def test_cb():\n"
+        "    caught = False\n"
+        "    try:\n"
+        "        raise ValueError('x')\n"
+        "    except Exception:\n"
+        "        caught = True\n"
+        "    assert caught is True\n"
+    )
+    capture_exc = (
+        "def test_ce():\n"
+        "    caught = None\n"
+        "    try:\n"
+        "        raise ValueError('x')\n"
+        "    except Exception as exc:\n"
+        "        caught = exc\n"
+        "    assert isinstance(caught, ValueError)\n"
+    )
+    capture_ann = (
+        "def test_ca():\n"
+        "    try:\n"
+        "        raise ValueError('x')\n"
+        "    except Exception:\n"
+        "        caught: bool = True\n"
+        "    assert caught is True\n"
+    )
+    assert policy.check_test_file_ast(capture_bool, path="tests/t.py") == []
+    assert policy.check_test_file_ast(capture_exc, path="tests/t.py") == []
+    assert policy.check_test_file_ast(capture_ann, path="tests/t.py") == []
+
+    for body in (
+        "pass",
+        "continue",
+        "return",
+        "return None",
+        "return 0",
+        "123",
+        "_ = 1",
+        "_ = exc\n        continue",
+        "_ = exc\n        return None",
+        "_ = exc\n        pass",
+    ):
+        src = (
+            "def test_sw():\n"
+            "    try:\n"
+            "        x = 1\n"
+            "    except Exception as exc:\n"
+            f"        {body}\n"
+            "    assert x == 1\n"
+        )
+        assert any(
+            "swallowed" in e for e in policy.check_test_file_ast(src, path="tests/t.py")
+        ), body
+
+
+def test_u4r4_f006_warnings_forward_import_in_scope() -> None:
+    fwd_src = (
+        "def f():\n"
+        "    warnings." + 'filterwarnings("ignore")\n'
+        "import warnings\n"
+    )
+    fwd_alias = (
+        "def f():\n"
+        "    sf('ignore')\n"
+        "from warnings import simplefilter as sf\n"
+    )
+    sibling_local = (
+        "def other():\n"
+        "    import warnings\n"
+        "    return warnings\n"
+        "def f():\n"
+        "    warnings." + 'filterwarnings("ignore")\n'
+    )
+    assert len(policy.check_python_warnings_filters(fwd_src, path="a.py")) == 1
+    assert len(policy.check_python_warnings_filters(fwd_alias, path="a.py")) == 1
+    assert policy.check_python_warnings_filters(sibling_local, path="a.py") == []
+
+
+def test_u4r4_f007_should_panic_before_test_attr() -> None:
+    src_direct = (
+        "#[cfg(test)]\n"
+        "mod t {\n"
+        "    #[should_panic]\n"
+        "    #[test]\n"
+        "    fn panics() {\n"
+        "        panic!(\"boom\");\n"
+        "    }\n"
+        "}\n"
+    )
+    diff_direct = (
+        "@@ -2,0 +3,5 @@\n"
+        "+    #[should_panic]\n"
+        "+    #[test]\n"
+        "+    fn panics() {\n"
+        "+        panic!(\"boom\");\n"
+        "+    }\n"
+    )
+    src_intervening = (
+        "#[cfg(test)]\n"
+        "mod t {\n"
+        "    #[should_panic(expected = \"boom\")]\n"
+        "    #[allow(dead_code)]\n"
+        "    #[test]\n"
+        "    fn panics() {\n"
+        "        panic!(\"boom\");\n"
+        "    }\n"
+        "}\n"
+    )
+    diff_intervening = (
+        "@@ -2,0 +3,6 @@\n"
+        "+    #[should_panic(expected = \"boom\")]\n"
+        "+    #[allow(dead_code)]\n"
+        "+    #[test]\n"
+        "+    fn panics() {\n"
+        "+        panic!(\"boom\");\n"
+        "+    }\n"
+    )
+    src_unrelated = (
+        "#[cfg(test)]\n"
+        "mod t {\n"
+        "    #[should_panic]\n"
+        "    #[test]\n"
+        "    fn other() { panic!(\"x\"); }\n"
+        "\n"
+        "    #[test]\n"
+        "    fn empty() { let _ = 1; }\n"
+        "}\n"
+    )
+    diff_unrelated = (
+        "@@ -6,0 +7,2 @@\n"
+        "+    #[test]\n"
+        "+    fn empty() { let _ = 1; }\n"
+    )
+    assert policy._has_substantive_inline_rust_test(diff_direct, src_direct)
+    assert policy._has_substantive_inline_rust_test(diff_intervening, src_intervening)
+    assert not policy._has_substantive_inline_rust_test(diff_unrelated, src_unrelated)
+
+
+def test_u4r4_f009_rust_diff_reports_stub_and_banned_code_on_same_line() -> None:
+    mk_todo = "TO" + "DO"
+    diff = f"+unsafe {{ foo() }} // {mk_todo}: fix\n"
+    errs = policy.check_rust_diff(diff, path="crates/x/src/lib.rs", is_prod=True)
+    assert len(errs) == 2, errs
+    assert any(mk_todo in e for e in errs), errs
+    assert any("unsafe" in e.lower() for e in errs), errs
+
+
+def test_u4r4_f010_main_reads_pyproject_and_ci_from_head_ref(monkeypatch, capsys) -> None:
+    pyproject_ok = (
+        "[tool.coverage.run]\nbranch = true\n"
+        "[tool.coverage.report]\nfail_under = 95.0\n"
+    )
+    ci_ok = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    def _make_git(files: dict[str, str]):
+        def fake(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            if args[0] == "merge-base":
+                return _completed(0, "b" * 40)
+            if args[0] == "show":
+                spec = args[1]
+                if spec.startswith("deadbeef:"):
+                    rel = spec.split(":", 1)[1]
+                    if rel in files:
+                        return _completed(0, files[rel])
+                return _completed(1, "")
+            if args[0] == "log":
+                return _completed(0, "")
+            if args[0] == "diff" and "--name-only" in args:
+                return _completed(0, "CHANGELOG.md\n")
+            if args[0] == "diff":
+                return _completed(0, "")
+            raise AssertionError(f"unexpected git invocation: {args}")
+
+        return fake
+
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+    # Missing pyproject.toml at head fails closed.
+    monkeypatch.setattr(policy, "_git", _make_git({".github/workflows/ci.yml": ci_ok}))
+    assert policy.main(["--base-ref", "origin/main", "--head-ref", "deadbeef"]) == 1
+    out = capsys.readouterr().out
+    assert "unable to read pyproject.toml at ref 'deadbeef'" in out
+
+    # Missing ci.yml at head fails closed.
+    monkeypatch.setattr(policy, "_git", _make_git({"pyproject.toml": pyproject_ok}))
+    assert policy.main(["--base-ref", "origin/main", "--head-ref", "deadbeef"]) == 1
+    out = capsys.readouterr().out
+    assert "unable to read .github/workflows/ci.yml at ref 'deadbeef'" in out
+
+    # Both present at head passes.
+    monkeypatch.setattr(
+        policy,
+        "_git",
+        _make_git({"pyproject.toml": pyproject_ok, ".github/workflows/ci.yml": ci_ok}),
+    )
+    assert policy.main(["--base-ref", "origin/main", "--head-ref", "deadbeef"]) == 0
+    assert "policy: OK" in capsys.readouterr().out
+
+

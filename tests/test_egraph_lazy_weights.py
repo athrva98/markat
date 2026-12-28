@@ -654,11 +654,8 @@ def test_negative_and_non_int_axis_attrs_parity_and_eval_errors() -> None:
             with pytest.raises(ValueError, match="integer"):
                 ev.evaluate_node(q_bad, eval_id)
 
-    # Cross-language parity with Rust e-graph engine.
-    # Note: Rust lazy_weights.rs rejects Attr::Str, Attr::Float, and Attr::Other("True")
-    # directly (covered in Rust unit tests). The PyO3 bridge attr_from_python in
-    # crates/markat-egraph/src/lib.rs currently extracts PyBool via extract::<i64>(),
-    # so Python bool is checked directly on the Python path above and via Attr::Other in Rust.
+    # Cross-language parity with Rust e-graph engine, including Python bool attrs
+    # preserved via Attr::Bool across the PyO3 boundary.
     if not rust_extension_available():
         return
     eg = make_egraph()
@@ -669,7 +666,7 @@ def test_negative_and_non_int_axis_attrs_parity_and_eval_errors() -> None:
         (ENode("w_fold_bn", (cw, cg, cv), (1e-5, -1)), [w_nhwc, g16, v16]),
         (ENode("w_fold_bn", (cw, cg, cv), (1e-5, -5)), [w_nhwc, g16, v16]),
     ]
-    for bad in ("bad", 1.5):
+    for bad in ("bad", 1.5, True, False):
         parity_cases.append((ENode("w_fold_bn", (cw, cg, cv), (1e-5, bad)), [w_nhwc, g16, v16]))
         parity_cases.append((ENode("w_quant_int8", (cw,), (bad,)), [w_nhwc]))
         parity_cases.append((ENode("w_quant_int8_scale", (cw,), (bad,)), [w_nhwc]))
@@ -678,11 +675,17 @@ def test_negative_and_non_int_axis_attrs_parity_and_eval_errors() -> None:
         py_m = propagate_weight_meta(node, cmetas)
         cid = eg.add(node)
         expected.append((node, cid, py_m))
+    # Verify bool round-trip stays bool (not int) across PyO3.
+    bool_true_cid = eg.add(ENode("sdpa", (cw, cw, cw), (True, False, 0)))
     eg.rebuild()
     for node, cid, py_m in expected:
         rs_m = eg.classes[eg.find(cid)].meta
         assert rs_m.shape == py_m.shape, f"shape mismatch for {node}: {rs_m.shape} vs {py_m.shape}"
         assert rs_m.conflict == py_m.conflict, f"conflict mismatch for {node}: {rs_m.conflict} vs {py_m.conflict}"
+    sdpa_node = next(n for n in eg.classes[eg.find(bool_true_cid)].nodes if n.op == "sdpa")
+    assert type(sdpa_node.attrs[0]) is bool and sdpa_node.attrs[0] is True
+    assert type(sdpa_node.attrs[1]) is bool and sdpa_node.attrs[1] is False
+    assert type(sdpa_node.attrs[2]) is int and sdpa_node.attrs[2] == 0
 
 
 def test_evaluate_egraph_cache_token_distinguishes_int_and_bool() -> None:
@@ -713,4 +716,35 @@ def test_evaluate_egraph_cache_token_distinguishes_int_and_bool() -> None:
     assert torch.equal(out_bool, t2)
     assert out_int is not out_bool
     assert torch.equal(ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token=1), t1)
+
+    # Nested tuples (1,) vs (True,) must also remain distinct cache keys.
+    t3 = torch.tensor([5.0, 6.0])
+    t4 = torch.tensor([7.0, 8.0])
+    ev._base_weights["w"] = t3
+    out_tup_int = ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token=(1,))
+    ev._base_weights["w"] = t4
+    out_tup_bool = ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token=(True,))
+    assert torch.equal(out_tup_int, t3)
+    assert torch.equal(out_tup_bool, t4)
+    assert out_tup_int is not out_tup_bool
+    assert torch.equal(ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token=(1,)), t3)
+
+
+def test_evaluate_node_w_quant_int8_rejects_0d_and_oob_axis() -> None:
+    ev = WeightRecipeEvaluator({"s": torch.tensor(3.0), "v": torch.tensor([1.0, 2.0])})
+    nodes = {
+        0: ENode("w_ref", (), ("s",)),
+        1: ENode("w_ref", (), ("v",)),
+    }
+
+    def eval_id(cid: int) -> torch.Tensor:
+        return ev.evaluate_node(nodes[cid], eval_id)
+
+    for op in ("w_quant_int8", "w_quant_int8_scale"):
+        with pytest.raises(ValueError, match="at least 1D"):
+            ev.evaluate_node(ENode(op, (0,), (0,)), eval_id)
+        with pytest.raises(ValueError, match="out of range"):
+            ev.evaluate_node(ENode(op, (1,), (1,)), eval_id)
+        with pytest.raises(ValueError, match="out of range"):
+            ev.evaluate_node(ENode(op, (1,), (-2,)), eval_id)
 

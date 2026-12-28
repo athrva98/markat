@@ -68,7 +68,7 @@ mod python_api {
     use pyo3::conversion::IntoPyObjectExt;
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::{PyAny, PyList, PyTuple};
+    use pyo3::types::{PyAny, PyBool, PyList, PyTuple};
 
     use crate::cost::{CostClass, CostContext, CostDim, CostNode, CostVec};
     use crate::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
@@ -147,6 +147,9 @@ mod python_api {
         if let Ok(text) = value.extract::<String>() {
             return Ok(Attr::Str(text));
         }
+        if value.is_instance_of::<PyBool>() {
+            return Ok(Attr::Bool(value.extract::<bool>()?));
+        }
         if let Ok(int) = value.extract::<i64>() {
             return Ok(Attr::Int(int));
         }
@@ -175,6 +178,7 @@ mod python_api {
     fn attr_to_python(py: Python<'_>, attr: &Attr) -> PyResult<PyObject> {
         match attr {
             Attr::Str(text) => text.clone().into_py_any(py),
+            Attr::Bool(value) => (*value).into_py_any(py),
             Attr::Int(value) => value.into_py_any(py),
             Attr::Float(bits) => f64::from_bits(*bits).into_py_any(py),
             Attr::Tuple(items) => {

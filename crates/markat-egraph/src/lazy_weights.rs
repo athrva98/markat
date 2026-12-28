@@ -1366,6 +1366,8 @@ mod tests {
         for bad_attr in [
             Attr::Str("bad".into()),
             Attr::float(1.5),
+            Attr::Bool(true),
+            Attr::Bool(false),
             Attr::Other("True".into()),
         ] {
             let res_bad = propagate_weight_meta(
@@ -1749,6 +1751,8 @@ mod tests {
             for bad_attr in [
                 Attr::Str("bad".into()),
                 Attr::float(1.5),
+                Attr::Bool(true),
+                Attr::Bool(false),
                 Attr::Other("True".into()),
             ] {
                 let res_bad = propagate_weight_meta(

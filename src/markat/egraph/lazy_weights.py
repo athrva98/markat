@@ -871,6 +871,12 @@ class WeightRecipeEvaluator:
                 axis = int(node.attrs[0])
             else:
                 axis = 0
+            if w.ndim == 0:
+                raise ValueError(f"{op} weight must be at least 1D")
+            if axis < -w.ndim or axis >= w.ndim:
+                raise ValueError(
+                    f"{op} axis {axis} out of range for {w.ndim}D tensor"
+                )
             qdq_safe = bool(node.attrs[1]) if len(node.attrs) > 1 else True
             w_moved = w.movedim(axis, 0).contiguous() if axis != 0 else w
             amax = (
@@ -966,8 +972,8 @@ class WeightRecipeEvaluator:
         )
 
         local_memo: dict[int, torch.Tensor] = {}
-        tok_key: tuple[str, Hashable] | None = (
-            (type(cache_token).__qualname__, cache_token)
+        tok_key: tuple[Any, ...] | None = (
+            WeightRecipeEvaluator._canonicalize_attr_value(cache_token)
             if use_persistent_cache and cache_token is not None
             else None
         )

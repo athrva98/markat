@@ -514,6 +514,7 @@ fn norm_axis(axis: i64, len: usize) -> Result<usize, String> {
 /// Everything else declines to the Python fallback.
 fn int_value(attr: &Attr) -> Result<i64, String> {
     match attr {
+        Attr::Bool(_) => Err("boolean attribute is not an integer".to_string()),
         Attr::Int(value) => Ok(*value),
         Attr::Float(bits) => {
             let value = f64::from_bits(*bits);

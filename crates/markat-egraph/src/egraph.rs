@@ -45,6 +45,8 @@ pub enum Dim {
 pub enum Attr {
     /// A string attribute (leaf names, symbolic extents).
     Str(String),
+    /// A boolean attribute (distinct from integer 0/1).
+    Bool(bool),
     /// An integer attribute (transpose axes, reshape extents).
     Int(i64),
     /// A float attribute stored as canonical IEEE-754 bits.

@@ -1053,14 +1053,33 @@ pub fn interval_reassoc_check(
             Ok(())
         }
         "mul" => {
+            if let Some(min_n) = min_normal {
+                for op_iv in [ia, ib, ic] {
+                    if let Some(min_nz) = interval_min_nonzero_abs(op_iv) {
+                        if min_nz < min_n {
+                            return Err("underflow: multiplication operand enters subnormal range");
+                        }
+                    }
+                }
+            }
             let ab = interval_mul(ia, ib);
             let bc = interval_mul(ib, ic);
             let abc_l = interval_mul(ab, ic);
             let abc_r = interval_mul(ia, bc);
-            for stage in [ab, bc, abc_l, abc_r] {
+            for (lhs, rhs, stage) in [(ia, ib, ab), (ib, ic, bc), (ab, ic, abc_l), (ia, bc, abc_r)]
+            {
                 if !interval_is_finite_valid(stage) || interval_max_abs(stage) > max_finite {
                     return Err(
                         "overflow: multiplication intermediate or result exceeds dtype max",
+                    );
+                }
+                if extremes.is_some()
+                    && stage == (0.0, 0.0)
+                    && lhs != (0.0, 0.0)
+                    && rhs != (0.0, 0.0)
+                {
+                    return Err(
+                        "underflow: multiplication intermediate or result underflows to zero",
                     );
                 }
                 if let Some(min_n) = min_normal {
@@ -5679,6 +5698,7 @@ fn apply_idiom_sin_swap(
 
 fn attr_is_zero_or_false(attr: &Attr) -> bool {
     match attr {
+        Attr::Bool(v) => !*v,
         Attr::Int(v) => *v == 0,
         Attr::Float(bits) => f64::from_bits(*bits) == 0.0,
         _ => false,
@@ -14746,5 +14766,49 @@ mod tests {
                 "div_sqrt_to_mul_rsqrt mismatch for dt={dt}"
             );
         }
+    }
+
+    #[test]
+    fn test_u4r4_f004_attr_bool_and_f005_interval_reassoc_mul_guards() {
+        // U4R4-F-004: Attr::Bool behaves distinctly from Attr::Int.
+        assert_eq!(Attr::Bool(true).as_int(), None);
+        assert_eq!(Attr::Bool(false).as_int(), None);
+        assert!(attr_is_zero_or_false(&Attr::Bool(false)));
+        assert!(!attr_is_zero_or_false(&Attr::Bool(true)));
+
+        // U4R4-F-005 (case 1): float16 subnormal operand rejected even when all
+        // pairwise and final products land in the normal range.
+        let nc1 = ClassMeta {
+            interval: Some((1e-6, 1e-6)),
+            ..ClassMeta::default()
+        };
+        let c1 = ClassMeta {
+            interval: Some((100.0, 100.0)),
+            ..ClassMeta::default()
+        };
+        let c2 = ClassMeta {
+            interval: Some((100.0, 100.0)),
+            ..ClassMeta::default()
+        };
+        let res_sub = interval_reassoc_check("mul", [&nc1, &c1, &c2], "float16", 1, 1);
+        assert!(
+            res_sub.is_err_and(|msg| msg.contains("underflow")),
+            "expected float16 subnormal operand rejection, got {res_sub:?}"
+        );
+
+        // U4R4-F-005 (case 2): float64 nonzero operands underflowing to (0.0, 0.0).
+        let tiny = ClassMeta {
+            interval: Some((1e-200, 1e-200)),
+            ..ClassMeta::default()
+        };
+        let huge = ClassMeta {
+            interval: Some((1e200, 1e200)),
+            ..ClassMeta::default()
+        };
+        let res_zf = interval_reassoc_check("mul", [&tiny, &tiny, &huge], "float64", 1, 1);
+        assert!(
+            res_zf.is_err_and(|msg| msg.contains("underflows to zero")),
+            "expected float64 zero-underflow rejection, got {res_zf:?}"
+        );
     }
 }
