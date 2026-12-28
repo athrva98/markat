@@ -722,9 +722,43 @@ _CAST_PUSH_THROUGH_OPS: frozenset[str] = frozenset(
         "Slice",
         "Pad",
         "Identity",
+        "Split",
+        "Gather",
+        "Expand",
+        "Tile",
+        "Where",
+        "Neg",
+        "Abs",
+        "Sqrt",
+        "Reciprocal",
+        "Pow",
+        "ConstantOfShape",
     }
 )
 _ALL_FLOAT_INPUT_OPS: frozenset[str] = frozenset({"Add", "Sub", "Mul", "Div", "Concat"})
+_DTYPE_AGNOSTIC_CONSUMERS: frozenset[str] = frozenset({"Shape", "Size"})
+_MULTI_OUTPUT_PUSH_OPS: frozenset[str] = frozenset({"Split"})
+_LOSSLESS_ROUNDTRIP_DTYPES: frozenset[int] = frozenset(
+    {onnx.TensorProto.FLOAT16, onnx.TensorProto.BFLOAT16}
+)
+_ALL_MATCH_DTYPE_OPS: frozenset[str] = _ALL_FLOAT_INPUT_OPS | frozenset(
+    {
+        "MatMul",
+        "Gemm",
+        "Conv",
+        "ConvTranspose",
+        "LayerNormalization",
+        "GroupNormalization",
+        "InstanceNormalization",
+        "BatchNormalization",
+        "Pow",
+        "Clip",
+    }
+)
+_INT64_OUT_OPS: frozenset[str] = frozenset({"Shape", "Size", "NonZero"})
+_BOOL_OUT_OPS: frozenset[str] = frozenset(
+    {"Equal", "Less", "Greater", "LessOrEqual", "GreaterOrEqual", "Not", "And", "Or", "Xor"}
+)
 
 
 def _make_cast_initializer(
@@ -757,6 +791,95 @@ def _make_cast_initializer(
     return numpy_helper.from_array(cast_t.numpy(), name=new_name)
 
 
+def _make_cast_value_tensor(
+    src_tensor: onnx.TensorProto | None,
+    prec_tag: str,
+    target_dtype: int,
+    *,
+    base_dir: Path | None = None,
+    weight_store: ExternalWeightStore | None = None,
+) -> onnx.TensorProto:
+    """Create a cast clone of a Constant/ConstantOfShape ``value`` tensor attribute."""
+    if src_tensor is None:
+        torch_dtype = torch.float16 if prec_tag == "fp16" else torch.bfloat16
+        cast_t = torch.zeros(1, dtype=torch_dtype)
+        if target_dtype == onnx.TensorProto.BFLOAT16:
+            return onnx.helper.make_tensor(
+                "",
+                onnx.TensorProto.BFLOAT16,
+                dims=[1],
+                vals=cast_t.view(torch.uint16).numpy().tobytes(),
+                raw=True,
+            )
+        return numpy_helper.from_array(cast_t.numpy(), name="")
+    ext_store = weight_store if src_tensor.data_location == TensorProto.EXTERNAL else None
+    return _make_cast_initializer(
+        src_tensor,
+        "",
+        prec_tag,
+        target_dtype,
+        base_dir=base_dir,
+        weight_store=ext_store,
+    )
+
+
+def _float_data_indices(node: onnx.NodeProto) -> list[int]:
+    """Return input indices carrying float data (excluding shapes, indices, conditions)."""
+    op = node.op_type
+    if op in _ALL_FLOAT_INPUT_OPS or op == "Pow":
+        return [i for i, inp in enumerate(node.input) if inp]
+    if op == "Where":
+        return [i for i in (1, 2) if i < len(node.input) and node.input[i]]
+    if op == "Pad":
+        indices = [0] if node.input and node.input[0] else []
+        if len(node.input) >= 3 and node.input[2]:
+            indices.append(2)
+        return indices
+    if op == "Clip":
+        return [i for i in (0, 1, 2) if i < len(node.input) and node.input[i]]
+    if op == "ConstantOfShape":
+        return []
+    return [0] if node.input and node.input[0] else []
+
+
+def _dtype_check_inputs(node: onnx.NodeProto) -> list[str]:
+    """Return tensor names that must share dtype for precision-preserving propagation."""
+    if node.op_type in _ALL_MATCH_DTYPE_OPS:
+        return [inp for inp in node.input if inp]
+    if node.op_type in ("Pad", "Where"):
+        return [node.input[i] for i in _float_data_indices(node)]
+    return [node.input[0]] if node.input and node.input[0] else []
+
+
+def _fp32_constant_value(node: onnx.NodeProto) -> onnx.TensorProto | None:
+    """Return the FLOAT ``value`` TensorProto of a ``Constant`` node, or ``None``."""
+    if node.op_type != "Constant" or len(node.output) != 1 or not node.output[0]:
+        return None
+    for attr in node.attribute:
+        if (
+            attr.name == "value"
+            and attr.type == AttributeProto.TENSOR
+            and attr.t.data_type == onnx.TensorProto.FLOAT
+        ):
+            return attr.t
+    return None
+
+
+def _constant_of_shape_fp32_value(node: onnx.NodeProto) -> tuple[bool, onnx.TensorProto | None]:
+    """Return ``(is_fp32, value_tensor_or_none)`` for a ``ConstantOfShape`` node."""
+    if node.op_type != "ConstantOfShape" or len(node.output) != 1 or not node.output[0]:
+        return False, None
+    for attr in node.attribute:
+        if attr.name == "value":
+            if (
+                attr.type == AttributeProto.TENSOR
+                and attr.t.data_type == onnx.TensorProto.FLOAT
+            ):
+                return True, attr.t
+            return False, None
+    return True, None
+
+
 _PRECISION_PRESERVING_OPS: frozenset[str] = _CAST_PUSH_THROUGH_OPS | frozenset(
     {
         "Conv",
@@ -768,16 +891,7 @@ _PRECISION_PRESERVING_OPS: frozenset[str] = _CAST_PUSH_THROUGH_OPS | frozenset(
         "GroupNormalization",
         "InstanceNormalization",
         "ReduceMean",
-        "Sqrt",
-        "Pow",
-        "Neg",
-        "Abs",
         "Erf",
-        "Reciprocal",
-        "Expand",
-        "Gather",
-        "Tile",
-        "Split",
     }
 )
 
@@ -788,7 +902,7 @@ def _eliminate_redundant_cast_pairs(
     base_dir: Path | None = None,
     weight_store: ExternalWeightStore | None = None,
 ) -> int:
-    """Bypass adjacent ``Cast(low->fp32) -> Cast(fp32->low)`` pairs and push reduced precision across neutral ops."""
+    """Bypass redundant ``Cast`` pairs, push reduced precision across neutral ops, and prune dead casts."""
     if not graph.node:
         return 0
 
@@ -833,12 +947,112 @@ def _eliminate_redundant_cast_pairs(
             name = remap[name]
         return name
 
+    def _is_castable_fp32_source(inp_name: str, producer_by_out: dict[str, onnx.NodeProto]) -> bool:
+        p = producer_by_out.get(inp_name)
+        if p is None:
+            src_init = init_by_name.get(inp_name)
+            return src_init is not None and src_init.data_type == onnx.TensorProto.FLOAT
+        if _fp32_constant_value(p) is not None:
+            return True
+        is_cos_fp32, _ = _constant_of_shape_fp32_value(p)
+        return is_cos_fp32
+
+    def _get_or_clone_fp32_source(
+        inp_name: str,
+        prec_tag: str,
+        expected_to: int,
+        producer_by_out: dict[str, onnx.NodeProto],
+        clone_after_node: dict[int, list[onnx.NodeProto]],
+    ) -> str:
+        cache_key = (inp_name, prec_tag)
+        cached = cast_init_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        cast_name = f"{inp_name}_cast_{prec_tag}"
+        p = producer_by_out.get(inp_name)
+        if p is None:
+            new_init = _make_cast_initializer(
+                init_by_name[inp_name],
+                cast_name,
+                prec_tag,
+                expected_to,
+                base_dir=base_dir,
+                weight_store=weight_store,
+            )
+            graph.initializer.append(new_init)
+            init_by_name[cast_name] = new_init
+        else:
+            const_val = _fp32_constant_value(p)
+            if const_val is not None:
+                cast_t = _make_cast_value_tensor(
+                    const_val, prec_tag, expected_to, base_dir=base_dir, weight_store=weight_store
+                )
+                clone = onnx.helper.make_node(
+                    "Constant",
+                    [],
+                    [cast_name],
+                    name=f"{p.name}_cast_{prec_tag}",
+                    value=cast_t,
+                )
+            else:
+                _, cos_val = _constant_of_shape_fp32_value(p)
+                cast_t = _make_cast_value_tensor(
+                    cos_val, prec_tag, expected_to, base_dir=base_dir, weight_store=weight_store
+                )
+                clone = onnx.helper.make_node(
+                    "ConstantOfShape",
+                    list(p.input),
+                    [cast_name],
+                    name=f"{p.name}_cast_{prec_tag}",
+                    value=cast_t,
+                )
+            clone_after_node.setdefault(id(p), []).append(clone)
+        cast_init_cache[cache_key] = cast_name
+        return cast_name
+
+    def _infer_known_dtypes() -> dict[str, int]:
+        known: dict[str, int] = {}
+        for init in graph.initializer:
+            known[init.name] = init.data_type
+        for vi in graph.input:
+            et = vi.type.tensor_type.elem_type
+            if et != onnx.TensorProto.UNDEFINED:
+                known[vi.name] = et
+        for node in graph.node:
+            to = _cast_to(node)
+            if to is not None and node.output and node.output[0]:
+                known[node.output[0]] = to
+            elif node.op_type == "Constant" and node.output and node.output[0]:
+                for attr in node.attribute:
+                    if attr.name == "value" and attr.type == AttributeProto.TENSOR:
+                        known[node.output[0]] = attr.t.data_type
+                        break
+            elif node.op_type == "ConstantOfShape" and node.output and node.output[0]:
+                dt = onnx.TensorProto.FLOAT
+                for attr in node.attribute:
+                    if attr.name == "value" and attr.type == AttributeProto.TENSOR:
+                        dt = attr.t.data_type
+                        break
+                known[node.output[0]] = dt
+            elif node.op_type in _INT64_OUT_OPS and node.output and node.output[0]:
+                known[node.output[0]] = onnx.TensorProto.INT64
+            elif node.op_type in _BOOL_OUT_OPS and node.output and node.output[0]:
+                known[node.output[0]] = onnx.TensorProto.BOOL
+            elif node.op_type in _PRECISION_PRESERVING_OPS and node.input and node.output:
+                check_inps = _dtype_check_inputs(node)
+                dts = [known.get(inp) for inp in check_inps]
+                if dts and dts[0] is not None and all(d == dts[0] for d in dts):
+                    for out in node.output:
+                        if out:
+                            known[out] = dts[0]
+        return known
+
     graph_outputs = {vi.name for vi in graph.output}
     total_removed = 0
 
     init_by_name = {init.name: init for init in graph.initializer}
     cast_init_cache: dict[tuple[str, str], str] = {}
-    for _round in range(16):
+    for _round in range(32):
         producer_by_out: dict[str, onnx.NodeProto] = {}
         consumers_by_tensor: dict[str, list[onnx.NodeProto]] = {}
         for node in graph.node:
@@ -878,45 +1092,15 @@ def _eliminate_redundant_cast_pairs(
                             low_prec_tensors[node.output[0]] = ("bf16", onnx.TensorProto.BFLOAT16)
                         break
             elif node.op_type in _PRECISION_PRESERVING_OPS and node.input and node.output:
-                if node.op_type in (
-                    _ALL_FLOAT_INPUT_OPS
-                    | {
-                        "MatMul",
-                        "Gemm",
-                        "Conv",
-                        "ConvTranspose",
-                        "LayerNormalization",
-                        "GroupNormalization",
-                        "InstanceNormalization",
-                        "BatchNormalization",
-                        "Pow",
-                        "Clip",
-                    }
-                ):
-                    non_empty = [inp for inp in node.input if inp]
-                    p_infos = [low_prec_tensors.get(inp) for inp in non_empty]
-                    p_info = (
-                        p_infos[0]
-                        if p_infos
-                        and p_infos[0] is not None
-                        and all(pi == p_infos[0] for pi in p_infos)
-                        else None
-                    )
-                elif node.op_type == "Pad":
-                    # Only data (input[0]) and optional constant_value (input[2]) share dtype T.
-                    float_inputs = [node.input[0]]
-                    if len(node.input) >= 3 and node.input[2]:
-                        float_inputs.append(node.input[2])
-                    p_infos = [low_prec_tensors.get(inp) for inp in float_inputs]
-                    p_info = (
-                        p_infos[0]
-                        if p_infos
-                        and p_infos[0] is not None
-                        and all(pi == p_infos[0] for pi in p_infos)
-                        else None
-                    )
-                else:
-                    p_info = low_prec_tensors.get(node.input[0])
+                check_inps = _dtype_check_inputs(node)
+                p_infos = [low_prec_tensors.get(inp) for inp in check_inps]
+                p_info = (
+                    p_infos[0]
+                    if p_infos
+                    and p_infos[0] is not None
+                    and all(pi == p_infos[0] for pi in p_infos)
+                    else None
+                )
                 if p_info is not None:
                     for out in node.output:
                         if out:
@@ -924,8 +1108,9 @@ def _eliminate_redundant_cast_pairs(
 
         remap: dict[str, str] = {}
         drop_ids: set[int] = set()
+        clone_after_node: dict[int, list[onnx.NodeProto]] = {}
 
-        # Pass A: Direct exit->entry Cast cancellation (including fanout).
+        # Pass A: Direct exit->entry Cast cancellation (including fanout and shape queries).
         for prod in graph.node:
             exit_info = _prec_of_exit_cast(prod)
             if exit_info is None:
@@ -935,7 +1120,8 @@ def _eliminate_redundant_cast_pairs(
             if mid in graph_outputs:
                 continue
             consumers = consumers_by_tensor.get(mid, [])
-            if not consumers:
+            real_consumers = [c for c in consumers if c.op_type not in _DTYPE_AGNOSTIC_CONSUMERS]
+            if not real_consumers:
                 continue
             if not all(
                 _is_matching_entry_cast(c, prec_tag, expected_to, graph_outputs)
@@ -945,12 +1131,13 @@ def _eliminate_redundant_cast_pairs(
                     and len(c.output) == 1
                     and c.output[0] not in graph_outputs
                 )
-                for c in consumers
+                for c in real_consumers
             ):
                 continue
             src = prod.input[0]
             drop_ids.add(id(prod))
-            for c in consumers:
+            remap[mid] = src
+            for c in real_consumers:
                 remap[c.output[0]] = src
                 drop_ids.add(id(c))
 
@@ -970,26 +1157,19 @@ def _eliminate_redundant_cast_pairs(
         def _is_push_candidate(node: onnx.NodeProto) -> bool:
             if id(node) in drop_ids or node.op_type not in _CAST_PUSH_THROUGH_OPS:
                 return False
-            if node.op_type == "Pad" and len(node.input) >= 3 and node.input[2]:
+            if node.op_type == "ConstantOfShape":
                 return False
-            if node.op_type == "Clip" and (
-                (len(node.input) >= 2 and node.input[1])
-                or (len(node.input) >= 3 and node.input[2])
-            ):
+            outs = [o for o in node.output if o]
+            if not outs or any(o in graph_outputs for o in outs):
                 return False
-            if len(node.output) != 1 or not node.output[0] or node.output[0] in graph_outputs:
+            if len(outs) != 1 and node.op_type not in _MULTI_OUTPUT_PUSH_OPS:
                 return False
+            if node.op_type == "Where":
+                return len(node.input) >= 3 and bool(node.input[1]) and bool(node.input[2])
             return bool(node.input and node.input[0])
 
-        def _data_indices(node: onnx.NodeProto) -> list[int]:
-            return (
-                [i for i, inp in enumerate(node.input) if inp]
-                if node.op_type in _ALL_FLOAT_INPUT_OPS
-                else [0]
-            )
-
         # Forward pass: find candidate nodes whose float inputs are all sourced
-        # from matching exit Casts (or promoted candidates / FP32 initializers).
+        # from matching exit Casts (or promoted candidates / FP32 constants).
         avail_prec: dict[int, tuple[str, int]] = {}
         avail_has_act: set[int] = set()
         for _ in range(len(graph.node) + 1):
@@ -998,23 +1178,18 @@ def _eliminate_redundant_cast_pairs(
                 nid = id(node)
                 if nid in avail_prec or not _is_push_candidate(node):
                     continue
+                data_idxs = _float_data_indices(node)
+                if not data_idxs:
+                    continue
                 prec_pair: tuple[str, int] | None = None
                 has_act = False
                 ok = True
-                for di in _data_indices(node):
+                for di in data_idxs:
                     inp_name = node.input[di]
+                    if _is_castable_fp32_source(inp_name, producer_by_out):
+                        continue
                     p = producer_by_out.get(inp_name)
-                    if p is None:
-                        src_init = init_by_name.get(inp_name)
-                        if (
-                            node.op_type in _ALL_FLOAT_INPUT_OPS
-                            and src_init is not None
-                            and src_init.data_type == onnx.TensorProto.FLOAT
-                        ):
-                            continue
-                        ok = False
-                        break
-                    if id(p) in drop_ids:
+                    if p is None or id(p) in drop_ids:
                         ok = False
                         break
                     p_info = _prec_of_exit_cast(p) or avail_prec.get(id(p))
@@ -1034,10 +1209,37 @@ def _eliminate_redundant_cast_pairs(
             if not changed:
                 break
 
+        # Seed standalone float ConstantOfShape nodes whose non-shape-query
+        # consumers are all matching entry casts of a single reduced precision.
+        for node in graph.node:
+            nid = id(node)
+            if nid in drop_ids or nid in avail_prec:
+                continue
+            is_cos_fp32, _ = _constant_of_shape_fp32_value(node)
+            if not is_cos_fp32 or node.output[0] in graph_outputs:
+                continue
+            real_c = [
+                c
+                for c in consumers_by_tensor.get(node.output[0], [])
+                if c.op_type not in _DTYPE_AGNOSTIC_CONSUMERS
+            ]
+            if not real_c:
+                continue
+            first_to = _cast_to(real_c[0])
+            if first_to == onnx.TensorProto.FLOAT16:
+                pair = ("fp16", onnx.TensorProto.FLOAT16)
+            elif first_to == onnx.TensorProto.BFLOAT16:
+                pair = ("bf16", onnx.TensorProto.BFLOAT16)
+            else:
+                continue
+            if all(_is_entry_like(c, pair[0], pair[1]) for c in real_c):
+                avail_prec[nid] = pair
+                avail_has_act.add(nid)
+
         # Backward + forward closure pruning: keep a candidate only if every
-        # consumer is a matching entry Cast or surviving candidate AND every
-        # non-initializer data input comes from a matching exit Cast or
-        # surviving candidate with matching precision.
+        # non-shape-query consumer across all non-empty outputs is a matching
+        # entry Cast or surviving candidate AND every non-constant float data
+        # input comes from a matching exit Cast or surviving candidate.
         live_nodes: set[int] = set(avail_has_act)
         while live_nodes:
             to_drop: set[int] = set()
@@ -1046,19 +1248,28 @@ def _eliminate_redundant_cast_pairs(
                 if nid not in live_nodes:
                     continue
                 prec_tag, expected_to = avail_prec[nid]
-                consumers = consumers_by_tensor.get(node.output[0], [])
-                if not consumers or not all(
+                real_consumers = [
+                    c
+                    for out in node.output
+                    if out
+                    for c in consumers_by_tensor.get(out, [])
+                    if c.op_type not in _DTYPE_AGNOSTIC_CONSUMERS
+                ]
+                if not real_consumers or not all(
                     _is_entry_like(c, prec_tag, expected_to)
                     or (id(c) in live_nodes and avail_prec.get(id(c)) == (prec_tag, expected_to))
-                    for c in consumers
+                    for c in real_consumers
                 ):
                     to_drop.add(nid)
                     continue
-                for di in _data_indices(node):
+                for di in _float_data_indices(node):
                     inp_name = node.input[di]
+                    if _is_castable_fp32_source(inp_name, producer_by_out):
+                        continue
                     p = producer_by_out.get(inp_name)
                     if p is None:
-                        continue
+                        to_drop.add(nid)
+                        break
                     if _prec_of_exit_cast(p) == (prec_tag, expected_to):
                         continue
                     if id(p) in live_nodes and avail_prec.get(id(p)) == (prec_tag, expected_to):
@@ -1075,49 +1286,117 @@ def _eliminate_redundant_cast_pairs(
             if nid not in live_nodes:
                 continue
             prec_tag, expected_to = avail_prec[nid]
-            for di in _data_indices(node):
-                inp_name = node.input[di]
-                p = producer_by_out.get(inp_name)
-                if p is not None and _prec_of_exit_cast(p) is not None:
-                    node.input[di] = p.input[0]
-                elif p is None and inp_name in init_by_name:
-                    cache_key = (inp_name, prec_tag)
-                    cast_name = cast_init_cache.get(cache_key)
-                    if cast_name is None:
-                        cast_name = f"{inp_name}_cast_{prec_tag}"
-                        new_init = _make_cast_initializer(
-                            init_by_name[inp_name],
-                            cast_name,
+            if node.op_type == "ConstantOfShape":
+                _, cos_val = _constant_of_shape_fp32_value(node)
+                cast_t = _make_cast_value_tensor(
+                    cos_val, prec_tag, expected_to, base_dir=base_dir, weight_store=weight_store
+                )
+                kept_attrs = [a for a in node.attribute if a.name != "value"]
+                del node.attribute[:]
+                node.attribute.extend(kept_attrs)
+                node.attribute.append(onnx.helper.make_attribute("value", cast_t))
+            else:
+                for di in _float_data_indices(node):
+                    inp_name = node.input[di]
+                    p = producer_by_out.get(inp_name)
+                    if p is not None and _prec_of_exit_cast(p) is not None:
+                        node.input[di] = p.input[0]
+                    elif _is_castable_fp32_source(inp_name, producer_by_out):
+                        node.input[di] = _get_or_clone_fp32_source(
+                            inp_name,
                             prec_tag,
                             expected_to,
-                            base_dir=base_dir,
-                            weight_store=weight_store,
+                            producer_by_out,
+                            clone_after_node,
                         )
-                        graph.initializer.append(new_init)
-                        init_by_name[cast_name] = new_init
-                        cast_init_cache[cache_key] = cast_name
-                    node.input[di] = cast_name
-            out_name = node.output[0]
-            for c in consumers_by_tensor.get(out_name, []):
-                if _is_entry_like(c, prec_tag, expected_to):
-                    remap[c.output[0]] = out_name
-                    drop_ids.add(id(c))
+            for out_name in node.output:
+                if not out_name:
+                    continue
+                for c in consumers_by_tensor.get(out_name, []):
+                    if _is_entry_like(c, prec_tag, expected_to):
+                        remap[c.output[0]] = out_name
+                        drop_ids.add(id(c))
             rewired_any = True
 
-        # Drop any exit Cast whose output now has zero live consumers.
-        live_consumed: set[str] = set()
-        for node in graph.node:
-            if id(node) in drop_ids:
-                continue
-            for inp in node.input:
-                if inp:
-                    live_consumed.add(_resolve(inp, remap))
+        # Redirect dtype-agnostic Shape/Size consumers past exit Casts when no
+        # other consumer remains, then drop any dead exit Cast.
         for node in graph.node:
             if id(node) in drop_ids:
                 continue
             if _prec_of_exit_cast(node) is not None and node.output[0] not in graph_outputs:
-                if node.output[0] not in live_consumed:
+                out_name = node.output[0]
+                remaining = [
+                    c
+                    for c in consumers_by_tensor.get(out_name, [])
+                    if id(c) not in drop_ids and c.op_type not in _DTYPE_AGNOSTIC_CONSUMERS
+                ]
+                if not remaining:
+                    remap[out_name] = node.input[0]
                     drop_ids.add(id(node))
+
+        # Pass C: Identity Cast elimination, lossless round-trip collapse
+        # (fp16->fp32->fp16, bf16->fp32->bf16), and dead Cast/Constant pruning.
+        if not drop_ids and not rewired_any:
+            known_dtype = _infer_known_dtypes()
+            for node in graph.node:
+                if node.op_type != "Cast" or len(node.input) != 1 or len(node.output) != 1:
+                    continue
+                to = _cast_to(node)
+                src, out = node.input[0], node.output[0]
+                if to is None or out in graph_outputs:
+                    continue
+                if known_dtype.get(src) == to:
+                    remap[out] = src
+                    drop_ids.add(id(node))
+                    continue
+                if to in _LOSSLESS_ROUNDTRIP_DTYPES:
+                    prod = producer_by_out.get(src)
+                    if (
+                        prod is not None
+                        and id(prod) not in drop_ids
+                        and prod.op_type == "Cast"
+                        and len(prod.input) == 1
+                        and len(prod.output) == 1
+                        and _cast_to(prod) == onnx.TensorProto.FLOAT
+                        and known_dtype.get(prod.input[0]) == to
+                    ):
+                        remap[out] = prod.input[0]
+                        drop_ids.add(id(node))
+
+            # Prune dead Cast / Constant / ConstantOfShape nodes (redirecting Shape/Size past Cast).
+            while True:
+                live_real_consumed: set[str] = set()
+                live_all_consumed: set[str] = set()
+                for node in graph.node:
+                    if id(node) in drop_ids:
+                        continue
+                    is_shape_q = node.op_type in _DTYPE_AGNOSTIC_CONSUMERS
+                    for inp in node.input:
+                        if inp:
+                            resolved_inp = _resolve(inp, remap)
+                            live_all_consumed.add(resolved_inp)
+                            if not is_shape_q:
+                                live_real_consumed.add(resolved_inp)
+                pruned_any = False
+                for node in graph.node:
+                    if id(node) in drop_ids or len(node.output) != 1 or not node.output[0]:
+                        continue
+                    out = node.output[0]
+                    if out in graph_outputs:
+                        continue
+                    if node.op_type == "Cast" and out not in live_real_consumed:
+                        if len(node.input) == 1:
+                            remap[out] = node.input[0]
+                        drop_ids.add(id(node))
+                        pruned_any = True
+                    elif (
+                        node.op_type in ("Constant", "ConstantOfShape")
+                        and out not in live_all_consumed
+                    ):
+                        drop_ids.add(id(node))
+                        pruned_any = True
+                if not pruned_any:
+                    break
 
         if not drop_ids and not rewired_any:
             break
@@ -1130,11 +1409,14 @@ def _eliminate_redundant_cast_pairs(
                 if inp in remap:
                     node.input[i] = _resolve(inp, remap)
             new_nodes.append(node)
+            clones = clone_after_node.get(id(node))
+            if clones:
+                new_nodes.extend(clones)
         del graph.node[:]
         graph.node.extend(new_nodes)
         total_removed += len(drop_ids)
 
-    return total_removed // 2
+    return (total_removed + 1) // 2
 
 
 def materialize_onnx(
