@@ -704,6 +704,11 @@ def test_check_release_registry_gate(monkeypatch, tmp_path: Path) -> None:
 
     monkeypatch.setattr(policy, "_git", _bump_git)
 
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.2.0"\n', encoding="utf-8")
+    cargo_file = tmp_path / "crates" / "markat-egraph" / "Cargo.toml"
+    cargo_file.parent.mkdir(parents=True)
+    cargo_file.write_text('[package]\nversion = "1.2.0"\n', encoding="utf-8")
+
     # 1. Release PR missing proof and docs must be rejected.
     errs = policy.check_release_registry_gate("base", "head", ["pyproject.toml"], root=tmp_path)
     assert any("release_registry_proof.json" in e for e in errs)
@@ -905,7 +910,7 @@ def test_u4_f007_f008_policy_hardening(monkeypatch, tmp_path: Path, capsys) -> N
         + "    repo: org/m1\n"
         + "    domain: vision_backbone\n"
         + "    blocker_type: runtime_bug\n"
-        + "    reason: tracked #779\n"
+        + "    reason: \"tracked #779\"\n"
     )
     manifest_path.write_text(tracked_rm, encoding="utf-8")
     assert policy._check_manifest_no_regression("base", manifest_path, gate) == []
@@ -937,5 +942,188 @@ def test_u4_f007_f008_policy_hardening(monkeypatch, tmp_path: Path, capsys) -> N
     monkeypatch.setattr(policy, "_git", _rust_only_py_test)
     assert policy.main(["--base-ref", "origin/main"]) == 1
     assert "executable Rust changes without a Rust test change" in capsys.readouterr().out
+
+
+def test_u4r2_f007_f010_policy_bypasses_and_false_positives(monkeypatch, tmp_path: Path, capsys) -> None:
+    # 1. Bare uppercase noqa rejected while uppercase rule codes pass.
+    assert len(policy.check_python_suppressions("+x = 1  # NO" + "QA\n", path="a.py")) == 1
+    assert len(policy.check_python_suppressions("+x = 1  # NO" + "QA: e402\n", path="a.py")) == 1
+    assert policy.check_python_suppressions("+x = 1  # NO" + "QA: E402\n", path="a.py") == []
+
+    # 2. filterwarnings with nested parens and simplefilter keyword action ignore.
+    nested_warn = "+warnings." + 'filterwarnings("default", message=re.escape("x"), action="ignore")\n'
+    simple_kw = "+warnings." + 'simplefilter(action="ignore")\n'
+    filtered_ok = "+warnings." + 'filterwarnings("default", message=re.escape("x"))\n'
+    assert len(policy.check_python_suppressions(nested_warn, path="a.py")) == 1
+    assert len(policy.check_python_suppressions(simple_kw, path="a.py")) == 1
+    assert policy.check_python_suppressions(filtered_ok, path="a.py") == []
+
+    # 3. Multi-line timing assertions: direct call, block order, tuple unpack, and/or, ns, from time import time.
+    cmp_tail = " < 10.0\n"
+    direct_src = "import time\ndef test_d():\n    assert time." + "perf_counter()" + cmp_tail
+    assert any("multi-line" in e for e in policy.check_python_multiline_timing_assertions(direct_src, path="tests/t.py"))
+
+    block_src = (
+        "import time\n"
+        "def test_b(ctx):\n"
+        "    with ctx:\n"
+        "        t0 = time." + "perf_counter_ns()\n"
+        "    if True:\n"
+        "        for _ in range(1):\n"
+        "            elapsed = time." + "perf_counter_ns() - t0\n"
+        "    assert ctx and elapsed < 1000\n"
+    )
+    assert any("multi-line" in e for e in policy.check_python_multiline_timing_assertions(block_src, path="tests/t.py"))
+
+    tuple_src = (
+        "from time import time as now\n"
+        "def test_tu():\n"
+        "    start, n = now(), 1\n"
+        "    assert n == 1 or (now() - start) < 5.0\n"
+    )
+    assert any("multi-line" in e for e in policy.check_python_multiline_timing_assertions(tuple_src, path="tests/t.py"))
+
+    order_ok = (
+        "import time\n"
+        "def test_order():\n"
+        "    elapsed = 1\n"
+        "    assert elapsed < 2\n"
+        "    elapsed = time." + "perf_counter()\n"
+    )
+    assert policy.check_python_multiline_timing_assertions(order_ok, path="tests/t.py") == []
+
+    # 4. Rust diff ignores comments and inline #[cfg(test)] blocks in src/*.rs.
+    rs_src = (
+        "fn prod() -> i32 {\n"
+        "    // mentions .un" + "wrap() only in comment\n"
+        "    1\n"
+        "}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    #[test]\n"
+        "    fn t() {\n"
+        "        let _ = Some(1).un" + "wrap();\n"
+        "    }\n"
+        "}\n"
+    )
+    rs_diff_comment = "@@ -1,0 +2,1 @@\n+    // mentions .un" + "wrap() only in comment\n"
+    rs_diff_test_blk = "@@ -8,0 +9,1 @@\n+        let _ = Some(1).un" + "wrap();\n"
+    rs_diff_prod = "@@ -2,0 +3,1 @@\n+    let _ = Some(1).un" + "wrap();\n"
+    assert policy.check_rust_diff(rs_diff_comment, path="crates/x/src/lib.rs", is_prod=True, source=rs_src) == []
+    assert policy.check_rust_diff(rs_diff_test_blk, path="crates/x/src/lib.rs", is_prod=True, source=rs_src) == []
+    assert len(policy.check_rust_diff(rs_diff_prod, path="crates/x/src/lib.rs", is_prod=True, source=rs_src)) == 1
+
+    # 5. _is_swallowed_except catches multi-statement handlers ending in pass or dummy assigns + pass.
+    sw_multi = (
+        "def test_sm():\n"
+        "    try:\n"
+        "        x = 1\n"
+        "    except Exception as exc:\n"
+        "        _ = exc\n"
+        "        y = None\n"
+        "        pass\n"
+        "    assert True or x == 1\n"
+    )
+    assert any("swallowed" in e for e in policy.check_test_file_ast(sw_multi, path="tests/t.py"))
+    sw_call_pass = (
+        "def test_sc():\n"
+        "    try:\n"
+        "        x = 1\n"
+        "    except Exception as exc:\n"
+        "        print(exc)\n"
+        "        pass\n"
+        "    assert x == 1\n"
+    )
+    assert any("swallowed" in e for e in policy.check_test_file_ast(sw_call_pass, path="tests/t.py"))
+
+    # 6. _strip_policy_regex_literals strips only regex strings, preserving trailing comments.
+    sample_pc = (
+        "BANNED_WORDING_PATTERNS = (\n"
+        '    (r"own' + 'er[- ]directed", "desc"),  # per own' + 'er note\n'
+        ")\n"
+    )
+    stripped_pc = policy._strip_policy_regex_literals(sample_pc)
+    assert "er[- ]directed" not in stripped_pc
+    assert "per own" + "er note" in stripped_pc
+
+    # 7. added_lines_with_lineno tracks line positions across hunks.
+    diff_pos = "@@ -1,1 +10,2 @@\n-old\n+alpha\n+beta\n"
+    assert list(policy.added_lines_with_lineno(diff_pos)) == [(10, "alpha"), (11, "beta")]
+
+    # 8. Test deletions alone do not satisfy executable_rust / commented // #[test] ignored.
+    def _rust_del_only(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args[0] == "merge-base":
+            return _completed(0, "a" * 40)
+        if args[0] == "diff" and "--name-only" in args:
+            return _completed(
+                0,
+                "crates/markat-egraph/src/rules.rs\ncrates/markat-egraph/tests/t.rs\nCHANGELOG.md\n",
+            )
+        if args[0] == "diff" and "crates/markat-egraph/src/rules.rs" in args:
+            return _completed(0, "@@ -1,1 +1,2 @@\n+let x = 1;\n+// #[test]\n")
+        if args[0] == "diff" and "crates/markat-egraph/tests/t.rs" in args:
+            return _completed(0, "@@ -1,1 +1,0 @@\n-assert!(true);\n")
+        if args[0] == "diff" and "CHANGELOG.md" in args:
+            return _completed(0, "+- Updated rule.\n")
+        return _completed(0, "")
+
+    monkeypatch.setattr(policy, "_git", _rust_del_only)
+    assert policy.main(["--base-ref", "origin/main"]) == 1
+    assert "executable Rust changes without a Rust test change" in capsys.readouterr().out
+
+    # 9. _check_version_files_match fails closed if either version file is missing.
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.2.0"\n', encoding="utf-8")
+    assert any("missing required version file" in e for e in policy._check_version_files_match(tmp_path))
+
+    # 10. _check_manifest_no_regression requires #<n> when moving model to excluded_known_blockers.
+    base_yaml = (
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: m1\n"
+        "    repo: org/m1\n"
+        "    domain: vision_backbone\n"
+        "    loader: hf_image\n"
+        "    input_shape: [1, 3, 224, 224]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [cpu]\n"
+        "    colab_gpu: T4\n"
+        "    notes: base\n"
+    )
+    manifest_path = tmp_path / "benchmarks" / "registry_manifest.yaml"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: m2\n"
+        "    repo: o/m2\n"
+        "    domain: d\n"
+        "    loader: l\n"
+        "    input_shape: [1]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [cpu]\n"
+        "    colab_gpu: T4\n"
+        "    notes: n\n"
+        "excluded_known_blockers:\n"
+        "  - key: m1\n"
+        "    repo: org/m1\n"
+        "    domain: vision_backbone\n"
+        "    blocker_type: runtime_bug\n"
+        "    reason: deferred without issue ref\n",
+        encoding="utf-8",
+    )
+
+    def _m_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args[0] == "show" and args[1].endswith("registry_manifest.yaml"):
+            return _completed(0, base_yaml)
+        return _completed(1, "")
+
+    monkeypatch.setattr(policy, "_git", _m_git)
+    gate = policy._load_registry_gate_module()
+    assert any(
+        "tracking issue reference" in e
+        for e in policy._check_manifest_no_regression("base", manifest_path, gate)
+    )
 
 

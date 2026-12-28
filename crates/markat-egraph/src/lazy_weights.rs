@@ -1,10 +1,11 @@
 //! Symbolic lazy weight algebra for unified e-graph passes (MKT-1801).
 //!
 //! Passes that synthesize new weights (horizontal linear/conv concatenation,
-//! affine norm folding, SVD/block-diagonal factorization, reshaping) emit
-//! symbolic weight e-nodes (`w_ref`, `w_cat`, `w_scale`, `w_bias_shift`,
-//! `w_fold_bn`, `w_svd_u`, `w_svd_v`, `w_block_diag`, `w_reshape`) instead of
-//! eagerly allocating tensors during equality saturation.
+//! affine norm folding, SVD/block-diagonal factorization, reshaping,
+//! transposing, matrix multiplication, elementwise arithmetic, negation, dtype
+//! casts, and per-channel INT8 quantization) emit symbolic weight e-nodes
+//! (all 20 ops in `SYMBOLIC_WEIGHT_OPS`) instead of eagerly allocating tensors
+//! during equality saturation.
 //!
 //! This module validates and propagates exact `shape`, `dtype`, `is_const`,
 //! `conflict`, and `error_bound` metadata for every symbolic weight op,
@@ -599,6 +600,169 @@ fn propagate_w_cast(
     }
 }
 
+fn propagate_w_transpose(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 1 {
+        set_conflict(
+            out,
+            "shape conflict: w_transpose requires 1 operand".to_string(),
+        );
+        return;
+    }
+    let Some(w_meta) = child_metas[0] else {
+        return;
+    };
+    out.dtype = w_meta.dtype.clone();
+    let Some(ref w_shape) = w_meta.shape else {
+        return;
+    };
+    let ndim = w_shape.len();
+    if let Some(attr) = node.attrs.first() {
+        let crate::egraph::Attr::Tuple(items) = attr else {
+            set_conflict(
+                out,
+                "shape conflict: w_transpose perm must be a tuple of ints".to_string(),
+            );
+            return;
+        };
+        if items.len() != ndim {
+            set_conflict(
+                out,
+                format!(
+                    "shape conflict: w_transpose perm length {} does not match rank {ndim}",
+                    items.len()
+                ),
+            );
+            return;
+        }
+        let mut seen = vec![false; ndim];
+        let mut out_shape = Vec::with_capacity(ndim);
+        for item in items {
+            let crate::egraph::Attr::Int(raw_axis) = item else {
+                set_conflict(
+                    out,
+                    "shape conflict: w_transpose perm elements must be ints".to_string(),
+                );
+                return;
+            };
+            let norm = if *raw_axis < 0 {
+                *raw_axis + ndim as i64
+            } else {
+                *raw_axis
+            };
+            if norm < 0 || norm >= ndim as i64 {
+                set_conflict(
+                    out,
+                    format!(
+                        "shape conflict: w_transpose axis {raw_axis} out of range for {ndim}D tensor"
+                    ),
+                );
+                return;
+            }
+            let idx = norm as usize;
+            if seen[idx] {
+                set_conflict(
+                    out,
+                    format!("shape conflict: w_transpose duplicate axis {idx}"),
+                );
+                return;
+            }
+            seen[idx] = true;
+            out_shape.push(w_shape[idx].clone());
+        }
+        out.shape = Some(out_shape);
+    } else {
+        if ndim < 2 {
+            set_conflict(
+                out,
+                format!("shape conflict: w_transpose requires at least 2D tensor, got {ndim}D"),
+            );
+            return;
+        }
+        let mut out_shape = w_shape.clone();
+        out_shape.swap(ndim - 2, ndim - 1);
+        out.shape = Some(out_shape);
+    }
+}
+
+fn propagate_w_matmul(child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 2 {
+        set_conflict(
+            out,
+            "shape conflict: w_matmul requires 2 operands".to_string(),
+        );
+        return;
+    }
+    let (Some(a), Some(b)) = (
+        child_metas[0].and_then(|m| m.shape.as_ref()),
+        child_metas[1].and_then(|m| m.shape.as_ref()),
+    ) else {
+        return;
+    };
+    if a.is_empty() || b.is_empty() {
+        set_conflict(
+            out,
+            "shape conflict: w_matmul requires at least 1D operands".to_string(),
+        );
+        return;
+    }
+    match (a.len(), b.len()) {
+        (1, 1) => {
+            if a[0] != b[0] {
+                set_conflict(
+                    out,
+                    "shape conflict: w_matmul inner dimension mismatch".to_string(),
+                );
+                return;
+            }
+            out.shape = Some(Vec::new());
+        }
+        (1, nb) => {
+            if a[0] != b[nb - 2] {
+                set_conflict(
+                    out,
+                    "shape conflict: w_matmul inner dimension mismatch".to_string(),
+                );
+                return;
+            }
+            let mut sh = b[..nb - 2].to_vec();
+            sh.push(b[nb - 1].clone());
+            out.shape = Some(sh);
+        }
+        (na, 1) => {
+            if a[na - 1] != b[0] {
+                set_conflict(
+                    out,
+                    "shape conflict: w_matmul inner dimension mismatch".to_string(),
+                );
+                return;
+            }
+            let mut sh = a[..na - 2].to_vec();
+            sh.push(a[na - 2].clone());
+            out.shape = Some(sh);
+        }
+        (na, nb) => {
+            if a[na - 1] != b[nb - 2] {
+                set_conflict(
+                    out,
+                    "shape conflict: w_matmul inner dimension mismatch".to_string(),
+                );
+                return;
+            }
+            match broadcast_shape(&a[..na - 2], &b[..nb - 2]) {
+                Some(mut batch) => {
+                    batch.push(a[na - 2].clone());
+                    batch.push(b[nb - 1].clone());
+                    out.shape = Some(batch);
+                }
+                None => set_conflict(
+                    out,
+                    "shape conflict: w_matmul batch dimensions are not broadcastable".to_string(),
+                ),
+            }
+        }
+    }
+}
+
 fn propagate_w_quant_int8(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
     if child_metas.len() != 1 {
         set_conflict(
@@ -607,25 +771,20 @@ fn propagate_w_quant_int8(node: &ENode, child_metas: &[Option<&ClassMeta>], out:
         );
         return;
     }
+    let is_scale = node.op == "w_quant_int8_scale";
+    out.dtype = Some(if is_scale {
+        "torch.float32".to_string()
+    } else {
+        "torch.int8".to_string()
+    });
     let Some(w_meta) = child_metas[0] else {
-        out.dtype = Some(if node.op == "w_quant_int8_scale" {
-            "torch.float32".to_string()
-        } else {
-            "torch.int8".to_string()
-        });
         return;
     };
-    if node.op == "w_quant_int8" {
-        out.dtype = Some("torch.int8".to_string());
-        out.shape = w_meta.shape.clone();
-        return;
-    }
-    out.dtype = Some("torch.float32".to_string());
     if let Some(ref w_shape) = w_meta.shape {
         if w_shape.is_empty() {
             set_conflict(
                 out,
-                "shape conflict: w_quant_int8_scale weight must be at least 1D".to_string(),
+                format!("shape conflict: {} weight must be at least 1D", node.op),
             );
             return;
         }
@@ -640,12 +799,17 @@ fn propagate_w_quant_int8(node: &ENode, child_metas: &[Option<&ClassMeta>], out:
             set_conflict(
                 out,
                 format!(
-                    "shape conflict: w_quant_int8_scale axis {raw_axis} out of range for {ndim}D tensor"
+                    "shape conflict: {} axis {raw_axis} out of range for {ndim}D tensor",
+                    node.op
                 ),
             );
             return;
         }
-        out.shape = Some(vec![w_shape[norm_axis as usize].clone()]);
+        out.shape = Some(if is_scale {
+            vec![w_shape[norm_axis as usize].clone()]
+        } else {
+            w_shape.clone()
+        });
     }
 }
 
@@ -688,6 +852,8 @@ pub fn propagate_weight_meta(
         "w_svd_u" | "w_svd_v" => propagate_w_svd(node, child_metas, &mut out),
         "w_block_diag" => propagate_w_block_diag(child_metas, &mut out),
         "w_reshape" => propagate_w_reshape(node, child_metas, &mut out),
+        "w_transpose" => propagate_w_transpose(node, child_metas, &mut out),
+        "w_matmul" => propagate_w_matmul(child_metas, &mut out),
         "w_add" | "w_sub" | "w_mul" | "w_div" => propagate_w_binary(node, child_metas, &mut out),
         "w_neg" => propagate_w_neg(child_metas, &mut out),
         "w_cast_fp16" => propagate_w_cast("w_cast_fp16", "torch.float16", child_metas, &mut out),
@@ -1472,5 +1638,103 @@ mod tests {
             .conflict
             .as_deref()
             .is_some_and(|c| c.contains("out of range")));
+
+        let qi8_bad_ax = propagate_weight_meta(
+            &ENode::new("w_quant_int8", vec![0], vec![Attr::Int(5)]),
+            &[Some(&w)],
+            None,
+        );
+        assert!(qi8_bad_ax
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("out of range")));
+
+        let w0d = weight_meta(vec![], "torch.float32");
+        let qi8_0d = propagate_weight_meta(
+            &ENode::new("w_quant_int8", vec![0], vec![Attr::Int(0)]),
+            &[Some(&w0d)],
+            None,
+        );
+        assert!(qi8_0d
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("at least 1D")));
+
+        let tr_def = propagate_weight_meta(
+            &ENode::new("w_transpose", vec![0], vec![]),
+            &[Some(&w)],
+            None,
+        );
+        assert_eq!(tr_def.shape, Some(vec![Dim::Int(4), Dim::Int(8)]));
+        let w3 = weight_meta(vec![2, 3, 4], "torch.float32");
+        let tr_perm = propagate_weight_meta(
+            &ENode::new(
+                "w_transpose",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Int(2), Attr::Int(0), Attr::Int(1)])],
+            ),
+            &[Some(&w3)],
+            None,
+        );
+        assert_eq!(
+            tr_perm.shape,
+            Some(vec![Dim::Int(4), Dim::Int(2), Dim::Int(3)])
+        );
+        assert!(propagate_weight_meta(
+            &ENode::new(
+                "w_transpose",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Int(0), Attr::Int(0)])],
+            ),
+            &[Some(&w)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|c| c.contains("duplicate axis")));
+
+        let rhs = weight_meta(vec![4, 16], "torch.float32");
+        let mm = propagate_weight_meta(
+            &ENode::new("w_matmul", vec![0, 1], vec![]),
+            &[Some(&w), Some(&rhs)],
+            None,
+        );
+        assert_eq!(mm.shape, Some(vec![Dim::Int(8), Dim::Int(16)]));
+        assert!(propagate_weight_meta(
+            &ENode::new("w_matmul", vec![0, 1], vec![]),
+            &[Some(&w), Some(&w)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|c| c.contains("inner dimension mismatch")));
+        let vec4 = weight_meta(vec![4], "torch.float32");
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_matmul", vec![0, 1], vec![]),
+                &[Some(&vec4), Some(&vec4)],
+                None,
+            )
+            .shape,
+            Some(vec![])
+        );
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_matmul", vec![0, 1], vec![]),
+                &[Some(&vec4), Some(&rhs)],
+                None,
+            )
+            .shape,
+            Some(vec![Dim::Int(16)])
+        );
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_matmul", vec![0, 1], vec![]),
+                &[Some(&w), Some(&vec4)],
+                None,
+            )
+            .shape,
+            Some(vec![Dim::Int(8)])
+        );
     }
 }

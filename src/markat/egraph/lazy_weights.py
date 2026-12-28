@@ -405,6 +405,212 @@ def _propagate_w_reshape(
     out.shape = tuple(target)
 
 
+def _broadcast_shape(a: Sequence[Any], b: Sequence[Any]) -> tuple[Any, ...] | None:
+    rank = max(len(a), len(b))
+    a_off = rank - len(a)
+    b_off = rank - len(b)
+    out: list[Any] = []
+    for i in range(rank):
+        da = a[i - a_off] if i >= a_off else None
+        db = b[i - b_off] if i >= b_off else None
+        if da is not None and db is not None:
+            if da == db:
+                out.append(da)
+            elif _is_concrete_int(da) and int(da) == 1:
+                out.append(db)
+            elif _is_concrete_int(db) and int(db) == 1:
+                out.append(da)
+            else:
+                return None
+        elif da is not None:
+            out.append(da)
+        elif db is not None:
+            out.append(db)
+    return tuple(out)
+
+
+def _propagate_w_transpose(
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 1:
+        _set_conflict(out, "shape conflict: w_transpose requires 1 operand")
+        return
+    w_meta = child_metas[0]
+    if w_meta is None:
+        return
+    out.dtype = w_meta.dtype
+    if w_meta.shape is None:
+        return
+    w_shape = w_meta.shape
+    ndim = len(w_shape)
+    if node.attrs:
+        perm_attr = node.attrs[0]
+        if not isinstance(perm_attr, (tuple, list)):
+            _set_conflict(
+                out, "shape conflict: w_transpose perm must be a tuple of ints"
+            )
+            return
+        if len(perm_attr) != ndim:
+            _set_conflict(
+                out,
+                f"shape conflict: w_transpose perm length {len(perm_attr)} does not match rank {ndim}",
+            )
+            return
+        seen: set[int] = set()
+        out_shape: list[Any] = []
+        for raw_axis in perm_attr:
+            if not _is_concrete_int(raw_axis):
+                _set_conflict(
+                    out, "shape conflict: w_transpose perm elements must be ints"
+                )
+                return
+            axis = int(raw_axis)
+            norm = axis + ndim if axis < 0 else axis
+            if norm < 0 or norm >= ndim:
+                _set_conflict(
+                    out,
+                    f"shape conflict: w_transpose axis {axis} out of range for {ndim}D tensor",
+                )
+                return
+            if norm in seen:
+                _set_conflict(
+                    out, f"shape conflict: w_transpose duplicate axis {norm}"
+                )
+                return
+            seen.add(norm)
+            out_shape.append(w_shape[norm])
+        out.shape = tuple(out_shape)
+    else:
+        if ndim < 2:
+            _set_conflict(
+                out,
+                f"shape conflict: w_transpose requires at least 2D tensor, got {ndim}D",
+            )
+            return
+        swapped = list(w_shape)
+        swapped[-2], swapped[-1] = swapped[-1], swapped[-2]
+        out.shape = tuple(swapped)
+
+
+def _propagate_w_matmul(
+    child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 2:
+        _set_conflict(out, "shape conflict: w_matmul requires 2 operands")
+        return
+    a_meta, b_meta = child_metas[0], child_metas[1]
+    if a_meta is None or b_meta is None or a_meta.shape is None or b_meta.shape is None:
+        return
+    a, b = a_meta.shape, b_meta.shape
+    na, nb = len(a), len(b)
+    if na == 0 or nb == 0:
+        _set_conflict(out, "shape conflict: w_matmul requires at least 1D operands")
+        return
+    if na == 1 and nb == 1:
+        if a[0] != b[0]:
+            _set_conflict(out, "shape conflict: w_matmul inner dimension mismatch")
+            return
+        out.shape = ()
+        return
+    if na == 1:
+        if a[0] != b[nb - 2]:
+            _set_conflict(out, "shape conflict: w_matmul inner dimension mismatch")
+            return
+        out.shape = tuple(b[: nb - 2]) + (b[nb - 1],)
+        return
+    if nb == 1:
+        if a[na - 1] != b[0]:
+            _set_conflict(out, "shape conflict: w_matmul inner dimension mismatch")
+            return
+        out.shape = tuple(a[: na - 2]) + (a[na - 2],)
+        return
+    if a[na - 1] != b[nb - 2]:
+        _set_conflict(out, "shape conflict: w_matmul inner dimension mismatch")
+        return
+    batch = _broadcast_shape(a[: na - 2], b[: nb - 2])
+    if batch is None:
+        _set_conflict(
+            out, "shape conflict: w_matmul batch dimensions are not broadcastable"
+        )
+        return
+    out.shape = batch + (a[na - 2], b[nb - 1])
+
+
+def _propagate_w_binary(
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 2:
+        _set_conflict(out, f"shape conflict: {node.op} requires 2 operands")
+        return
+    a_meta, b_meta = child_metas[0], child_metas[1]
+    if a_meta is not None and b_meta is not None and a_meta.shape is not None and b_meta.shape is not None:
+        bcast = _broadcast_shape(a_meta.shape, b_meta.shape)
+        if bcast is None:
+            _set_conflict(
+                out, f"shape conflict: {node.op} operands are not broadcastable"
+            )
+            return
+        out.shape = bcast
+
+
+def _propagate_w_neg(
+    child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 1:
+        _set_conflict(out, "shape conflict: w_neg requires 1 operand")
+        return
+    w_meta = child_metas[0]
+    if w_meta is not None:
+        out.dtype = w_meta.dtype
+        out.shape = tuple(w_meta.shape) if w_meta.shape is not None else None
+
+
+def _propagate_w_cast(
+    op: str,
+    target_dtype: str,
+    child_metas: Sequence[ClassMeta | None],
+    out: ClassMeta,
+) -> None:
+    if len(child_metas) != 1:
+        _set_conflict(out, f"shape conflict: {op} requires 1 operand")
+        return
+    out.dtype = target_dtype
+    w_meta = child_metas[0]
+    if w_meta is not None and w_meta.shape is not None:
+        out.shape = tuple(w_meta.shape)
+
+
+def _propagate_w_quant_int8(
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 1:
+        _set_conflict(out, f"shape conflict: {node.op} requires 1 operand")
+        return
+    is_scale = node.op == "w_quant_int8_scale"
+    out.dtype = "torch.float32" if is_scale else "torch.int8"
+    w_meta = child_metas[0]
+    if w_meta is None or w_meta.shape is None:
+        return
+    w_shape = w_meta.shape
+    ndim = len(w_shape)
+    if ndim == 0:
+        _set_conflict(out, f"shape conflict: {node.op} weight must be at least 1D")
+        return
+    raw_axis = (
+        int(node.attrs[0])
+        if node.attrs and _is_concrete_int(node.attrs[0])
+        else 0
+    )
+    norm_axis = raw_axis + ndim if raw_axis < 0 else raw_axis
+    if norm_axis < 0 or norm_axis >= ndim:
+        _set_conflict(
+            out,
+            f"shape conflict: {node.op} axis {raw_axis} out of range for {ndim}D tensor",
+        )
+        return
+    out.shape = (w_shape[norm_axis],) if is_scale else tuple(w_shape)
+
+
 def propagate_weight_meta(
     node: ENode,
     child_metas: Sequence[ClassMeta | None],
@@ -456,6 +662,20 @@ def propagate_weight_meta(
         _propagate_w_block_diag(child_metas, out)
     elif node.op == "w_reshape":
         _propagate_w_reshape(node, child_metas, out)
+    elif node.op == "w_transpose":
+        _propagate_w_transpose(node, child_metas, out)
+    elif node.op == "w_matmul":
+        _propagate_w_matmul(child_metas, out)
+    elif node.op in ("w_add", "w_sub", "w_mul", "w_div"):
+        _propagate_w_binary(node, child_metas, out)
+    elif node.op == "w_neg":
+        _propagate_w_neg(child_metas, out)
+    elif node.op == "w_cast_fp16":
+        _propagate_w_cast("w_cast_fp16", "torch.float16", child_metas, out)
+    elif node.op == "w_cast_bf16":
+        _propagate_w_cast("w_cast_bf16", "torch.bfloat16", child_metas, out)
+    elif node.op in ("w_quant_int8", "w_quant_int8_scale"):
+        _propagate_w_quant_int8(node, child_metas, out)
 
     if base_meta is not None:
         out.merge_from(base_meta)

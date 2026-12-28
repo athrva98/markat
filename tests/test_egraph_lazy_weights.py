@@ -495,3 +495,105 @@ def test_lazy_weights_branch_coverage_and_evaluator_cache() -> None:
     second = ev.evaluate_egraph(stub_eg, 0)
     assert first is second
 
+
+def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
+    w_a = _w_meta((8, 4), "torch.float32", 0.0)
+    w_b = _w_meta((4, 6), "torch.float32", 0.0)
+    w_bcast = _w_meta((1, 4), "torch.float32", 0.0)
+    w_3d = _w_meta((2, 3, 4), "torch.float32", 0.0)
+    w_vec = _w_meta((4,), "torch.float32", 0.0)
+    w_0d = _w_meta((), "torch.float32", 0.0)
+
+    # w_transpose happy + error paths
+    assert propagate_weight_meta(ENode("w_transpose", (0,), ()), [w_a]).shape == (4, 8)
+    assert propagate_weight_meta(ENode("w_transpose", (0,), ((2, 0, -2),)), [w_3d]).shape == (4, 2, 3)
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_transpose", (0,), ()), [w_vec]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_transpose", (0,), ((0, 0),)), [w_a]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_transpose", (0,), ((5, 0),)), [w_a]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_transpose", (0,), ((0,),)), [w_a]).conflict or "")
+
+    # w_matmul happy + error paths
+    assert propagate_weight_meta(ENode("w_matmul", (0, 1), ()), [w_a, w_b]).shape == (8, 6)
+    assert propagate_weight_meta(ENode("w_matmul", (0, 1), ()), [w_vec, w_vec]).shape == ()
+    assert propagate_weight_meta(ENode("w_matmul", (0, 1), ()), [w_vec, w_b]).shape == (6,)
+    assert propagate_weight_meta(ENode("w_matmul", (0, 1), ()), [w_a, w_vec]).shape == (8,)
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_matmul", (0, 1), ()), [w_a, w_a]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_matmul", (0, 1), ()), [w_0d, w_a]).conflict or "")
+
+    # w_add / w_sub / w_mul / w_div
+    for op in ("w_add", "w_sub", "w_mul", "w_div"):
+        res = propagate_weight_meta(ENode(op, (0, 1), ()), [w_a, w_bcast])
+        assert res.shape == (8, 4)
+        assert res.dtype == "torch.float32"
+        assert res.conflict is None
+        assert "shape conflict:" in (propagate_weight_meta(ENode(op, (0, 1), ()), [w_a, w_b]).conflict or "")
+
+    # w_neg / w_cast_fp16 / w_cast_bf16 / w_quant_int8 / w_quant_int8_scale
+    neg = propagate_weight_meta(ENode("w_neg", (0,), ()), [w_a])
+    assert neg.shape == (8, 4) and neg.dtype == "torch.float32"
+    fp16 = propagate_weight_meta(ENode("w_cast_fp16", (0,), ()), [w_a])
+    assert fp16.shape == (8, 4) and fp16.dtype == "torch.float16"
+    bf16 = propagate_weight_meta(ENode("w_cast_bf16", (0,), ()), [w_a])
+    assert bf16.shape == (8, 4) and bf16.dtype == "torch.bfloat16"
+    qi8 = propagate_weight_meta(ENode("w_quant_int8", (0,), (0,)), [w_a])
+    assert qi8.shape == (8, 4) and qi8.dtype == "torch.int8"
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_quant_int8", (0,), (5,)), [w_a]).conflict or "")
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_quant_int8", (0,), (0,)), [w_0d]).conflict or "")
+    qs = propagate_weight_meta(ENode("w_quant_int8_scale", (0,), (-1,)), [w_a])
+    assert qs.shape == (4,) and qs.dtype == "torch.float32"
+    assert "shape conflict:" in (propagate_weight_meta(ENode("w_quant_int8_scale", (0,), (5,)), [w_a]).conflict or "")
+
+    # Cross-language parity with Rust e-graph engine across all 20 ops
+    if not rust_extension_available():
+        return
+    eg = make_egraph()
+    cid_a = eg.add(ENode("w_ref", (), ("a",)), w_a)
+    cid_b = eg.add(ENode("w_ref", (), ("b",)), w_b)
+    cid_bc = eg.add(ENode("w_ref", (), ("bc",)), w_bcast)
+    cid_3d = eg.add(ENode("w_ref", (), ("t3",)), w_3d)
+    cid_g = eg.add(ENode("w_ref", (), ("g",)), _w_meta((8,), "torch.float32", 0.0))
+    cid_v = eg.add(ENode("w_ref", (), ("v",)), _w_meta((8,), "torch.float32", 0.0))
+    cid_a2 = eg.add(ENode("w_ref", (), ("a2",)), w_a)
+    cid_bias = eg.add(ENode("w_ref", (), ("bias",)), _w_meta((8,), "torch.float32", 0.0))
+    cid_delta = eg.add(ENode("w_ref", (), ("delta",)), _w_meta((8,), "torch.float32", 0.0))
+
+    cases: list[tuple[ENode, list[ClassMeta]]] = [
+        (ENode("w_cat", (cid_a, cid_a2), (0,)), [w_a, w_a]),
+        (ENode("w_scale", (cid_a, cid_bc), ()), [w_a, w_bcast]),
+        (ENode("w_bias_shift", (cid_bias, cid_delta), ()), [_w_meta((8,), "torch.float32", 0.0), _w_meta((8,), "torch.float32", 0.0)]),
+        (ENode("w_fold_bn", (cid_a, cid_g, cid_v), (1e-5,)), [w_a, _w_meta((8,), "torch.float32", 0.0), _w_meta((8,), "torch.float32", 0.0)]),
+        (ENode("w_svd_u", (cid_a,), (2, 1e-3)), [w_a]),
+        (ENode("w_svd_v", (cid_a,), (2, 1e-3)), [w_a]),
+        (ENode("w_block_diag", (cid_a, cid_b), ()), [w_a, w_b]),
+        (ENode("w_reshape", (cid_a,), ((-1, 8),)), [w_a]),
+        (ENode("w_transpose", (cid_3d,), ((2, 0, 1),)), [w_3d]),
+        (ENode("w_matmul", (cid_a, cid_b), ()), [w_a, w_b]),
+        (ENode("w_add", (cid_a, cid_bc), ()), [w_a, w_bcast]),
+        (ENode("w_sub", (cid_a, cid_bc), ()), [w_a, w_bcast]),
+        (ENode("w_mul", (cid_a, cid_bc), ()), [w_a, w_bcast]),
+        (ENode("w_div", (cid_a, cid_bc), ()), [w_a, w_bcast]),
+        (ENode("w_neg", (cid_a,), ()), [w_a]),
+        (ENode("w_cast_fp16", (cid_a,), ()), [w_a]),
+        (ENode("w_cast_bf16", (cid_a,), ()), [w_a]),
+        (ENode("w_quant_int8", (cid_a,), (0,)), [w_a]),
+        (ENode("w_quant_int8_scale", (cid_a,), (-1,)), [w_a]),
+    ]
+    seen_ops = {"w_ref"}
+    expected_entries: list[tuple[ENode, int, ClassMeta]] = []
+    for node, cmetas in cases:
+        seen_ops.add(node.op)
+        py_meta = propagate_weight_meta(node, cmetas)
+        cid = eg.add(node)
+        expected_entries.append((node, cid, py_meta))
+    # Force full sync from the native Rust e-graph so assertions test Rust, not Python's local cache.
+    eg.rebuild()
+    for node, cid, py_meta in expected_entries:
+        rs_meta = eg.classes[eg.find(cid)].meta
+        assert rs_meta.shape == py_meta.shape, f"shape mismatch for {node.op}: {rs_meta.shape} vs {py_meta.shape}"
+        rs_dt = str(rs_meta.dtype).removeprefix("torch.") if rs_meta.dtype is not None else None
+        py_dt = str(py_meta.dtype).removeprefix("torch.") if py_meta.dtype is not None else None
+        assert rs_dt == py_dt, f"dtype mismatch for {node.op}: {rs_meta.dtype} vs {py_meta.dtype}"
+        assert rs_meta.conflict == py_meta.conflict, f"conflict mismatch for {node.op}: {rs_meta.conflict} vs {py_meta.conflict}"
+        assert rs_meta.is_const == py_meta.is_const, f"is_const mismatch for {node.op}: {rs_meta.is_const} vs {py_meta.is_const}"
+    assert seen_ops == SYMBOLIC_WEIGHT_OPS
+

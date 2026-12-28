@@ -1502,21 +1502,22 @@ mod python_api {
         baseline_selection: Option<&[Option<usize>]>,
         num_classes: usize,
         node_classes: &[usize],
+        arg_name: &str,
     ) -> PyResult<()> {
         let Some(base) = baseline_selection else {
             return Ok(());
         };
         if base.len() != num_classes {
-            return Err(PyValueError::new_err(
-                "baseline_selection length must match num_classes",
-            ));
+            return Err(PyValueError::new_err(format!(
+                "{arg_name} length must match num_classes"
+            )));
         }
         for (c, opt) in base.iter().enumerate() {
             if let Some(idx) = *opt {
                 if idx >= node_classes.len() || node_classes[idx] != c {
-                    return Err(PyValueError::new_err(
-                        "baseline_selection contains invalid node index",
-                    ));
+                    return Err(PyValueError::new_err(format!(
+                        "{arg_name} contains invalid node index"
+                    )));
                 }
             }
         }
@@ -1536,7 +1537,7 @@ mod python_api {
         node_ops: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
         let count = node_classes.len();
-        validate_baseline_selection(Some(&selection), num_classes, &node_classes)?;
+        validate_baseline_selection(Some(&selection), num_classes, &node_classes, "selection")?;
         let zero_costs = vec![0.0_f64; count];
         let island = build_island_from_py(
             num_classes,
@@ -1580,7 +1581,12 @@ mod python_api {
                 "extract_pareto_k island arrays must have equal length",
             ));
         }
-        validate_baseline_selection(baseline_selection.as_deref(), num_classes, &node_classes)?;
+        validate_baseline_selection(
+            baseline_selection.as_deref(),
+            num_classes,
+            &node_classes,
+            "baseline_selection",
+        )?;
         let decoded_ops = decode_node_ops(node_ops, count)?;
         let zero_costs = vec![0.0_f64; count];
         let island = build_island_from_py(
