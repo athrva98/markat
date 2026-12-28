@@ -858,3 +858,234 @@ fn mul_and_div_by_all_ones_const_tensor_interval_elides() {
     assert_eq!(eg.find(div_r), eg.find(x));
     assert_ne!(eg.find(mul_mixed), eg.find(x));
 }
+
+#[test]
+fn unified_identity_rules_preserve_dtype_promotion() {
+    // MKT-1302: unified ported identity rules (pow_one_identity,
+    // log_exp_cancel, exp_log_cancel) must refuse when the result dtype
+    // differs from the operand dtype, when either dtype is missing/empty,
+    // or when shapes differ; same-dtype, same-shape folds still fire.
+    let rules = vec![
+        "pow_one_identity".into(),
+        "log_exp_cancel".into(),
+        "exp_log_cancel".into(),
+    ];
+    let mut eg = EGraph::new();
+    let one = scalar(&mut eg, 1.0);
+
+    // Happy path: matching dtype and shape still fold.
+    let xf = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("xf".into())]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let pow_same = eg.add(
+        ENode::new("pow", vec![xf, one], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let exp_f = eg.add(
+        ENode::new("exp", vec![xf], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let log_exp_same = eg.add(
+        ENode::new("log", vec![exp_f], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let log_f = eg.add(
+        ENode::new("log", vec![xf], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let exp_log_same = eg.add(
+        ENode::new("exp", vec![log_f], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+
+    // Mixed-dtype promotion (int32 -> float32): must refuse.
+    let xi = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("xi".into())]),
+        tmeta(&[2, 4], "torch.int32", false),
+    );
+    let pow_promo = eg.add(
+        ENode::new("pow", vec![xi, one], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let exp_i = eg.add(
+        ENode::new("exp", vec![xi], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let log_exp_promo = eg.add(
+        ENode::new("log", vec![exp_i], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let log_i = eg.add(
+        ENode::new("log", vec![xi], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let exp_log_promo = eg.add(
+        ENode::new("exp", vec![log_i], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+
+    // Shape mismatch (broadcast) with matching dtype: must refuse.
+    // Distinct leaf so hashconsing does not merge metadata with pow_same.
+    let xf_bc = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("xf_bc".into())]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let pow_bcast = eg.add(
+        ENode::new("pow", vec![xf_bc, one], vec![]),
+        tmeta(&[4, 2, 4], "torch.float32", false),
+    );
+
+    // Missing / empty dtype metadata: must refuse.
+    let xu = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("xu".into())]),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+            dtype: None,
+            ..ClassMeta::default()
+        }),
+    );
+    let pow_unk = eg.add(
+        ENode::new("pow", vec![xu, one], vec![]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let xf_ru = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("xf_ru".into())]),
+        tmeta(&[2, 4], "torch.float32", false),
+    );
+    let pow_res_unk = eg.add(
+        ENode::new("pow", vec![xf_ru, one], vec![]),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+            dtype: None,
+            ..ClassMeta::default()
+        }),
+    );
+    let xe = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("xe".into())]),
+        tmeta(&[2, 4], "", false),
+    );
+    let exp_e = eg.add(
+        ENode::new("exp", vec![xe], vec![]),
+        tmeta(&[2, 4], "", false),
+    );
+    let log_exp_empty = eg.add(
+        ENode::new("log", vec![exp_e], vec![]),
+        tmeta(&[2, 4], "", false),
+    );
+    let log_e = eg.add(
+        ENode::new("log", vec![xe], vec![]),
+        tmeta(&[2, 4], "", false),
+    );
+    let exp_log_empty = eg.add(
+        ENode::new("exp", vec![log_e], vec![]),
+        tmeta(&[2, 4], "", false),
+    );
+
+    let _ = saturate(&mut eg, &rules, 1, 200);
+
+    // Happy path folded.
+    assert_eq!(eg.find(pow_same), eg.find(xf));
+    assert_eq!(eg.find(log_exp_same), eg.find(xf));
+    assert_eq!(eg.find(exp_log_same), eg.find(xf));
+    // Mixed-dtype promotion refused.
+    assert_ne!(eg.find(pow_promo), eg.find(xi));
+    assert_ne!(eg.find(log_exp_promo), eg.find(xi));
+    assert_ne!(eg.find(exp_log_promo), eg.find(xi));
+    // Shape mismatch refused.
+    assert_ne!(eg.find(pow_bcast), eg.find(xf_bc));
+    // Unknown / empty dtype refused.
+    assert_ne!(eg.find(pow_unk), eg.find(xu));
+    assert_ne!(eg.find(pow_res_unk), eg.find(xf_ru));
+    assert_ne!(eg.find(log_exp_empty), eg.find(xe));
+    assert_ne!(eg.find(exp_log_empty), eg.find(xe));
+}
+
+#[test]
+fn standard_identity_rules_refuse_int32_to_float32_promotion() {
+    // MKT-1302: verify add_zero_right/left, sub_zero, mul_one_right/left,
+    // and div_one refuse int32 -> float32 promotion and still fold same-dtype.
+    let rules = vec![
+        "add_zero_right".into(),
+        "add_zero_left".into(),
+        "sub_zero".into(),
+        "mul_one_right".into(),
+        "mul_one_left".into(),
+        "div_one".into(),
+    ];
+    let mut eg = EGraph::new();
+    let neg_zero = scalar(&mut eg, -0.0);
+    let pos_zero = scalar(&mut eg, 0.0);
+    let one = scalar(&mut eg, 1.0);
+
+    let xi = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("xi".into())]),
+        tmeta(&[4, 8], "torch.int32", false),
+    );
+    let promo_nodes = [
+        eg.add(
+            ENode::new("add", vec![xi, neg_zero], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("add", vec![neg_zero, xi], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("sub", vec![xi, pos_zero], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("mul", vec![xi, one], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("mul", vec![one, xi], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("div", vec![xi, one], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+    ];
+
+    let xf = eg.add(
+        ENode::new("leaf", vec![], vec![Attr::Str("xf".into())]),
+        tmeta(&[4, 8], "torch.float32", false),
+    );
+    let same_nodes = [
+        eg.add(
+            ENode::new("add", vec![xf, neg_zero], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("add", vec![neg_zero, xf], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("sub", vec![xf, pos_zero], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("mul", vec![xf, one], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("mul", vec![one, xf], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+        eg.add(
+            ENode::new("div", vec![xf, one], vec![]),
+            tmeta(&[4, 8], "torch.float32", false),
+        ),
+    ];
+
+    let _ = saturate(&mut eg, &rules, 1, 200);
+
+    for node in promo_nodes {
+        assert_ne!(eg.find(node), eg.find(xi));
+    }
+    for node in same_nodes {
+        assert_eq!(eg.find(node), eg.find(xf));
+    }
+}

@@ -3289,6 +3289,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 .class(exp)
                 .and_then(|c| c.meta.scalar_val)
                 .is_some_and(|v| (v - 1.0).abs() <= 1e-6)
+                && identity_preserves_dtype(eg, cid, x)
             {
                 return Some(x);
             }
@@ -3348,8 +3349,9 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             }
             return None;
         }
-        "log_exp_cancel" => return Some(x),
-        "exp_log_cancel" => return Some(x),
+        "log_exp_cancel" | "exp_log_cancel" => {
+            return identity_preserves_dtype(eg, cid, x).then_some(x);
+        }
         "add_self_to_mul_two" => {
             if eg.find(x) == eg.find(cid) || eg.class(x).is_some_and(|c| c.meta.is_const) {
                 return None;
@@ -10803,7 +10805,10 @@ mod tests {
             let mut eg_s = EGraph::new();
             let sx = eg_s.add(
                 ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
-                Some(ClassMeta::default()),
+                Some(ClassMeta {
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                }),
             );
             let sy = eg_s.add(
                 ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
@@ -10863,7 +10868,10 @@ mod tests {
             );
             let p1 = eg_s.add(
                 ENode::new("pow", vec![sx, c1], vec![]),
-                Some(ClassMeta::default()),
+                Some(ClassMeta {
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                }),
             );
             let ph = eg_s.add(
                 ENode::new("pow", vec![sx, ch], vec![]),
@@ -10895,11 +10903,17 @@ mod tests {
             );
             let ex = eg_s.add(
                 ENode::new("exp", vec![sx], vec![]),
-                Some(ClassMeta::default()),
+                Some(ClassMeta {
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                }),
             );
             let lgex = eg_s.add(
                 ENode::new("log", vec![ex], vec![]),
-                Some(ClassMeta::default()),
+                Some(ClassMeta {
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                }),
             );
             let nx = eg_s.add(
                 ENode::new("neg", vec![sx], vec![]),
@@ -11626,13 +11640,29 @@ mod tests {
             ENode::new("add", vec![x, x], vec![]),
             Some(ClassMeta::default()),
         );
+        let xf = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xf".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                ..ClassMeta::default()
+            }),
+        );
         let lx = eg.add(
-            ENode::new("log", vec![x], vec![]),
-            Some(ClassMeta::default()),
+            ENode::new("log", vec![xf], vec![]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                ..ClassMeta::default()
+            }),
         );
         let exp_lx = eg.add(
             ENode::new("exp", vec![lx], vec![]),
-            Some(ClassMeta::default()),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                ..ClassMeta::default()
+            }),
         );
         let ny = eg.add(
             ENode::new("neg", vec![y], vec![]),
@@ -11748,7 +11778,7 @@ mod tests {
         assert!(has_op(&mut eg, c1d_b, "conv1d"));
         assert!(has_op(&mut eg, c2d_b, "conv2d"));
         assert!(has_op(&mut eg, add_self, "mul"));
-        assert_eq!(eg.find(exp_lx), eg.find(x));
+        assert_eq!(eg.find(exp_lx), eg.find(xf));
         assert!(has_op(&mut eg, x_m_ny, "neg"));
         assert!(has_op(&mut eg, sub_neg, "add"));
         assert!(has_op(&mut eg, add_neg, "sub"));
