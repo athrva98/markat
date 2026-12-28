@@ -400,6 +400,8 @@ def resolve_whole_graph(
     check_output_finite: bool = True,
     min_sqnr_db: float | None = None,
     min_cosine: float | None = None,
+    extra_seeds: Sequence[Mapping[str, int]] | None = None,
+    allowed_candidates_by_group: Mapping[str, Sequence[int]] | None = None,
 ) -> Stage2ResolutionResult:
     """Run Stage-2 whole-graph coordinate descent, pair swaps, and monotonicity floor.
 
@@ -585,9 +587,38 @@ def resolve_whole_graph(
     # Drop extra reference to base_model when best_model already moved on.
     del base_model
 
+    # Normalize optional allowed candidate pools per group (e.g. TRT pruning).
+    allowed_sets: dict[str, list[int]] | None = None
+    if allowed_candidates_by_group is not None:
+        allowed_sets = {}
+        for gid in group_ids:
+            if gid in allowed_candidates_by_group:
+                deduped: list[int] = []
+                seen_allowed: set[int] = set()
+                for raw_idx in allowed_candidates_by_group[gid]:
+                    idx = int(raw_idx)
+                    if idx < 0 or idx >= num_candidates[gid]:
+                        raise ValueError(
+                            f"allowed_candidates_by_group[{gid!r}] index {idx} out of range "
+                            f"[0, {num_candidates[gid]})"
+                        )
+                    if idx not in seen_allowed:
+                        seen_allowed.add(idx)
+                        deduped.append(idx)
+                if not deduped:
+                    raise ValueError(
+                        f"allowed_candidates_by_group[{gid!r}] must contain at least one index"
+                    )
+                allowed_sets[gid] = deduped
+            else:
+                allowed_sets[gid] = list(range(num_candidates[gid]))
+
     # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
     # eliminate internal boundary Cast round-trips in a single step.
-    c_uniform_top: dict[str, int] = {gid: num_candidates[gid] - 1 for gid in group_ids}
+    c_uniform_top: dict[str, int] = {
+        gid: max(allowed_sets[gid]) if allowed_sets is not None else num_candidates[gid] - 1
+        for gid in group_ids
+    }
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
         top_eval = _evaluate(c_uniform_top)
         if top_eval is not None:
@@ -604,8 +635,12 @@ def resolve_whole_graph(
     c_uniform_base_prec: dict[str, int] = {
         gid: baseline_prec_indices.get(gid, 0) for gid in group_ids
     }
+    bp_allowed = allowed_sets is None or all(
+        c_uniform_base_prec[gid] in allowed_sets[gid] for gid in group_ids
+    )
     if (
         len(group_ids) >= 2
+        and bp_allowed
         and any(v != 0 for v in c_uniform_base_prec.values())
         and c_uniform_base_prec not in (c_base, c_init, c_uniform_top)
     ):
@@ -620,6 +655,37 @@ def resolve_whole_graph(
                     best_choices = dict(c_uniform_base_prec)
                     best_model = bp_model_mat
                     best_stats = bp_stats
+
+    # 1d. Evaluate optional backend-specific boundary seeds (e.g. TRT Myelin).
+    if extra_seeds:
+        seen_seed_keys: set[tuple[tuple[str, int], ...]] = {
+            tuple((gid, seed[gid]) for gid in group_ids)
+            for seed in (c_base, c_init, c_uniform_top, c_uniform_base_prec)
+        }
+        for raw_seed in extra_seeds:
+            norm_seed: dict[str, int] = {}
+            for gid in group_ids:
+                choice = int(raw_seed.get(gid, 0))
+                if choice < 0 or choice >= num_candidates[gid]:
+                    raise ValueError(
+                        f"extra_seeds choice {choice} out of range [0, {num_candidates[gid]}) "
+                        f"for group {gid!r}"
+                    )
+                norm_seed[gid] = choice
+            seed_key = tuple((gid, norm_seed[gid]) for gid in group_ids)
+            if seed_key in seen_seed_keys:
+                continue
+            seen_seed_keys.add(seed_key)
+            seed_eval = _evaluate(norm_seed)
+            if seed_eval is None:
+                break
+            seed_model, seed_stats = seed_eval
+            if _is_strictly_faster(seed_stats, best_stats, alpha):
+                seed_model_mat = seed_model if seed_model is not None else _materialize(norm_seed)
+                if _passes_parity(seed_model_mat, norm_seed):
+                    best_choices = dict(norm_seed)
+                    best_model = seed_model_mat
+                    best_stats = seed_stats
 
     group_stats: dict[str, float] = {
         gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
@@ -639,7 +705,15 @@ def resolve_whole_graph(
         adjacent_pairs, inferred_pairs, set(group_ids)
     )
     candidate_orders = {
-        gid: _candidate_order(gid, num_candidates[gid], stage1_result.rankings)
+        gid: (
+            [
+                idx
+                for idx in _candidate_order(gid, num_candidates[gid], stage1_result.rankings)
+                if idx in set(allowed_sets[gid])
+            ]
+            if allowed_sets is not None
+            else _candidate_order(gid, num_candidates[gid], stage1_result.rankings)
+        )
         for gid in group_ids
     }
 

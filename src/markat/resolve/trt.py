@@ -1,0 +1,306 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""TensorRT EP cache configuration, candidate pruning, and boundary seeding."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import json
+from pathlib import Path
+import tempfile
+from typing import Any
+
+from onnx import ModelProto
+
+from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
+from markat.resolve.cache import canonical_ep_name
+
+DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP = 2
+
+_TRT_REFORMAT_PRODUCER_OPS: frozenset[str] = frozenset(
+    {"Transpose", "Reshape", "Expand", "Squeeze", "Unsqueeze"}
+)
+_TRT_REFORMAT_CONSUMER_OPS: frozenset[str] = frozenset(
+    {"MatMul", "Gemm", "Conv", "ConvTranspose"}
+)
+_TRT_EPILOGUE_PRODUCER_OPS: frozenset[str] = frozenset(
+    {"MatMul", "Gemm", "Conv", "ConvTranspose"}
+)
+_TRT_EPILOGUE_CONSUMER_OPS: frozenset[str] = frozenset(
+    {"Add", "Sub", "Relu", "Gelu", "Sigmoid"}
+)
+_TRT_UNSUPPORTED_OR_FALLBACK_OPS: frozenset[str] = frozenset(
+    {
+        "DynamicQuantizeLinear",
+        "MatMulInteger",
+        "QLinearConv",
+        "QLinearMatMul",
+    }
+)
+
+
+def is_trt_backend(backend_or_ep: str) -> bool:
+    """Return ``True`` when *backend_or_ep* resolves to ``TensorrtExecutionProvider``."""
+    return canonical_ep_name(backend_or_ep) == "TensorrtExecutionProvider"
+
+
+def resolve_trt_cache_dir(
+    cache_dir: Path | str | None,
+    trt_cache_dir: Path | str | None,
+) -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
+    """Return a shared TRT cache directory and optional owning temp handle."""
+    if trt_cache_dir is not None:
+        resolved = Path(trt_cache_dir)
+        resolved.mkdir(parents=True, exist_ok=True)
+        return resolved, None
+    if cache_dir is not None:
+        resolved = Path(cache_dir) / "trt"
+        resolved.mkdir(parents=True, exist_ok=True)
+        return resolved, None
+    tmp = tempfile.TemporaryDirectory(
+        prefix="markat_trt_cache_",
+        ignore_cleanup_errors=True,
+    )
+    return Path(tmp.name), tmp
+
+
+def build_trt_provider_options(
+    cache_dir: Path | str,
+    *,
+    fp16_enable: bool = True,
+    engine_cache_enable: bool = True,
+    timing_cache_enable: bool = True,
+    extra_options: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build ONNX Runtime ``TensorrtExecutionProvider`` options with shared caches."""
+    base_dir = Path(cache_dir)
+    options: dict[str, Any] = {
+        "trt_fp16_enable": bool(fp16_enable),
+        "trt_timing_cache_enable": bool(timing_cache_enable),
+        "trt_engine_cache_enable": bool(engine_cache_enable),
+    }
+    if timing_cache_enable:
+        timing_dir = base_dir / "timing_cache"
+        timing_dir.mkdir(parents=True, exist_ok=True)
+        options["trt_timing_cache_path"] = str(timing_dir)
+    if engine_cache_enable:
+        engine_dir = base_dir / "engine_cache"
+        engine_dir.mkdir(parents=True, exist_ok=True)
+        options["trt_engine_cache_path"] = str(engine_dir)
+    if extra_options is not None:
+        for key, value in extra_options.items():
+            options[str(key)] = value
+    return options
+
+
+def score_trt_candidate(
+    model: ModelProto,
+    *,
+    prior_latency_ms: float | None = None,
+    reformat_penalty: float = 2.0,
+    cast_penalty: float = 1.5,
+    epilogue_rebate: float = 2.0,
+    unsupported_op_penalty: float = 100.0,
+) -> float:
+    """Return a deterministic lower-is-better structural surrogate score for TRT Myelin."""
+    nodes = list(model.graph.node)
+    producer_by_tensor: dict[str, str] = {}
+    consumer_count: dict[str, int] = {}
+    for node in nodes:
+        for out in node.output:
+            if out:
+                producer_by_tensor[out] = node.op_type
+        for inp in node.input:
+            if inp:
+                consumer_count[inp] = consumer_count.get(inp, 0) + 1
+
+    score = float(len(nodes))
+    for node in nodes:
+        op = node.op_type
+        if op == "Cast":
+            score += cast_penalty
+        if op in _TRT_UNSUPPORTED_OR_FALLBACK_OPS:
+            score += unsupported_op_penalty
+        if op in _TRT_REFORMAT_CONSUMER_OPS:
+            for inp in node.input:
+                if producer_by_tensor.get(inp) in _TRT_REFORMAT_PRODUCER_OPS:
+                    score += reformat_penalty
+        if op in _TRT_EPILOGUE_CONSUMER_OPS:
+            for inp in node.input:
+                if (
+                    producer_by_tensor.get(inp) in _TRT_EPILOGUE_PRODUCER_OPS
+                    and consumer_count.get(inp, 0) == 1
+                ):
+                    score -= epilogue_rebate
+
+    if prior_latency_ms is not None and prior_latency_ms > 0.0 and prior_latency_ms != float("inf"):
+        score += float(prior_latency_ms)
+    return score
+
+
+def prune_trt_candidates(
+    candidates_by_group: Mapping[str, Sequence[ModelProto]],
+    *,
+    max_candidates_per_group: int | None = DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
+    warm_start_priors: Any | None = None,
+) -> tuple[dict[str, list[int]], dict[str, dict[int, float]]]:
+    """Rank and prune choice-group candidates using TRT structural cost before engine builds.
+
+    Always retains baseline candidate ``0`` in every group so the monotonicity
+    floor and parity reference remain intact. Returns ``(allowed_indices, scores)``
+    where indices refer to the original ``.ponnx`` candidate positions.
+    """
+    if max_candidates_per_group is not None and (
+        isinstance(max_candidates_per_group, bool)
+        or not isinstance(max_candidates_per_group, int)
+        or max_candidates_per_group < 1
+    ):
+        raise ValueError(
+            f"max_candidates_per_group must be an integer >= 1 or None, got {max_candidates_per_group!r}"
+        )
+
+    prior_lats_all = (
+        getattr(warm_start_priors, "predicted_latency_ms", {})
+        if warm_start_priors is not None
+        else {}
+    )
+    allowed_indices: dict[str, list[int]] = {}
+    scores_by_group: dict[str, dict[int, float]] = {}
+
+    for group_id, cand_models in candidates_by_group.items():
+        num_cands = len(cand_models)
+        if num_cands == 0:
+            allowed_indices[group_id] = []
+            scores_by_group[group_id] = {}
+            continue
+
+        group_priors = prior_lats_all.get(group_id, {})
+        group_scores: dict[int, float] = {}
+        for idx, cand_model in enumerate(cand_models):
+            raw_prior = group_priors.get(idx)
+            prior_val = float(raw_prior) if raw_prior is not None else None
+            group_scores[idx] = score_trt_candidate(
+                cand_model,
+                prior_latency_ms=prior_val,
+            )
+        scores_by_group[group_id] = group_scores
+
+        ranked = sorted(range(num_cands), key=lambda idx: (group_scores[idx], idx))
+        if max_candidates_per_group is None or num_cands <= max_candidates_per_group:
+            allowed_indices[group_id] = ranked
+            continue
+
+        if max_candidates_per_group == 1:
+            allowed_indices[group_id] = [0]
+            continue
+
+        kept: list[int] = [0]
+        for idx in ranked:
+            if idx == 0:
+                continue
+            kept.append(idx)
+            if len(kept) >= max_candidates_per_group:
+                break
+        allowed_indices[group_id] = kept
+
+    return allowed_indices, scores_by_group
+
+
+def _extract_precision_indices(ponnx_model: ModelProto, target_precision: str) -> dict[str, int]:
+    """Return the first candidate index matching *target_precision* per choice group."""
+    found: dict[str, int] = {}
+    for node in ponnx_model.graph.node:
+        if node.op_type != CHOICE_SITE_OP or node.domain != PONNX_DOMAIN:
+            continue
+        group_id = next(
+            (attr.s.decode("utf-8") for attr in node.attribute if attr.name == "choice_group_id"),
+            "",
+        )
+        if not group_id or group_id in found:
+            continue
+        meta_attr = next(
+            (attr for attr in node.attribute if attr.name == "candidate_meta_json"),
+            None,
+        )
+        if meta_attr is None:
+            continue
+        for idx, raw_meta in enumerate(meta_attr.strings):
+            try:
+                parsed = json.loads(raw_meta.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict) and parsed.get("precision") == target_precision:
+                found[group_id] = idx
+                break
+    return found
+
+
+def extract_trt_boundary_seeds(
+    ponnx_model: ModelProto,
+    candidates_by_group: Mapping[str, Sequence[ModelProto]],
+    *,
+    scores_by_group: Mapping[str, Mapping[int, float]] | None = None,
+    allowed_candidates_by_group: Mapping[str, Sequence[int]] | None = None,
+) -> list[dict[str, int]]:
+    """Build TRT-aware fusion boundary seeds for Stage-2 whole-graph resolution.
+
+    Emits up to two deduplicated seeds:
+    1. Lowest-cost structural Myelin seed per group (fewest ``Cast`` / reformat
+       boundaries and maximum epilogue fusion rebate, no CPU-fallback ops).
+    2. Uniform FP16 seed when candidate metadata advertises ``"precision": "fp16"``.
+    """
+    if len(candidates_by_group) < 2:
+        return []
+
+    seeds: list[dict[str, int]] = []
+    seen: set[tuple[tuple[str, int], ...]] = set()
+    ordered_groups = list(candidates_by_group.keys())
+
+    def _add_seed(seed: dict[str, int]) -> None:
+        if all(val == 0 for val in seed.values()):
+            return
+        key = tuple((gid, seed[gid]) for gid in ordered_groups)
+        if key not in seen:
+            seen.add(key)
+            seeds.append(seed)
+
+    # 1. Per-group lowest TRT surrogate cost within allowed candidates.
+    min_boundary_seed: dict[str, int] = {}
+    for gid in ordered_groups:
+        cand_models = candidates_by_group[gid]
+        allowed = (
+            [int(i) for i in allowed_candidates_by_group[gid]]
+            if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group
+            else list(range(len(cand_models)))
+        )
+        if not allowed:
+            min_boundary_seed[gid] = 0
+            continue
+        group_scores = (
+            scores_by_group[gid]
+            if scores_by_group is not None and gid in scores_by_group
+            else {idx: score_trt_candidate(cand_models[idx]) for idx in allowed}
+        )
+        best_idx = min(allowed, key=lambda idx: (group_scores.get(idx, float("inf")), idx))
+        min_boundary_seed[gid] = best_idx
+    _add_seed(min_boundary_seed)
+
+    # 2. Uniform FP16 seed when metadata declares FP16 candidates.
+    fp16_indices = _extract_precision_indices(ponnx_model, "fp16")
+    if fp16_indices:
+        uniform_fp16_seed: dict[str, int] = {}
+        for gid in ordered_groups:
+            candidate_idx = fp16_indices.get(gid, 0)
+            allowed = (
+                set(int(i) for i in allowed_candidates_by_group[gid])
+                if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group
+                else None
+            )
+            if allowed is not None and candidate_idx not in allowed:
+                uniform_fp16_seed[gid] = 0
+            else:
+                uniform_fp16_seed[gid] = candidate_idx
+        _add_seed(uniform_fp16_seed)
+
+    return seeds

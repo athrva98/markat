@@ -255,7 +255,10 @@ class HardwareFingerprint:
         os_name = platform.system() or "unknown"
         arch = platform.machine() or "unknown"
         if device_name is None:
-            if canonical_ep == "CUDAExecutionProvider" and torch.cuda.is_available():
+            if (
+                canonical_ep in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+                and torch.cuda.is_available()
+            ):
                 resolved_device = torch.cuda.get_device_name(0)
             elif canonical_ep == "CPUExecutionProvider":
                 resolved_device = "cpu"

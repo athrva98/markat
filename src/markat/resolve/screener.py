@@ -544,6 +544,7 @@ def screen_choice_groups(
     alpha: float = 0.05,
     seed: int = 0,
     candidates_by_group: Mapping[str, Sequence[ModelProto]] | None = None,
+    candidate_indices_by_group: Mapping[str, Sequence[int]] | None = None,
     warm_start_priors: Any | None = None,
 ) -> Stage1ScreeningResult:
     """Screen each choice group in *ponnx_model* via Successive Halving.
@@ -585,20 +586,43 @@ def screen_choice_groups(
 
     for group_id, cand_models in resolved_candidates.items():
         num_cands = len(cand_models)
-        active = list(range(num_cands))
+        if candidate_indices_by_group is not None and group_id in candidate_indices_by_group:
+            raw_indices = candidate_indices_by_group[group_id]
+            active: list[int] = []
+            seen_idx: set[int] = set()
+            for raw_idx in raw_indices:
+                idx = int(raw_idx)
+                if idx < 0 or idx >= num_cands:
+                    raise ValueError(
+                        f"candidate_indices_by_group[{group_id!r}] index {idx} out of range [0, {num_cands})"
+                    )
+                if idx not in seen_idx:
+                    seen_idx.add(idx)
+                    active.append(idx)
+            if not active:
+                raise ValueError(
+                    f"candidate_indices_by_group[{group_id!r}] must contain at least one candidate index"
+                )
+            evaluated_pool = list(active)
+        else:
+            active = list(range(num_cands))
+            evaluated_pool = list(active)
         if warm_start_priors is not None:
             prior_order = getattr(warm_start_priors, "rankings", {}).get(group_id)
             if prior_order:
-                valid_prior = [idx for idx in prior_order if 0 <= idx < num_cands]
+                allowed_set = set(active)
+                valid_prior = [idx for idx in prior_order if idx in allowed_set]
                 seen_prior = set(valid_prior)
                 active = valid_prior + [idx for idx in active if idx not in seen_prior]
         stats_map: dict[int, LatencyStats] = {}
-        round_reached: dict[int, int] = {i: 0 for i in range(num_cands)}
+        round_reached: dict[int, int] = {i: 0 for i in evaluated_pool}
         stopped_at: dict[int, int] = {}
-        feeds = [
-            _resolve_candidate_feed(group_id, cand_model, input_specs_or_feeds, seed)
-            for cand_model in cand_models
-        ]
+        feeds = {
+            cand_idx: _resolve_candidate_feed(
+                group_id, cand_models[cand_idx], input_specs_or_feeds, seed
+            )
+            for cand_idx in evaluated_pool
+        }
 
         iters = initial_iters
         num_rounds = 0
@@ -648,7 +672,7 @@ def screen_choice_groups(
             iters = min(max_iters, iters * halving_factor)
 
         full_ranking = sorted(
-            range(num_cands),
+            evaluated_pool,
             key=lambda idx: (
                 -round_reached[idx],
                 stats_map[idx].mean_ms,

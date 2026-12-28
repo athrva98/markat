@@ -1629,17 +1629,47 @@ def create_oracle(
     warmup_cv_threshold: float = 0.05,
     alpha: float = 0.05,
     profile_dir: Path | str | None = None,
+    provider_options: dict[str, Any] | None = None,
+    trt_cache_dir: Path | str | None = None,
+    trt_fp16_enable: bool = True,
 ) -> RuntimeOracle:
     """Create a :class:`RuntimeOracle` from a matrix preset or backend name.
 
     Supports the 5 standardized matrix presets (``cpu_mlas``, ``cpu_openvino``,
     ``gpu_cuda``, ``gpu_trt``, ``tpu_xla``) as well as raw ORT EP aliases
     (``cpu``, ``cuda``, ``trt``, ``qnn``, ``openvino``, or full EP names).
+    When *trt_cache_dir* is provided for a TensorRT backend, shared persistent
+    ``trt_timing_cache_*`` and ``trt_engine_cache_*`` provider options are
+    attached automatically.
     """
     cleaned = backend_or_preset.strip()
     if not cleaned:
         raise ValueError("backend_or_preset must be a non-empty string")
     key = cleaned.lower()
+
+    def _build_providers(
+        base_ep: str,
+        *,
+        include_cpu_fallback: bool,
+    ) -> list[str | tuple[str, dict[str, Any]]]:
+        opts: dict[str, Any] | None = None
+        if base_ep == "TensorrtExecutionProvider" and trt_cache_dir is not None:
+            from markat.resolve.trt import build_trt_provider_options
+
+            opts = build_trt_provider_options(
+                trt_cache_dir,
+                fp16_enable=trt_fp16_enable,
+                extra_options=provider_options,
+            )
+        elif provider_options is not None:
+            opts = dict(provider_options)
+        primary: str | tuple[str, dict[str, Any]] = (
+            (base_ep, opts) if opts is not None else base_ep
+        )
+        out: list[str | tuple[str, dict[str, Any]]] = [primary]
+        if include_cpu_fallback and base_ep != "CPUExecutionProvider":
+            out.append("CPUExecutionProvider")
+        return out
 
     if key in ORACLE_PRESETS:
         preset = ORACLE_PRESETS[key]
@@ -1649,10 +1679,16 @@ def create_oracle(
                 profile_dir=profile_dir,
                 alpha=alpha,
             )
-        providers: list[str] = list(preset.providers)
         require_provider = not fallback_to_cpu
-        if fallback_to_cpu and "CPUExecutionProvider" not in providers:
-            providers.append("CPUExecutionProvider")
+        if len(preset.providers) == 1:
+            providers = _build_providers(
+                preset.providers[0],
+                include_cpu_fallback=fallback_to_cpu,
+            )
+        else:
+            providers = list(preset.providers)
+            if fallback_to_cpu and "CPUExecutionProvider" not in providers:
+                providers.append("CPUExecutionProvider")
         return OrtEpOracle(
             providers=providers,
             warmup_cv_threshold=warmup_cv_threshold,
@@ -1670,15 +1706,21 @@ def create_oracle(
             alpha=alpha,
         )
 
-    ort_providers: list[str] = [canonical]
-    if fallback_to_cpu and canonical != "CPUExecutionProvider":
-        ort_providers.append("CPUExecutionProvider")
+    ort_providers = _build_providers(
+        canonical,
+        include_cpu_fallback=fallback_to_cpu,
+    )
+    require_trt = (
+        canonical == "TensorrtExecutionProvider"
+        and trt_cache_dir is not None
+        and not fallback_to_cpu
+    )
     return OrtEpOracle(
         providers=ort_providers,
         warmup_cv_threshold=warmup_cv_threshold,
         profile_dir=profile_dir,
         alpha=alpha,
-        require_provider=False,
+        require_provider=require_trt,
     )
 
 
