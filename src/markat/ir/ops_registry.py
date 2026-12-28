@@ -145,11 +145,41 @@ from markat.fwht import FastWalshHadamard
 
 __all__ = [
     "GRID_SAMPLE_TARGETS",
+    "LIFT_BLOCKER_REASONS",
     "OP_REGISTRY",
     "OpDescriptor",
     "lookup_module_op",
     "lookup_op",
 ]
+
+
+#: Closed set of documented reason codes explaining why a cost-only
+#: (``liftable=False``) descriptor stays outside the e-graph lifting gate
+#: (issue #329 / MKT-1701). Every ``liftable=False`` entry must declare one
+#: of these codes; every ``liftable=True`` entry must leave
+#: ``lift_blocker=None``.
+LIFT_BLOCKER_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        # Module spelling has a liftable functional twin (and unified-mode
+        # lifting in pass_runner._is_unified_liftable_module).
+        "functional_twin_liftable",
+        # Module spelling is lifted only in unified mode; no functional
+        # descriptor is registered yet.
+        "unified_mode_only",
+        # Cost models (RooflineCostModel and Rust cost.rs) and metadata
+        # propagation are ready, but pass_runner lacks a lifter/extractor
+        # and Python fallback pricing arm.
+        "missing_module_lifter",
+        # No e-graph node lowering or Rust/Python e-graph cost branch exists.
+        "missing_egraph_lowering",
+        # Multi-op or multi-output composite module not represented as a
+        # single e-node.
+        "composite_module",
+        # Metadata-only view emitted by the e-graph splicer for static slice
+        # e-nodes; kept cost-only to avoid re-lifting spliced output.
+        "splicer_output_view",
+    }
+)
 
 
 #: Shape handed to the metadata callables; ``None`` marks an unknown shape.
@@ -364,6 +394,9 @@ class OpDescriptor:
             marks cost-only descriptors: registered so the cost model can
             resolve the target, but opaque to the lifting gate, whose
             accepted set is unchanged.
+        lift_blocker: Required reason code from :data:`LIFT_BLOCKER_REASONS`
+            when ``liftable`` is ``False``; must be ``None`` when ``liftable``
+            is ``True``.
         flops_fn: Op-intrinsic FLOP estimate from input shapes; ``None`` when
             not modelled in this slice (``linear`` is canonically matmul+add).
         mem_bytes_fn: Op-intrinsic bytes-moved estimate from input shapes and
@@ -380,6 +413,7 @@ class OpDescriptor:
     pure: bool = True
     layout_only: bool = False
     liftable: bool = True
+    lift_blocker: str | None = None
     flops_fn: FlopsFn | None = None
     mem_bytes_fn: MemBytesFn | None = None
 
@@ -393,6 +427,17 @@ class OpDescriptor:
             raise ValueError(
                 f"OpDescriptor {self.name!r} has invalid arity {self.arity!r}: "
                 "expected (min, max) with 1 <= min <= max, or max=None"
+            )
+        if self.liftable and self.lift_blocker is not None:
+            raise ValueError(
+                f"OpDescriptor {self.name!r} is liftable=True and must not set "
+                f"lift_blocker={self.lift_blocker!r}"
+            )
+        if not self.liftable and self.lift_blocker not in LIFT_BLOCKER_REASONS:
+            raise ValueError(
+                f"OpDescriptor {self.name!r} is liftable=False and must set "
+                f"lift_blocker to one of {sorted(LIFT_BLOCKER_REASONS)!r}, "
+                f"got {self.lift_blocker!r}"
             )
 
 
@@ -843,31 +888,37 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         arity=(3, 4),
         layout_only=True,
         liftable=False,
+        lift_blocker="splicer_output_view",
         flops_fn=_zero_flops,
     ),
     # ------------------------------------------------------------------
     # call_module-only descriptors (module_targets, no function/method
     # call form): exactly the module types the metadata propagator shapes
-    # and the Roofline cost model prices with dedicated branches. All are
-    # cost-only (``liftable=False``) because the e-graph has no lowering
-    # for them; the lifting pass lifts exact ``nn.Linear`` through the
-    # linear descriptor's module target. Convolution and normalizing
-    # modules keep their per-sample meaning under a prepended batch axis
-    # (eval-mode norms use running statistics, never batch statistics),
-    # so they are batch-equivariant; ``nn.MultiheadAttention`` interprets
-    # a prepended axis as sequence, so it is not.
+    # and the Roofline cost model prices with dedicated branches. All stay
+    # cost-only (``liftable=False``) at the default lifting gate; each
+    # declares its exact ``lift_blocker`` from ``LIFT_BLOCKER_REASONS``.
+    # The lifting pass lifts exact ``nn.Linear`` through the linear
+    # descriptor's module target (and lifts Conv1d/2d/3d/ConvTranspose2d,
+    # BatchNorm1d/2d, LayerNorm, and RMSNorm modules only when
+    # ``unified_mode=True, allow_module_lifting=True``). Convolution and
+    # normalizing modules keep their per-sample meaning under a prepended
+    # batch axis (eval-mode norms use running statistics, never batch
+    # statistics), so they are batch-equivariant; ``nn.MultiheadAttention``
+    # interprets a prepended axis as sequence, so it is not.
     # ------------------------------------------------------------------
     OpDescriptor(
         name="conv1d",
         module_targets=(nn.Conv1d,),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="functional_twin_liftable",
     ),
     OpDescriptor(
         name="conv2d",
         module_targets=(nn.Conv2d,),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="functional_twin_liftable",
     ),
     OpDescriptor(
         name="conv1d_functional",
@@ -897,6 +948,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         module_targets=(nn.Conv3d,),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="functional_twin_liftable",
     ),
     OpDescriptor(
         name="conv3d_functional",
@@ -912,6 +964,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         module_targets=(nn.ConvTranspose2d,),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="functional_twin_liftable",
     ),
     OpDescriptor(
         name="conv_transpose2d_functional",
@@ -927,24 +980,33 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         module_targets=(nn.LayerNorm,),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="functional_twin_liftable",
     ),
     OpDescriptor(
+        # Cost-model ready in both RooflineCostModel and Rust cost.rs; awaits
+        # a module/functional lifter, extraction arm, and Python cost fallback
+        # in pass_runner.py (#329).
         name="group_norm",
         module_targets=(nn.GroupNorm,),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="missing_module_lifter",
     ),
     OpDescriptor(
         name="instance_norm",
         module_targets=(nn.InstanceNorm2d,),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="missing_egraph_lowering",
     ),
     OpDescriptor(
+        # Lifted in pass_runner.py under unified_mode=True, allow_module_lifting=True;
+        # no functional rms_norm descriptor is registered yet.
         name="rms_norm",
         module_targets=(nn.RMSNorm,),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="unified_mode_only",
     ),
     OpDescriptor(
         # nn.BatchNorm1d/2d share the native_batch_norm ATen op and the
@@ -954,6 +1016,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         module_targets=(nn.BatchNorm1d, nn.BatchNorm2d),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="functional_twin_liftable",
     ),
     OpDescriptor(
         name="batch_norm_functional",
@@ -968,6 +1031,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         name="multihead_attention",
         module_targets=(nn.MultiheadAttention,),
         liftable=False,
+        lift_blocker="composite_module",
     ),
     OpDescriptor(
         # MKT-301 slice 2: explicit y = Q x butterfly, inserted in counter-rotation
@@ -979,6 +1043,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         arity=(1, 1),
         batch_equivariant=True,
         liftable=False,
+        lift_blocker="composite_module",
         flops_fn=_fwht_flops,
     ),
     OpDescriptor(
@@ -1000,6 +1065,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         method_names=("mean",),
         arity=(1, None),
         liftable=False,
+        lift_blocker="missing_egraph_lowering",
     ),
     OpDescriptor(
         name="sum",
@@ -1007,6 +1073,7 @@ _OP_DESCRIPTORS: Final[tuple[OpDescriptor, ...]] = (
         method_names=("sum",),
         arity=(1, None),
         liftable=False,
+        lift_blocker="missing_egraph_lowering",
     ),
 )
 
