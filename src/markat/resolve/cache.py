@@ -28,7 +28,6 @@ from markat.benchmark.oracle import (
     OrtEpOracle,
     RuntimeOracle,
     iter_oracle_chain,
-    unwrap_oracle,
 )
 from markat.benchmark.runner import _has_external_data
 from markat.resolve.screener import (
@@ -426,23 +425,9 @@ def _extract_provider_options_from_oracle(oracle: RuntimeOracle) -> tuple[tuple[
             if isinstance(opts, Mapping):
                 base_opts.extend(_normalize_provider_options(opts))
 
-    from markat.benchmark.runner import _KNOWN_SESSION_CONFIG_KEYS
+    from markat.benchmark.runner import _extract_session_config_entries
 
-    session_cfg: dict[str, str] = {}
-    for layer in reversed(chain):
-        sess_opts = getattr(layer, "session_options", None)
-        if sess_opts is not None and hasattr(sess_opts, "get_session_config_entry"):
-            for cfg_key in _KNOWN_SESSION_CONFIG_KEYS:
-                try:
-                    val = sess_opts.get_session_config_entry(cfg_key)
-                except (RuntimeError, KeyError, AttributeError, ValueError):
-                    continue
-                if val is not None and str(val) != "":
-                    session_cfg[cfg_key] = str(val)
-        raw_cfg = getattr(layer, "session_config_entries", None)
-        if isinstance(raw_cfg, Mapping):
-            for k, v in raw_cfg.items():
-                session_cfg[str(k)] = str(v)
+    session_cfg = _extract_session_config_entries(oracle)
     if session_cfg:
         for k, v in sorted(session_cfg.items()):
             base_opts.append((f"__session_config__:{k}", v))

@@ -121,6 +121,33 @@ _KNOWN_SESSION_CONFIG_KEYS: tuple[str, ...] = (
 )
 
 
+def _extract_session_config_entries(oracle: Any) -> dict[str, str]:
+    """Merge effective session config entries across *oracle*'s wrapper chain.
+
+    Walks from innermost to outermost layer so outer layers override inner
+    layers, and explicit ``session_config_entries`` override readable
+    ``_KNOWN_SESSION_CONFIG_KEYS`` from the same layer's ``session_options``.
+    """
+    from markat.benchmark.oracle import iter_oracle_chain
+
+    merged: dict[str, str] = {}
+    for layer in reversed(iter_oracle_chain(oracle)):
+        sess_opts = getattr(layer, "session_options", None)
+        if sess_opts is not None and hasattr(sess_opts, "get_session_config_entry"):
+            for cfg_key in _KNOWN_SESSION_CONFIG_KEYS:
+                try:
+                    val = sess_opts.get_session_config_entry(cfg_key)
+                except (RuntimeError, KeyError, AttributeError, ValueError):
+                    continue
+                if val is not None and str(val) != "":
+                    merged[cfg_key] = str(val)
+        raw_cfg = getattr(layer, "session_config_entries", None)
+        if isinstance(raw_cfg, Mapping):
+            for k, v in raw_cfg.items():
+                merged[str(k)] = str(v)
+    return merged
+
+
 def _clone_session_options(
     src: ort.SessionOptions | None,
     *,

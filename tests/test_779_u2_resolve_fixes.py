@@ -2463,3 +2463,70 @@ def test_u2r4_f012_resolve_regimes_shares_resolved_trt_cache_dir(tmp_path: Path)
     assert seen_resolve_dir == [expected]
 
 
+def test_u2r4_post_pass_qdq_scale_fail_closed_session_cfg_and_complex_latency() -> None:
+    """Cover final U2 diff-scoped findings: unresolved/corrupt QDQ scale, cfg precedence, complex128."""
+    import onnxruntime as ort
+    from markat.benchmark.runner import _extract_session_config_entries
+    from markat.resolve.cache import _extract_provider_options_from_oracle
+    from markat.resolve.legality import _graph_has_per_channel_qdq, _tensor_numel
+    from markat.resolve.pipeline import _is_valid_positive_latency
+    from markat.resolve.stage2 import _run_parity_outputs
+
+    # F-001: unresolved QDQ scale without value_info and without explicit axis fails closed.
+    g_unres = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s_dyn"], ["y"])],
+        "g_unres_no_axis",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.INT8, [1, 4])],
+    )
+    assert _graph_has_per_channel_qdq(g_unres) is True
+
+    # F-002: corrupt scale tensor with non-empty dims=[1] and truncated raw_data fails closed.
+    bad_scale = TensorProto()
+    bad_scale.name = "s_bad"
+    bad_scale.data_type = TensorProto.FLOAT
+    bad_scale.dims.append(1)
+    bad_scale.raw_data = b"\x01\x02"
+    assert _tensor_numel(bad_scale) is None
+    g_corrupt = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s_bad"], ["y"])],
+        "g_corrupt_scale",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.INT8, [1, 4])],
+        initializer=[bad_scale],
+    )
+    assert _graph_has_per_channel_qdq(g_corrupt) is True
+
+    # F-004: outer session_options overrides inner session_config_entries consistently.
+    so_outer = ort.SessionOptions()
+    so_outer.add_session_config_entry("session.use_env_allocators", "1")
+    inner_o = types.SimpleNamespace(
+        providers=["CPUExecutionProvider"],
+        session_config_entries={
+            "session.use_env_allocators": "0",
+            "session.intra_op.allow_spinning": "0",
+        },
+    )
+    outer_o = types.SimpleNamespace(oracle=inner_o, session_options=so_outer)
+    expected_cfg = {
+        "session.use_env_allocators": "1",
+        "session.intra_op.allow_spinning": "0",
+    }
+    assert _extract_session_config_entries(outer_o) == expected_cfg
+    opts = dict(_extract_provider_options_from_oracle(outer_o))
+    assert opts["__session_config__:session.use_env_allocators"] == "1"
+    assert opts["__session_config__:session.intra_op.allow_spinning"] == "0"
+    captured_kw: list[dict[str, Any]] = []
+    with patch(
+        "markat.resolve.stage2._run_ort_outputs",
+        side_effect=lambda *_a, **kw: (captured_kw.append(kw) or [np.zeros((1, 4), dtype=np.float32)]),
+    ):
+        _run_parity_outputs(_tiny_relu_model(), {"x": np.zeros((1, 4), dtype=np.float32)}, ["CPUExecutionProvider"], oracle=outer_o)
+    assert captured_kw[0]["session_config_entries"] == expected_cfg
+
+    # F-005: np.complexfloating rejected cleanly without raising TypeError.
+    assert _is_valid_positive_latency(np.complex128(1 + 0j)) is False
+    assert _is_valid_positive_latency(np.float32(1.5)) is True
+
+
+

@@ -518,19 +518,15 @@ def _run_parity_outputs(
     cfg_entries: dict[str, str] | None = None
     sess_opts: Any | None = None
     if oracle is not None:
-        chain = iter_oracle_chain(oracle)
-        merged_cfg: dict[str, str] = {}
-        for layer in reversed(chain):
-            raw_cfg = getattr(layer, "session_config_entries", None)
-            if isinstance(raw_cfg, Mapping):
-                for cfg_k, cfg_v in raw_cfg.items():
-                    merged_cfg[str(cfg_k)] = str(cfg_v)
-            if sess_opts is None:
-                cand_so = getattr(layer, "session_options", None)
-                if cand_so is not None:
-                    sess_opts = cand_so
+        from markat.benchmark.runner import _extract_session_config_entries
+
+        merged_cfg = _extract_session_config_entries(oracle)
         if merged_cfg:
             cfg_entries = merged_cfg
+        for layer in reversed(iter_oracle_chain(oracle)):
+            cand_so = getattr(layer, "session_options", None)
+            if cand_so is not None:
+                sess_opts = cand_so
     ort_kwargs: dict[str, Any] = {
         "providers": providers,
         "is_baseline": is_baseline,

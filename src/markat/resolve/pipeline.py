@@ -175,7 +175,7 @@ def _validate_caller_oracle_ep(oracle: Any, canonical_ep: str) -> None:
 def _is_valid_positive_latency(val: Any) -> bool:
     return (
         not isinstance(val, (bool, np.bool_))
-        and isinstance(val, (int, float, np.number))
+        and isinstance(val, (int, float, np.integer, np.floating))
         and bool(np.isfinite(val))
         and float(val) > 0.0
     )

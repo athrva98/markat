@@ -346,14 +346,10 @@ def _run_outputs_strict(
         from markat.backends.probe import maybe_add_openvino_win_libs
 
         maybe_add_openvino_win_libs([primary_ep])
-    from markat.benchmark.runner import _clone_session_options
+    from markat.benchmark.runner import _clone_session_options, _extract_session_config_entries
 
-    raw_cfg = getattr(live_oracle, "session_config_entries", None)
-    cfg_entries = (
-        {str(k): str(v) for k, v in raw_cfg.items()}
-        if isinstance(raw_cfg, Mapping) and raw_cfg
-        else None
-    )
+    merged_cfg = _extract_session_config_entries(oracle)
+    cfg_entries = merged_cfg if merged_cfg else None
     sess_opts = _clone_session_options(
         getattr(live_oracle, "session_options", None),
         session_config_entries=cfg_entries,

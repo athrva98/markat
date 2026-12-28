@@ -308,6 +308,10 @@ def _collect_declared_tensor_shapes(
 
 
 def _tensor_numel(tensor: Any) -> int | None:
+    try:
+        arr = numpy_helper.to_array(tensor)
+    except Exception:
+        return None
     if tensor.dims:
         total = 1
         for d in tensor.dims:
@@ -315,12 +319,8 @@ def _tensor_numel(tensor: Any) -> int | None:
             if dim <= 0:
                 return None
             total *= dim
-        return total
-    try:
-        arr = numpy_helper.to_array(tensor)
-        return int(arr.size)
-    except Exception:
-        return None
+        return total if total == int(arr.size) else None
+    return int(arr.size)
 
 
 def _graph_has_per_channel_qdq(
@@ -338,7 +338,6 @@ def _graph_has_per_channel_qdq(
                 if numel is None or numel > 1:
                     return True
             else:
-                has_axis = any(a.name == "axis" for a in node.attribute)
                 if scale_name in shapes:
                     shape = shapes[scale_name]
                     if len(shape) == 0:
@@ -351,7 +350,7 @@ def _graph_has_per_channel_qdq(
                             return True
                     else:
                         return True
-                elif has_axis:
+                else:
                     return True
         for attr in node.attribute:
             if attr.HasField("g") and _graph_has_per_channel_qdq(attr.g, inits, shapes):
