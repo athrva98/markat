@@ -635,14 +635,18 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
     {
         "__abs__",
         "__add__",
+        "__and__",
         "__floordiv__",
         "__getitem__",
+        "__invert__",
         "__mod__",
         "__mul__",
         "__neg__",
+        "__or__",
         "__pow__",
         "__sub__",
         "__truediv__",
+        "__xor__",
         "abs",
         "acos",
         "add",
@@ -659,6 +663,10 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "atan",
         "atan2",
         "bfloat16",
+        "bitwise_and",
+        "bitwise_not",
+        "bitwise_or",
+        "bitwise_xor",
         "bmm",
         "bool",
         "broadcast_to",
@@ -675,8 +683,11 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "concat",
         "concatenate",
         "contiguous",
+        "convert_element_type",
         "cos",
         "cosh",
+        "cumprod",
+        "cumsum",
         "detach",
         "diagonal",
         "div",
@@ -714,6 +725,7 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "isnan",
         "le",
         "leaky_relu",
+        "lift_fresh_copy",
         "linspace",
         "linear",
         "log",
@@ -744,6 +756,9 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "narrow",
         "ne",
         "neg",
+        "new_full",
+        "new_ones",
+        "new_zeros",
         "ones",
         "ones_like",
         "permute",
@@ -788,8 +803,11 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "tile",
         "to",
         "transpose",
+        "tril",
+        "triu",
         "truediv",
         "type",
+        "type_as",
         "unbind",
         "unflatten",
         "unfold",
@@ -950,12 +968,12 @@ _PURE_STEP_MODULE_TYPES = tuple(
 def _node_target_name(target: Any) -> str:
     """Short operator name for an FX target across frontend spellings.
 
-    ATen overloads are checked via ``str`` first: an overload's
+    ATen and prims overloads are checked via ``str`` first: an overload's
     ``__name__`` is its overload suffix (``Tensor``/``default``), not the
-    operator name (``add``/``add_``).
+    operator name (``add``/``add_``/``convert_element_type``).
     """
     text = str(target)
-    if text.startswith("aten."):
+    if text.startswith(("aten.", "prims.")):
         parts = text.split(".")
         return parts[1] if len(parts) > 1 else text
     raw = getattr(target, "__name__", None) or text
@@ -1097,7 +1115,10 @@ def _expression_target_key(target: Any) -> tuple[str, str, str, str]:
 
 
 def _expression_structural_key(
-    scene_gm: fx.GraphModule, root: fx.Node
+    scene_gm: fx.GraphModule,
+    root: fx.Node,
+    *,
+    key_buffers_by_value: bool = False,
 ) -> tuple[Any, ...] | None:
     """Recursive structural key of a producer tree, or ``None`` if ineligible.
 
@@ -1106,13 +1127,14 @@ def _expression_structural_key(
     value -- floats with sign bit so ``-0.0``/``+0.0`` stay apart), and every
     leaf matches by identity: placeholders by node object (the same scene
     placeholder node, never merely the same shape), ``get_attr`` reads by
-    target *name* (distinct equal-valued buffers under different names are
-    not structurally identical -- MKT-1322 byte dedupe owns those). Any
-    ``call_module`` node, any op outside ``_PURE_EXPRESSION_NODE_NAMES``, any
-    mutating/``out=`` node, a module-valued ``get_attr``, an unmaterializable
-    tensor argument, or an over-large tree disqualifies the whole tree.
-    Keys are computed in graph (topological) order over the collected tree,
-    so shared subtrees are keyed once and no recursion depth is consumed.
+    target *name* (or by ``_constant_tensor_key`` when
+    ``key_buffers_by_value=True`` for unmutated static buffers across
+    per-layer submodules). Any ``call_module`` node, any op outside
+    ``_PURE_EXPRESSION_NODE_NAMES``, any mutating/``out=`` node, a
+    module-valued ``get_attr``, an unmaterializable tensor argument, or an
+    over-large tree disqualifies the whole tree. Keys are computed in graph
+    (topological) order over the collected tree, so shared subtrees are keyed
+    once and no recursion depth is consumed.
     """
     tree = _producer_tree_nodes(root)
     if len(tree) > 256:
@@ -1180,6 +1202,11 @@ def _expression_structural_key(
                     return None
                 if isinstance(resolved, nn.Module) or callable(resolved):
                     return None
+                if key_buffers_by_value and isinstance(resolved, torch.Tensor):
+                    tensor_key = _constant_tensor_key(resolved)
+                    if tensor_key is not None:
+                        keys[node] = ("get_attr_value", tensor_key)
+                        continue
                 keys[node] = ("get_attr", str(node.target))
             elif node.op in ("call_function", "call_method"):
                 name = _node_target_name(node.target)
@@ -1526,24 +1553,26 @@ def _dedupe_identical_expression_cuts(
     MKT-1322 declined because its producer reads a scene input -- the
     per-layer ``sin``/``cos(position_ids * freqs)`` tables and masks of the
     MKT-1334 census -- still dedupes here when a second cut's producer is
-    the *same deterministic expression on the same leaf nodes*
-    (``_expression_structural_key``): placeholders by node identity,
-    ``get_attr`` by target name, pure whitelisted ops only (any impure,
-    mutating, or ``call_module`` node in the tree disqualifies it). Identical
-    expression on identical inputs is the same tensor at every runtime
-    encoding, which is exactly the soundness MKT-1322's byte criterion could
-    not grant input-dependent producers. Two further guards mirror the
-    constant pass: neither copy may be mutated in the step graph
-    (``_mutated_cache_indices`` expanded through scene views), and no node
-    of the producer tree may be mutated inside the scene graph
-    (``_scene_tainted_nodes``). As defense in depth the materialized example
-    tensors must also agree byte for byte (``_constant_tensor_key``), so a
-    whitelist mistake that already diverges on the example cannot merge.
-    Distinct equal-valued buffers under different names never merge here
-    (``get_attr`` keys by name); input-independent duplicates remain
-    MKT-1322's byte criterion, applied first. Returns the kept cache
-    indices (relative to ``cache_tensors``) and the recorded rewrite, or
-    all indices and ``None`` for a no-op.
+    either the exact same ``fx.Node`` object (already CSE-merged in the
+    scene graph, emitting redundant ONNX ``_alias_*`` outputs) or the
+    *same deterministic expression on the same leaf nodes*
+    (``_expression_structural_key(..., key_buffers_by_value=True)``):
+    placeholders by node identity, ``get_attr`` buffers by tensor value
+    when unmutated in the scene graph, pure whitelisted ops only (any
+    impure, mutating, or ``call_module`` node in the tree disqualifies
+    structural matching). Identical expression on identical inputs is the
+    same tensor at every runtime encoding, which is exactly the soundness
+    MKT-1322's byte criterion could not grant input-dependent producers.
+    Two further guards mirror the constant pass: neither copy may be
+    mutated in the step graph (``_mutated_cache_indices`` expanded through
+    scene views), and no node of a structurally matched producer tree may
+    be mutated inside the scene graph (``_scene_tainted_nodes``). As
+    defense in depth the materialized example tensors must also agree byte
+    for byte (``_constant_tensor_key``), so a whitelist mistake that
+    already diverges on the example cannot merge. Input-independent
+    duplicates remain MKT-1322's byte criterion, applied first. Returns
+    the kept cache indices (relative to ``cache_tensors``) and the
+    recorded rewrite, or all indices and ``None`` for a no-op.
     """
     before = len(cache_tensors)
     all_indices = tuple(range(before))
@@ -1567,34 +1596,56 @@ def _dedupe_identical_expression_cuts(
     mutated = _expand_mutation_through_scene_views(scene_gm, scene_outputs, mutated)
     scene_tainted = _scene_tainted_nodes(scene_gm)
     survivors: dict[tuple[Any, ...], int] = {}
+    same_node_survivors: dict[int, int] = {}
     kept: list[int] = []
     removed_survivor: dict[int, int] = {}
     saved_bytes = 0
     for idx, (producer, tensor) in enumerate(zip(scene_outputs, cache_tensors)):
-        survivor_key: tuple[Any, ...] | None = None
         if (
-            idx not in mutated
-            and isinstance(producer, fx.Node)
-            and isinstance(tensor, torch.Tensor)
-            and not tensor.is_sparse
-            and not tensor.is_quantized
-            and not tensor.is_meta
+            idx in mutated
+            or not isinstance(producer, fx.Node)
+            or not isinstance(tensor, torch.Tensor)
+            or tensor.is_sparse
+            or tensor.is_quantized
+            or tensor.is_meta
         ):
-            structural_key = _expression_structural_key(scene_gm, producer)
-            tensor_key = _constant_tensor_key(tensor)
-            if (
-                structural_key is not None
-                and tensor_key is not None
-                and not (_producer_tree_nodes(producer) & scene_tainted)
-            ):
-                survivor_key = (structural_key, tensor_key)
-        if survivor_key is None:
             kept.append(idx)
-        elif survivor_key in survivors:
-            removed_survivor[idx] = survivors[survivor_key]
+            continue
+        tensor_key = _constant_tensor_key(tensor)
+        if tensor_key is None:
+            kept.append(idx)
+            continue
+        node_id = id(producer)
+        producer_tree = _producer_tree_nodes(producer)
+        has_impure = any(
+            node.op in ("call_function", "call_method")
+            and _node_target_name(node.target) in _IMPURE_CONSTANT_NODE_NAMES
+            for node in producer_tree
+        )
+        if not has_impure and node_id in same_node_survivors:
+            removed_survivor[idx] = same_node_survivors[node_id]
+            saved_bytes += tensor.numel() * tensor.element_size()
+            continue
+        survivor_key: tuple[Any, ...] | None = None
+        structural_key = (
+            None
+            if has_impure
+            else _expression_structural_key(
+                scene_gm, producer, key_buffers_by_value=True
+            )
+        )
+        if structural_key is not None and not (producer_tree & scene_tainted):
+            survivor_key = (structural_key, tensor_key)
+        if survivor_key is not None and survivor_key in survivors:
+            survivor = survivors[survivor_key]
+            removed_survivor[idx] = survivor
+            same_node_survivors[node_id] = survivor
             saved_bytes += tensor.numel() * tensor.element_size()
         else:
-            survivors[survivor_key] = idx
+            if survivor_key is not None:
+                survivors[survivor_key] = idx
+            if not has_impure:
+                same_node_survivors[node_id] = idx
             kept.append(idx)
     if not removed_survivor:
         return all_indices, None
