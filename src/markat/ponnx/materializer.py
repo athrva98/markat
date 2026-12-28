@@ -28,6 +28,7 @@ from markat.ponnx.external_data import (
     ExternalWeightStore,
     collect_external_locations,
     model_has_external_tensors,
+    parse_external_data_info,
     stream_external_tensor_to_hash,
     tensor_proto_to_torch,
     validate_external_locations,
@@ -847,6 +848,36 @@ def _fp32_tensor_overflows_fp16(
     return bool(finite_arr.size > 0 and np.any(np.abs(finite_arr) > fp16_max))
 
 
+def _resolve_external_base_dir(
+    src_tensor: onnx.TensorProto,
+    base_dir: Path | None,
+    weight_store: ExternalWeightStore | None,
+) -> Path | None:
+    """Resolve base directory for an external tensor with strict precedence.
+
+    1. ``weight_store.derived_path.parent`` when *src_tensor* is derived in *weight_store*.
+    2. Explicit per-location entry ``weight_store._base_dirs[loc]`` when present.
+    3. Caller's explicit *base_dir* when non-``None``.
+    4. ``weight_store.base_dir`` only when *base_dir* is ``None``.
+    """
+    if weight_store is not None:
+        if (
+            src_tensor.name
+            and weight_store.is_derived(src_tensor.name)
+            and weight_store.derived_path is not None
+        ):
+            return weight_store.derived_path.parent
+        if weight_store._base_dirs:
+            info = parse_external_data_info(src_tensor)
+            if info is not None and info[0] in weight_store._base_dirs:
+                return weight_store._base_dirs[info[0]]
+    if base_dir is not None:
+        return base_dir
+    if weight_store is not None:
+        return weight_store.base_dir
+    return None
+
+
 def _make_cast_initializer(
     src_init: onnx.TensorProto,
     new_name: str,
@@ -865,18 +896,7 @@ def _make_cast_initializer(
                 f"Cannot inline-cast external tensor {src_init.name!r} when "
                 "keep_external_data=True and derived_weight_store is None"
             )
-        effective_base = base_dir
-        if weight_store is not None:
-            if (
-                src_init.name
-                and weight_store.is_derived(src_init.name)
-                and weight_store.derived_path is not None
-            ):
-                effective_base = weight_store.derived_path.parent
-            else:
-                ws_base = weight_store._base_dir_for_proto(src_init)
-                if ws_base is not None:
-                    effective_base = ws_base
+        effective_base = _resolve_external_base_dir(src_init, base_dir, weight_store)
         cast_t = tensor_proto_to_torch(src_init, base_dir=effective_base)
         if (
             target_dtype == onnx.TensorProto.FLOAT16
@@ -938,18 +958,7 @@ def _make_cast_value_tensor(
     hasher.update(f"{prec_tag}:{int(target_dtype)}:{int(src_tensor.data_type)}:".encode("utf-8"))
     hasher.update(json.dumps([int(d) for d in src_tensor.dims]).encode("utf-8"))
     if src_tensor.data_location == TensorProto.EXTERNAL:
-        effective_base = base_dir
-        if weight_store is not None:
-            if (
-                src_tensor.name
-                and weight_store.is_derived(src_tensor.name)
-                and weight_store.derived_path is not None
-            ):
-                effective_base = weight_store.derived_path.parent
-            else:
-                ws_base = weight_store._base_dir_for_proto(src_tensor)
-                if ws_base is not None:
-                    effective_base = ws_base
+        effective_base = _resolve_external_base_dir(src_tensor, base_dir, weight_store)
         hashed = False
         if effective_base is not None:
             content_hasher = hashlib.sha256()

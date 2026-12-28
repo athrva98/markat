@@ -2017,3 +2017,111 @@ def test_r4_f008_f010_f011_fidelity_nonfinite_single_walk_and_unsafe_error(
     with pytest.raises(UnsafeExternalDataPathError):
         _resolve_external_path(tmp_path, "../evil.data")
     assert issubclass(UnsafeExternalDataPathError, ValueError)
+
+
+def test_u1_final_f001_constant_of_shape_shared_range_and_fp16_add() -> None:
+    """ConstantOfShape(FLOAT) shared between promoted Range and FP16 Add executes cleanly in ORT."""
+    import onnxruntime as ort
+
+    from markat.ponnx.exporter import _build_whole_site_precision_candidate
+
+    shape_t = numpy_helper.from_array(np.array([1], dtype=np.int64), name="cos_shape")
+    val_t = numpy_helper.from_array(np.array([0.1], dtype=np.float32), name="cos_val")
+    lim_t = numpy_helper.from_array(np.array(1.0, dtype=np.float32), name="lim_val")
+    w_t = numpy_helper.from_array(np.eye(2, dtype=np.float32), name="w_id")
+    src = helper.make_graph(
+        [
+            helper.make_node("Cast", ["start_i64"], ["start_f"], to=TensorProto.FLOAT),
+            helper.make_node("Constant", [], ["limit_f"], value=lim_t),
+            helper.make_node("ConstantOfShape", ["cos_shape"], ["delta_f"], value=val_t),
+            helper.make_node("Range", ["start_f", "limit_f", "delta_f"], ["rng_out"]),
+            helper.make_node("MatMul", ["x", "w_id"], ["mm_out"]),
+            helper.make_node("Add", ["mm_out", "delta_f"], ["y"]),
+        ],
+        "cos_shared_g",
+        [
+            helper.make_tensor_value_info("start_i64", TensorProto.INT64, []),
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2]),
+        ],
+        [
+            helper.make_tensor_value_info("rng_out", TensorProto.FLOAT, [10]),
+            helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2]),
+        ],
+        initializer=[shape_t, w_t],
+    )
+    cand = _build_whole_site_precision_candidate(
+        src,
+        precision="fp16",
+        base_weights={},
+        recipe_table={},
+        site_recipes={},
+        site_id="sr",
+        cand_idx=1,
+        act_input_names=["start_i64", "x"],
+        weight_names_set=set(),
+    )
+    assert cand is not None
+    base_m = helper.make_model(src, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    cand_m = helper.make_model(cand, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(cand_m, full_check=True)
+    feed = {"start_i64": np.array(0, dtype=np.int64), "x": np.array([[1.0, 2.0]], dtype=np.float32)}
+    base_out = ort.InferenceSession(base_m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)
+    cand_out = ort.InferenceSession(cand_m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)
+    assert cand_out[0].shape == base_out[0].shape == (10,)
+    np.testing.assert_allclose(cand_out[0], base_out[0], rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(cand_out[1], base_out[1], rtol=1e-2, atol=1e-2)
+
+
+def test_u1_final_f002_explicit_base_dir_precedence_over_store_base_dir(tmp_path: Path) -> None:
+    """Explicit caller base_dir beats fallback weight_store.base_dir; _base_dirs[loc] still wins."""
+    from markat.ponnx.external_data import ExternalWeightStore, write_torch_weights_external
+    from markat.ponnx.materializer import _make_cast_initializer, _make_cast_value_tensor
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_c = tmp_path / "dir_c"
+    ddir = tmp_path / "derived"
+    for d in (dir_a, dir_b, dir_c, ddir):
+        d.mkdir()
+    desc_a = write_torch_weights_external({"w_x": torch.tensor([1.0, 2.0], dtype=torch.float32)}, dir_a / "x.data")[0]
+    write_torch_weights_external({"w_x": torch.tensor([99.0, 100.0], dtype=torch.float32)}, dir_b / "x.data")
+    desc_c = write_torch_weights_external({"w_c": torch.tensor([7.0, 8.0], dtype=torch.float32)}, dir_c / "c.data")[0]
+
+    store = ExternalWeightStore(
+        helper.make_graph([], "empty", [], []),
+        base_dir=dir_b,
+        derived_path=ddir / "der.data",
+        base_dirs={"c.data": dir_c},
+    )
+    # 1. Explicit caller base_dir=dir_a must NOT be overridden by store.base_dir=dir_b.
+    ci = _make_cast_initializer(
+        desc_a,
+        "w_x_fp16",
+        "fp16",
+        TensorProto.FLOAT16,
+        base_dir=dir_a,
+        weight_store=store,
+        keep_external_data=True,
+    )
+    assert store.get_torch(ci.name).tolist() == [1.0, 2.0]
+    cv = _make_cast_value_tensor(
+        desc_a,
+        "fp16",
+        TensorProto.FLOAT16,
+        base_dir=dir_a,
+        weight_store=store,
+        keep_external_data=True,
+    )
+    assert store.get_torch(cv.name).tolist() == [1.0, 2.0]
+    # 2. Explicit per-location entry in store._base_dirs still takes precedence over caller base_dir.
+    cc = _make_cast_initializer(
+        desc_c,
+        "w_c_fp16",
+        "fp16",
+        TensorProto.FLOAT16,
+        base_dir=dir_a,
+        weight_store=store,
+        keep_external_data=True,
+    )
+    assert store.get_torch(cc.name).tolist() == [7.0, 8.0]
+

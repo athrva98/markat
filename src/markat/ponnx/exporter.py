@@ -4416,6 +4416,13 @@ def _build_whole_site_precision_candidate(
                 if attr.name == "value":
                     const_elem_types[node.output[0]] = attr.t.data_type
                     break
+        elif node.op_type == "ConstantOfShape" and node.output:
+            cos_dtype = TensorProto.FLOAT
+            for attr in node.attribute:
+                if attr.name == "value":
+                    cos_dtype = attr.t.data_type
+                    break
+            const_elem_types[node.output[0]] = cos_dtype
 
     def _is_non_float_tensor(name: str) -> bool:
         in_et = input_elem_types.get(name)
