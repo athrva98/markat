@@ -1,0 +1,1 @@
+- Added git-tracked protected review agent prompt (`docs/policy/review_agent_prompt.md`), human-approval protection in `.github/CODEOWNERS` and `.github/workflows/governance-guard.yml`, zero-open-nits mandate in `AGENTS.md`, and SHA-256 / all-comments-resolved validation in `scripts/policy_check.py`.

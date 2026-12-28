@@ -12,10 +12,11 @@ An automated agent MUST **STOP ALL WORK**, leave the PR in **Draft** status, and
 
 1. **Two-strike failure limit:** Two consecutive attempts to reproduce a failure or fix a failing test do not succeed. Do not guess a third time.
 2. **External runtime dependency:** Reproducing or verifying the change requires hardware, OS, or runtime versions unavailable in the current environment (for example, Hexagon QNN HTP or Jetson Orin NVDLA). Before halting for missing GPU or TPU hardware, check whether `google-colab-cli` (`colab`) is available and authenticated locally; only halt if `colab` is unavailable, unauthenticated, out of quota, or cannot provision the required target runtime.
+3. **Protected review prompt & policy guards:** Any modification to `docs/policy/review_agent_prompt.md`, `.github/CODEOWNERS`, or `.github/workflows/governance-guard.yml` requires explicit human approval from `@athrva98`. Leave the PR in **Draft** status; never apply approval labels and never merge autonomously.
 
 When halted, post a structured **HALT Report** in the PR description containing: exact commands run, raw error output, files inspected, and the blocking reason.
 
-*(Autonomous velocity policy: governance/workflow edits, numerical tolerance assertions in tests, numerics-changing fixes with verified invariants, and >10-file changes do **not** require waiting on author approval — mechanical CI checks and subagent review govern merge readiness.)*
+*(Autonomous velocity policy: except for protected policy files in Hard HALT #3 and releases, governance/workflow edits, numerical tolerance assertions in tests, numerics-changing fixes with verified invariants, and >10-file changes do **not** require waiting on author approval — mechanical CI checks and strict subagent review govern merge readiness.)*
 
 ---
 
@@ -29,6 +30,8 @@ Markat exports quantized models for **safety-critical automotive and robotics wo
 - **Numerical claims come only from real runtime measurements.** Never cite estimates, extrapolations, or hardware documentation as proof.
 - **Design changes are not masked as patches.** Numerics-changing fixes must be versioned with the appropriate semver bump and land with re-measured floors.
 - **Green CI before AND after merge is mandatory.** Both the PR check suite and the post-merge `main` run are the author's responsibility.
+- **No releases until all current issues are fixed.** No version bump, release tag, or package publish is permitted while known bugs, `< 1.00x` regressions, unwired or un-ablated `.yaml` target profiles, or open review findings/nits remain.
+- **No backend emulation (exact target EP only).** Every `.ponnx` artifact MUST be resolved strictly on the exact target Execution Provider with zero CPU fallback or cross-EP emulation.
 
 ---
 
@@ -101,25 +104,26 @@ When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_g
 4. **Determinism & Test Hygiene (`MKT-217`):** Remote Colab timing measurements belong in PR proof blocks (`## GPU Proof`) or tracked benchmark/speedup proof artifacts (`markat-hw-speedup-proof/v1`), never as wall-clock pass/fail assertions inside unit tests.
 
 ### Phase 5: Review Before Push (Mandatory for every PR, regardless of author)
+- **Canonical Protected Review Prompt:** Every reviewer subagent MUST be invoked using the **exact verbatim prompt** in `docs/policy/review_agent_prompt.md`. Modifying, paraphrasing, softening, or bypassing that prompt is a policy violation (and edits to it require `@athrva98` approval under Hard HALT #3).
+- **Mandatory Full Code-Path Audit:** Reviewers MUST read and trace ALL code paths leading INTO and OUT OF every changed function (every caller, callee, fallback, error path, config/YAML consumer, cache key, serialization/materialization boundary, CLI flag, and runtime execution path) — never just diff hunks.
+- **Address ALL Comments Including Nits (Zero Open Findings):** There are NO "non-blocking nits". Every finding — blockers AND nits — MUST be fixed and re-verified on the final tree (`0` open findings) before a reviewer may issue `APPROVE`.
 - **Reviewer execution discipline:** reviewers NEVER run long tasks themselves
   (no full-suite re-runs, fuzz campaigns, or sleeps). Their verdict is based on
-  reading the diff plus the implementer's evidence, and at most 2-3 targeted
+  reading the full traced paths and diff plus the implementer's evidence, and at most 2-3 targeted
   spot-check commands. Anything longer is REQUESTED from the orchestrator
   ("RUN: <command>") and the raw output is shared back for the verdict.
-  Reviewers deliver the verdict in their first reply whenever the implementer's
-  evidence plus spot-checks suffice.
 - The reviewer agent runs on the **local tree**, before anything is pushed.
 - **The reviewer also reads `README.md` and affected `docs/` and reviews the drafted PR body** (before anything is
-  pushed): Section-4 headers complete (including `## Docs & README Check` and `## Phase 5 Review`); the Plan-ticket reference present with
+  pushed): Section-4 headers complete (including `## Docs & README Check` and `## Phase 5 Review` with `Review prompt path`, `Review prompt SHA-256`, `All comments & nits resolved: yes (0 open)`, and concrete `Adversarial findings checked`); the Plan-ticket reference present with
   the tracking issue linked; the raw Phase-4 outputs pasted verbatim (not
   summarized); no AI tool names or customer project names. A stale `README.md`/`docs/` page or body defect is a
   blocking finding — catching it pre-push avoids burning a CI cycle on a
   policy rejection.
 - **Preflight evidence:** the reviewer verifies preflight was run — its
   log/output included in the evidence.
-- The reviewer's verdict is a hard gate: `changes` means fix and re-verify locally (Phase 4 again), then re-review.
+- The reviewer's verdict is a hard gate: `changes` / `REJECT` means fix EVERY finding (including nits) and re-verify locally (Phase 4 again), then re-review.
 - Maximum **two** review rounds; a third blocking verdict triggers HALT condition 0.4 and the PR goes to a human with the full history.
-- **Exit gate:** A recorded reviewer verdict of **approve** on the final tree.
+- **Exit gate:** A recorded reviewer verdict of **approve** with `0` open blockers and `0` open nits on the final tree.
 
 ### Phase 6: Pull Request & Evidence Submission
 - Push the branch and open a PR using the **Mandatory PR Body Schema** (Section 4).
@@ -215,8 +219,12 @@ not after review.
 ## Phase 5 Review
 - **Reviewer:** <independent reviewer id / handle>
 - **Reviewed SHA:** <7-40 hex commit SHA>
+- **Review prompt path:** docs/policy/review_agent_prompt.md
+- **Review prompt SHA-256:** <64-hex sha256 of docs/policy/review_agent_prompt.md>
 - **Verdict:** approve
-- **Review comments:** <concrete findings checked, blocking items resolved, and non-blocking notes>
+- **All comments & nits resolved:** yes (0 open)
+- **Adversarial findings checked:** <concrete traced code-path audit items verified>
+- **Review comments:** <concrete findings checked and every blocker and nit resolved>
 
 ## Governance Checklist
 - [ ] Zero HALT conditions (Section 0) triggered
