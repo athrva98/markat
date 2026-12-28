@@ -169,7 +169,7 @@ def check_ci_step_guards(ci_text: str) -> list[str]:
 PYTHON_SUPPRESSION_PATTERNS: tuple[tuple[str, str, int], ...] = (
     (r"#\s*pragma\s*:\s*no\s+cover\b", "pragma: no cover added", re.IGNORECASE),
     (
-        r"#\s*(?i:noqa)\b(?!\s*:\s*[A-Z][A-Z0-9]*(?:\s*,\s*[A-Z][A-Z0-9]*)*\b)",
+        r"#\s*(?i:noqa)\b(?!\s*:\s*[A-Z][A-Z0-9]*(?:\s*,\s*[A-Z][A-Z0-9]*)*(?:\s*$|\s+#))",
         "bare # noqa without rule code added",
         0,
     ),
@@ -190,12 +190,17 @@ PYTHON_STUB_PATTERNS = (
     r"\bNotImplementedError\b",
 )
 
+_RUST_STUB_COMMENT_RE = re.compile(r"\b(?:TODO|FIXME|HACK|XXX)\b")
+_RUST_TEST_ATTR_RE = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\]")
+_RUST_ASSERT_MACRO_RE = re.compile(
+    r"\b(?:debug_)?assert(?:_eq|_ne|_matches)?!\s*\(|#\[\s*should_panic\b"
+)
+
 # Banned Rust patterns in crates/**/src/**/*.rs.
 RUST_PROD_BANNED_PATTERNS = (
     (r"#\[\s*coverage\s*\(\s*off\s*\)\s*\]", "Rust #[coverage(off)] added"),
     (r"tarpaulin_include|LCOV_EXCL|grcov-excl", "Rust coverage exclusion added"),
     (r"\b(?:todo|unimplemented|dbg)!\s*\(", "Rust todo!/unimplemented!/dbg! added"),
-    (r"//.*\b(?:TODO|FIXME|HACK|XXX)\b", "Rust TODO/FIXME/HACK/XXX added"),
     (
         r"#!?\s*\[\s*allow\s*\([^)]*\b(?:warnings|clippy::all|clippy::unwrap_used|dead_code|unused[a-z_]*)\b[^)]*\)\s*\]",
         "Rust blanket #[allow(...)] suppression added",
@@ -839,6 +844,124 @@ def _has_unfiltered_warnings_ignore(line: str) -> str | None:
     return None
 
 
+def _warnings_call_label(
+    node: ast.Call,
+    warnings_mods: set[str],
+    filter_funcs: set[str],
+    star_import: bool,
+) -> str | None:
+    target = node.func
+    is_filter_call = False
+    if isinstance(target, ast.Attribute):
+        if (
+            target.attr in {"filterwarnings", "simplefilter"}
+            and isinstance(target.value, ast.Name)
+            and target.value.id in warnings_mods
+        ):
+            is_filter_call = True
+    elif isinstance(target, ast.Name):
+        if target.id in filter_funcs or (
+            star_import and target.id in {"filterwarnings", "simplefilter"}
+        ):
+            is_filter_call = True
+    if not is_filter_call:
+        return None
+    if (
+        node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+        and node.args[0].value.lower() == "ignore"
+    ):
+        return "unfiltered warnings filter('ignore') added"
+    for kw in node.keywords:
+        if (
+            kw.arg == "action"
+            and isinstance(kw.value, ast.Constant)
+            and isinstance(kw.value.value, str)
+            and kw.value.value.lower() == "ignore"
+        ):
+            return "unfiltered warnings filter(action='ignore') added"
+    return None
+
+
+def _walk_warnings_scope(
+    node: ast.AST,
+    warnings_mods: set[str],
+    filter_funcs: set[str],
+    star_import: bool,
+    *,
+    path: str,
+    added_linenos: set[int] | None,
+    errors: list[str],
+) -> bool:
+    """Walk statements/expressions in a single scope tracking warnings imports."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.Import):
+            for alias in child.names:
+                if alias.name == "warnings":
+                    warnings_mods.add(alias.asname or alias.name)
+        elif isinstance(child, ast.ImportFrom) and child.module == "warnings":
+            for alias in child.names:
+                if alias.name == "*":
+                    star_import = True
+                elif alias.name in {"filterwarnings", "simplefilter"}:
+                    filter_funcs.add(alias.asname or alias.name)
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _walk_warnings_scope(
+                child,
+                set(warnings_mods),
+                set(filter_funcs),
+                star_import,
+                path=path,
+                added_linenos=added_linenos,
+                errors=errors,
+            )
+            continue
+        if isinstance(child, ast.Call):
+            label = _warnings_call_label(child, warnings_mods, filter_funcs, star_import)
+            if label is not None:
+                start_ln = child.lineno
+                end_ln = getattr(child, "end_lineno", None) or start_ln
+                if added_linenos is None or any(
+                    ln in added_linenos for ln in range(start_ln, end_ln + 1)
+                ):
+                    errors.append(f"{label} in {path}:{start_ln}")
+        star_import = _walk_warnings_scope(
+            child,
+            warnings_mods,
+            filter_funcs,
+            star_import,
+            path=path,
+            added_linenos=added_linenos,
+            errors=errors,
+        )
+    return star_import
+
+
+def check_python_warnings_filters(
+    source: str,
+    *,
+    path: str,
+    added_linenos: set[int] | None = None,
+) -> list[str]:
+    """Detect warnings.filterwarnings/simplefilter('ignore') via full-file AST."""
+    try:
+        tree = ast.parse(source, filename=path)
+    except SyntaxError:
+        return []
+    errors: list[str] = []
+    _walk_warnings_scope(
+        tree,
+        set(),
+        set(),
+        False,
+        path=path,
+        added_linenos=added_linenos,
+        errors=errors,
+    )
+    return errors
+
+
 def check_python_suppressions(diff_text: str, *, path: str) -> list[str]:
     """Detect banned coverage/linter suppressions added in Python files."""
     errors: list[str] = []
@@ -909,61 +1032,92 @@ def _expr_uses_clock(
     return False
 
 
+def _expr_has_clock_compare(
+    expr: ast.AST,
+    clock_vars: set[str],
+    clock_cmp_vars: set[str],
+    time_modules: set[str],
+    clock_funcs: set[str],
+) -> bool:
+    for child in ast.walk(expr):
+        if isinstance(child, ast.Name) and child.id in clock_cmp_vars:
+            return True
+        if isinstance(child, ast.Compare) and any(
+            isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in child.ops
+        ):
+            operands = [child.left, *child.comparators]
+            if any(
+                _expr_uses_clock(op_expr, clock_vars, time_modules, clock_funcs)
+                for op_expr in operands
+            ):
+                return True
+    return False
+
+
 def _record_clock_targets(
     target: ast.expr,
     value: ast.expr,
     clock_vars: set[str],
+    clock_cmp_vars: set[str],
     time_modules: set[str],
     clock_funcs: set[str],
 ) -> None:
     if isinstance(target, ast.Name):
+        if _expr_has_clock_compare(value, clock_vars, clock_cmp_vars, time_modules, clock_funcs):
+            clock_cmp_vars.add(target.id)
+        else:
+            clock_cmp_vars.discard(target.id)
         if _expr_uses_clock(value, clock_vars, time_modules, clock_funcs):
             clock_vars.add(target.id)
+        else:
+            clock_vars.discard(target.id)
     elif isinstance(target, (ast.Tuple, ast.List)):
         if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
             for sub_t, sub_v in zip(target.elts, value.elts):
-                _record_clock_targets(sub_t, sub_v, clock_vars, time_modules, clock_funcs)
-        elif _expr_uses_clock(value, clock_vars, time_modules, clock_funcs):
+                _record_clock_targets(
+                    sub_t, sub_v, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+                )
+        else:
+            has_cmp = _expr_has_clock_compare(
+                value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
+            has_clk = _expr_uses_clock(value, clock_vars, time_modules, clock_funcs)
             for sub in ast.walk(target):
                 if isinstance(sub, ast.Name):
-                    clock_vars.add(sub.id)
+                    if has_cmp:
+                        clock_cmp_vars.add(sub.id)
+                    if has_clk:
+                        clock_vars.add(sub.id)
 
 
 def _record_named_exprs(
     expr: ast.AST,
     clock_vars: set[str],
+    clock_cmp_vars: set[str],
     time_modules: set[str],
     clock_funcs: set[str],
 ) -> None:
     for child in ast.walk(expr):
         if isinstance(child, ast.NamedExpr):
             _record_clock_targets(
-                child.target, child.value, clock_vars, time_modules, clock_funcs
+                child.target, child.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
             )
 
 
 def _assert_has_clock_compare(
     test: ast.expr,
     clock_vars: set[str],
+    clock_cmp_vars: set[str],
     time_modules: set[str],
     clock_funcs: set[str],
 ) -> bool:
-    for child in ast.walk(test):
-        if isinstance(child, ast.Compare) and any(
-            isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in child.ops
-        ):
-            operands = [child.left, *child.comparators]
-            if any(
-                _expr_uses_clock(expr, clock_vars, time_modules, clock_funcs)
-                for expr in operands
-            ):
-                return True
-    return False
+    return _expr_has_clock_compare(test, clock_vars, clock_cmp_vars, time_modules, clock_funcs)
 
 
 def _walk_timing_stmts(
     stmts: list[ast.stmt],
     clock_vars: set[str],
+    clock_cmp_vars: set[str],
     time_modules: set[str],
     clock_funcs: set[str],
     *,
@@ -977,72 +1131,182 @@ def _walk_timing_stmts(
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             _record_clock_imports(stmt, time_modules, clock_funcs)
         elif isinstance(stmt, ast.Assign):
-            _record_named_exprs(stmt.value, clock_vars, time_modules, clock_funcs)
+            _record_named_exprs(
+                stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
             for tgt in stmt.targets:
-                _record_clock_targets(tgt, stmt.value, clock_vars, time_modules, clock_funcs)
+                _record_clock_targets(
+                    tgt, stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+                )
         elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-            _record_named_exprs(stmt.value, clock_vars, time_modules, clock_funcs)
-            _record_clock_targets(stmt.target, stmt.value, clock_vars, time_modules, clock_funcs)
+            _record_named_exprs(
+                stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
+            _record_clock_targets(
+                stmt.target, stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
         elif isinstance(stmt, ast.AugAssign):
-            _record_named_exprs(stmt.value, clock_vars, time_modules, clock_funcs)
-            _record_clock_targets(stmt.target, stmt.value, clock_vars, time_modules, clock_funcs)
+            _record_named_exprs(
+                stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
+            _record_clock_targets(
+                stmt.target, stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
         elif isinstance(stmt, ast.Assert):
-            _record_named_exprs(stmt.test, clock_vars, time_modules, clock_funcs)
-            if _assert_has_clock_compare(stmt.test, clock_vars, time_modules, clock_funcs):
+            _record_named_exprs(
+                stmt.test, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
+            if _assert_has_clock_compare(
+                stmt.test, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            ):
                 errors.append(
                     f"multi-line wall-clock assertion in {path}:{stmt.lineno} ({func_name})"
                 )
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
-                _record_named_exprs(item.context_expr, clock_vars, time_modules, clock_funcs)
+                _record_named_exprs(
+                    item.context_expr, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+                )
                 if item.optional_vars is not None:
                     _record_clock_targets(
-                        item.optional_vars, item.context_expr, clock_vars, time_modules, clock_funcs
+                        item.optional_vars,
+                        item.context_expr,
+                        clock_vars,
+                        clock_cmp_vars,
+                        time_modules,
+                        clock_funcs,
                     )
             _walk_timing_stmts(
-                stmt.body, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+                stmt.body,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
             )
         elif isinstance(stmt, ast.If):
-            _record_named_exprs(stmt.test, clock_vars, time_modules, clock_funcs)
-            _walk_timing_stmts(
-                stmt.body, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+            _record_named_exprs(
+                stmt.test, clock_vars, clock_cmp_vars, time_modules, clock_funcs
             )
             _walk_timing_stmts(
-                stmt.orelse, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+                stmt.body,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
+            )
+            _walk_timing_stmts(
+                stmt.orelse,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
             )
         elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-            _record_named_exprs(stmt.iter, clock_vars, time_modules, clock_funcs)
-            _record_clock_targets(stmt.target, stmt.iter, clock_vars, time_modules, clock_funcs)
-            _walk_timing_stmts(
-                stmt.body, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+            _record_named_exprs(
+                stmt.iter, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
+            _record_clock_targets(
+                stmt.target, stmt.iter, clock_vars, clock_cmp_vars, time_modules, clock_funcs
             )
             _walk_timing_stmts(
-                stmt.orelse, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+                stmt.body,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
+            )
+            _walk_timing_stmts(
+                stmt.orelse,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
             )
         elif isinstance(stmt, ast.While):
-            _record_named_exprs(stmt.test, clock_vars, time_modules, clock_funcs)
-            _walk_timing_stmts(
-                stmt.body, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+            _record_named_exprs(
+                stmt.test, clock_vars, clock_cmp_vars, time_modules, clock_funcs
             )
             _walk_timing_stmts(
-                stmt.orelse, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+                stmt.body,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
+            )
+            _walk_timing_stmts(
+                stmt.orelse,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
             )
         elif isinstance(stmt, ast.Try):
             _walk_timing_stmts(
-                stmt.body, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+                stmt.body,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
             )
             for handler in stmt.handlers:
                 _walk_timing_stmts(
-                    handler.body, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+                    handler.body,
+                    clock_vars,
+                    clock_cmp_vars,
+                    time_modules,
+                    clock_funcs,
+                    path=path,
+                    func_name=func_name,
+                    errors=errors,
                 )
             _walk_timing_stmts(
-                stmt.orelse, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+                stmt.orelse,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
             )
             _walk_timing_stmts(
-                stmt.finalbody, clock_vars, time_modules, clock_funcs, path=path, func_name=func_name, errors=errors
+                stmt.finalbody,
+                clock_vars,
+                clock_cmp_vars,
+                time_modules,
+                clock_funcs,
+                path=path,
+                func_name=func_name,
+                errors=errors,
             )
         elif isinstance(stmt, ast.Expr):
-            _record_named_exprs(stmt.value, clock_vars, time_modules, clock_funcs)
+            _record_named_exprs(
+                stmt.value, clock_vars, clock_cmp_vars, time_modules, clock_funcs
+            )
 
 
 def check_python_multiline_timing_assertions(source: str, *, path: str) -> list[str]:
@@ -1061,6 +1325,7 @@ def check_python_multiline_timing_assertions(source: str, *, path: str) -> list[
             continue
         _walk_timing_stmts(
             func.body,
+            set(),
             set(),
             set(module_time_mods),
             set(module_clock_funcs),
@@ -1117,111 +1382,197 @@ def check_python_stubs(diff_text: str, *, path: str) -> list[str]:
     return errors
 
 
-def _strip_rust_line_comment(line: str) -> str:
-    """Strip a trailing ``//`` comment from a Rust line outside string literals."""
-    in_str = False
-    in_char = False
-    escaped = False
+class _RustLexState:
+    """Mutable cross-line lexer state for Rust comments and string literals."""
+
+    def __init__(self) -> None:
+        self.block_comment_depth = 0
+        self.in_str = False
+        self.raw_hashes: int | None = None
+        self.escaped = False
+
+    def is_normal(self) -> bool:
+        return (
+            self.block_comment_depth == 0
+            and not self.in_str
+            and self.raw_hashes is None
+        )
+
+    def copy(self) -> "_RustLexState":
+        dup = _RustLexState()
+        dup.block_comment_depth = self.block_comment_depth
+        dup.in_str = self.in_str
+        dup.raw_hashes = self.raw_hashes
+        dup.escaped = self.escaped
+        return dup
+
+
+def _rust_raw_string_start(line: str, idx: int) -> tuple[int, int] | None:
+    """Return ``(quote_idx, hash_count)`` if a Rust raw string starts at *idx*."""
+    prev_is_ident = idx > 0 and (line[idx - 1].isalnum() or line[idx - 1] == "_")
+    if prev_is_ident:
+        return None
+    length = len(line)
+    if line[idx] == "r":
+        prefix_end = idx + 1
+    elif line[idx] in ("b", "c") and idx + 1 < length and line[idx + 1] == "r":
+        prefix_end = idx + 2
+    else:
+        return None
+    h_idx = prefix_end
+    while h_idx < length and line[h_idx] == "#":
+        h_idx += 1
+    if h_idx < length and line[h_idx] == '"':
+        return h_idx, h_idx - prefix_end
+    return None
+
+
+def _rust_char_literal_end(line: str, idx: int) -> int | None:
+    """Return index right after a Rust char literal starting at *idx*, else ``None``.
+
+    Distinguishes char literals (``'{'``, ``'}'``, ``'\\''``, ``'\\x41'``,
+    ``'\\u{1234}'``) from lifetimes and loop labels (``'a``, ``'static``).
+    """
+    length = len(line)
+    if idx + 2 >= length or line[idx] != "'":
+        return None
+    if line[idx + 1] == "\\":
+        esc = line[idx + 2]
+        if esc == "u" and idx + 3 < length and line[idx + 3] == "{":
+            close_brace = line.find("}", idx + 4)
+            if close_brace != -1 and close_brace + 1 < length and line[close_brace + 1] == "'":
+                return close_brace + 2
+            return None
+        if esc == "x" and idx + 5 < length and line[idx + 5] == "'":
+            return idx + 6
+        if idx + 3 < length and line[idx + 3] == "'":
+            return idx + 4
+        return None
+    if line[idx + 1] != "'" and line[idx + 2] == "'":
+        return idx + 3
+    return None
+
+
+def _scan_rust_line(line: str, state: _RustLexState) -> tuple[str, str, str]:
+    """Scan a single Rust line updating *state*.
+
+    Returns ``(code_with_strings, code_tokens, comment_text)`` where:
+    - *code_with_strings* excludes ``//`` and ``/* ... */`` comments while
+      keeping string/raw-string/char literals intact.
+    - *code_tokens* excludes comments AND string/raw-string/char literal bodies
+      (safe for brace/semicolon/attribute scanning).
+    - *comment_text* contains the text inside ``//`` and ``/* ... */`` comments.
+    """
+    code_with_str: list[str] = []
+    code_tokens: list[str] = []
+    comments: list[str] = []
     idx = 0
     length = len(line)
     while idx < length:
         ch = line[idx]
-        if in_str:
-            if escaped:
-                escaped = False
+        nxt = line[idx + 1] if idx + 1 < length else ""
+        if state.block_comment_depth > 0:
+            if ch == "/" and nxt == "*":
+                state.block_comment_depth += 1
+                comments.append("/*")
+                idx += 2
+                continue
+            if ch == "*" and nxt == "/":
+                state.block_comment_depth -= 1
+                comments.append("*/")
+                code_with_str.append(" ")
+                code_tokens.append(" ")
+                idx += 2
+                continue
+            comments.append(ch)
+            idx += 1
+            continue
+        if state.raw_hashes is not None:
+            hashes = "#" * state.raw_hashes
+            if ch == '"' and line[idx + 1 : idx + 1 + state.raw_hashes] == hashes:
+                end_tok = line[idx : idx + 1 + state.raw_hashes]
+                code_with_str.append(end_tok)
+                code_tokens.append('""')
+                idx += 1 + state.raw_hashes
+                state.raw_hashes = None
+                continue
+            code_with_str.append(ch)
+            idx += 1
+            continue
+        if state.in_str:
+            code_with_str.append(ch)
+            if state.escaped:
+                state.escaped = False
             elif ch == "\\":
-                escaped = True
+                state.escaped = True
             elif ch == '"':
-                in_str = False
-        elif in_char:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == "'":
-                in_char = False
-        else:
-            if ch == "/" and idx + 1 < length and line[idx + 1] == "/":
-                return line[:idx]
-            if ch == '"':
-                in_str = True
-            elif ch == "'" and idx + 2 < length and (line[idx + 1] == "\\" or line[idx + 2] == "'"):
-                in_char = True
+                state.in_str = False
+                code_tokens.append('"')
+            idx += 1
+            continue
+        if ch == "/" and nxt == "/":
+            comments.append(line[idx:])
+            break
+        if ch == "/" and nxt == "*":
+            state.block_comment_depth += 1
+            comments.append("/*")
+            idx += 2
+            continue
+        raw_start = _rust_raw_string_start(line, idx)
+        if raw_start is not None:
+            quote_idx, h_count = raw_start
+            code_with_str.append(line[idx : quote_idx + 1])
+            state.raw_hashes = h_count
+            idx = quote_idx + 1
+            continue
+        if ch == '"':
+            state.in_str = True
+            code_with_str.append(ch)
+            code_tokens.append(ch)
+            idx += 1
+            continue
+        if ch == "'":
+            char_end = _rust_char_literal_end(line, idx)
+            if char_end is not None:
+                code_with_str.append(line[idx:char_end])
+                code_tokens.append("''")
+                idx = char_end
+                continue
+            code_with_str.append(ch)
+            code_tokens.append(ch)
+            idx += 1
+            continue
+        code_with_str.append(ch)
+        code_tokens.append(ch)
         idx += 1
-    return line
+    return "".join(code_with_str), "".join(code_tokens), "".join(comments)
+
+
+def _strip_rust_line_comment(line: str) -> str:
+    """Strip Rust comments from *line* outside string, raw-string, and char literals."""
+    code_with_str, _, _ = _scan_rust_line(line, _RustLexState())
+    return code_with_str
 
 
 def _rust_cfg_test_lines(source: str) -> set[int]:
     """Return 1-indexed line numbers lying inside inline ``#[cfg(test)]`` blocks."""
     test_lines: set[int] = set()
-    lines = source.splitlines()
+    state = _RustLexState()
     pending_cfg_test = False
-    in_block_comment = 0
     brace_depth = 0
     test_brace_depth: int | None = None
-    in_str = False
-    in_raw_hashes: int | None = None
-    escaped = False
 
-    for lineno, raw in enumerate(lines, start=1):
+    for lineno, raw in enumerate(source.splitlines(), start=1):
+        was_normal = state.is_normal()
         if test_brace_depth is not None:
             test_lines.add(lineno)
-        elif not in_str and in_raw_hashes is None and in_block_comment == 0:
-            code_preview = _strip_rust_line_comment(raw)
-            if re.search(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]", code_preview):
+        _, code_tokens, _ = _scan_rust_line(raw, state)
+        if test_brace_depth is None and was_normal:
+            if re.search(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]", code_tokens):
                 pending_cfg_test = True
                 test_lines.add(lineno)
 
-        idx = 0
-        length = len(raw)
-        while idx < length:
-            ch = raw[idx]
-            nxt = raw[idx + 1] if idx + 1 < length else ""
-            if in_block_comment > 0:
-                if ch == "/" and nxt == "*":
-                    in_block_comment += 1
-                    idx += 2
-                    continue
-                if ch == "*" and nxt == "/":
-                    in_block_comment -= 1
-                    idx += 2
-                    continue
-                idx += 1
-                continue
-            if in_raw_hashes is not None:
-                if ch == '"' and raw[idx + 1 : idx + 1 + in_raw_hashes] == "#" * in_raw_hashes:
-                    idx += 1 + in_raw_hashes
-                    in_raw_hashes = None
-                    continue
-                idx += 1
-                continue
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
-                idx += 1
-                continue
-            if ch == "/" and nxt == "/":
-                break
-            if ch == "/" and nxt == "*":
-                in_block_comment += 1
-                idx += 2
-                continue
-            if ch == "r" and nxt in ('"', "#"):
-                h_idx = idx + 1
-                while h_idx < length and raw[h_idx] == "#":
-                    h_idx += 1
-                if h_idx < length and raw[h_idx] == '"':
-                    in_raw_hashes = h_idx - (idx + 1)
-                    idx = h_idx + 1
-                    continue
-            if ch == '"':
-                in_str = True
-                idx += 1
-                continue
+        for ch in code_tokens:
             if ch == "{":
                 brace_depth += 1
                 if pending_cfg_test and test_brace_depth is None:
@@ -1235,8 +1586,78 @@ def _rust_cfg_test_lines(source: str) -> set[int]:
             elif ch == ";" and pending_cfg_test and test_brace_depth is None:
                 pending_cfg_test = False
                 test_lines.add(lineno)
-            idx += 1
     return test_lines
+
+
+def _has_substantive_inline_rust_test(diff_text: str, source: str | None) -> bool:
+    """True when *diff_text* adds an actual ``#[test]`` fn containing an assertion."""
+    added_map = {lineno: line for lineno, line in added_lines_with_lineno(diff_text)}
+    if not added_map:
+        return False
+    if source is None:
+        state = _RustLexState()
+        added_code_lines = [_scan_rust_line(line, state)[1] for line in added_map.values()]
+        joined_code = "\n".join(added_code_lines)
+        return bool(
+            _RUST_TEST_ATTR_RE.search(joined_code)
+            and re.search(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", joined_code)
+            and _RUST_ASSERT_MACRO_RE.search(joined_code)
+        )
+    state = _RustLexState()
+    token_lines: list[str] = []
+    for raw in source.splitlines():
+        _, code_tokens, _ = _scan_rust_line(raw, state)
+        token_lines.append(code_tokens)
+
+    idx = 0
+    total = len(token_lines)
+    while idx < total:
+        if not _RUST_TEST_ATTR_RE.search(token_lines[idx]):
+            idx += 1
+            continue
+        attr_lineno = idx + 1
+        fn_start = idx
+        brace_depth = 0
+        saw_open = False
+        saw_fn = False
+        end_idx = idx
+        has_should_panic = bool(re.search(r"#\[\s*should_panic\b", token_lines[idx]))
+        while end_idx < total:
+            tline = token_lines[end_idx]
+            if re.search(r"#\[\s*should_panic\b", tline):
+                has_should_panic = True
+            if re.search(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", tline):
+                saw_fn = True
+            for ch in tline:
+                if ch == "{":
+                    brace_depth += 1
+                    saw_open = True
+                elif ch == "}" and saw_open:
+                    brace_depth -= 1
+                    if brace_depth == 0:
+                        break
+            if saw_open and brace_depth == 0:
+                break
+            if not saw_open and saw_fn and ";" in tline:
+                break
+            end_idx += 1
+        end_lineno = min(end_idx + 1, total)
+        if saw_fn and saw_open:
+            span_lines = range(attr_lineno, end_lineno + 1)
+            fn_header_added = any(
+                ln in added_map
+                and (
+                    _RUST_TEST_ATTR_RE.search(token_lines[ln - 1])
+                    or re.search(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", token_lines[ln - 1])
+                )
+                for ln in span_lines
+            )
+            if fn_header_added:
+                body_text = "\n".join(token_lines[fn_start : end_lineno])
+                if has_should_panic or _RUST_ASSERT_MACRO_RE.search(body_text):
+                    return True
+        idx = max(idx + 1, end_idx + 1)
+    return False
 
 
 def check_rust_diff(
@@ -1249,16 +1670,29 @@ def check_rust_diff(
     """Enforce Rust parity rules on added lines, ignoring comments and inline ``#[cfg(test)]``."""
     errors: list[str] = []
     cfg_test_lines = _rust_cfg_test_lines(source) if (is_prod and source is not None) else set()
+    entry_state_by_lineno: dict[int, _RustLexState] = {}
+    if source is not None:
+        file_state = _RustLexState()
+        for src_lineno, src_line in enumerate(source.splitlines(), start=1):
+            entry_state_by_lineno[src_lineno] = file_state.copy()
+            _scan_rust_line(src_line, file_state)
     for lineno, line in added_lines_with_lineno(diff_text):
-        code_line = _strip_rust_line_comment(line)
+        start_state = (
+            entry_state_by_lineno[lineno].copy()
+            if lineno in entry_state_by_lineno
+            else _RustLexState()
+        )
+        code_line, _, comment_text = _scan_rust_line(line, start_state)
         if RUST_TEST_SKIP_RE.search(code_line):
             errors.append(f"Rust #[ignore] marker added in {path}: {line.strip()}")
         if not is_benchmark_test_path(path) and matches_rust_timing_assertion(code_line):
             errors.append(f"Rust wall-clock assertion added in {path}: {line.strip()}")
         if is_prod and lineno not in cfg_test_lines:
+            if _RUST_STUB_COMMENT_RE.search(comment_text):
+                errors.append(f"Rust TODO/FIXME/HACK/XXX added in {path}: {line.strip()}")
+                continue
             for pattern, label in RUST_PROD_BANNED_PATTERNS:
-                target = line if pattern.startswith("//") else code_line
-                if re.search(pattern, target):
+                if re.search(pattern, code_line):
                     errors.append(f"{label} in {path}: {line.strip()}")
                     break
     return errors
@@ -1343,22 +1777,9 @@ def _is_swallowed_except(handler: ast.ExceptHandler) -> bool:
     # Bare except:, except Exception:, or except (Exception, ...): with trivial no-op body.
     if not _is_broad_except_type(handler.type) or not handler.body:
         return False
-    if len(handler.body) == 1:
-        stmt = handler.body[0]
-        if isinstance(stmt, (ast.Pass, ast.Continue)):
-            return True
-        if isinstance(stmt, ast.Return) and (
-            stmt.value is None or isinstance(stmt.value, ast.Constant)
-        ):
-            return True
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
-            return True
-        return False
     if isinstance(handler.body[-1], ast.Pass):
         return True
-    return all(_is_noop_except_stmt(s, handler.name) for s in handler.body) and isinstance(
-        handler.body[-1], (ast.Pass, ast.Continue, ast.Return)
-    )
+    return all(_is_noop_except_stmt(s, handler.name) for s in handler.body)
 
 
 def check_test_file_ast(source: str, *, path: str) -> list[str]:
@@ -1664,6 +2085,17 @@ def validate_pr_body(
     return errors
 
 
+def _read_head_text(head: str, rel_path: str) -> str | None:
+    """Read *rel_path* from the working tree when *head* is ``HEAD``, else ``git show``."""
+    if head == "HEAD":
+        file_path = ROOT / rel_path
+        return file_path.read_text(encoding="utf-8") if file_path.is_file() else None
+    proc = _git("show", f"{head}:{rel_path}", check=False)
+    if proc.returncode == 0:
+        return proc.stdout
+    return None
+
+
 def _diff(base: str, head: str, paths: list[str]) -> str:
     return _git("diff", "--unified=0", base, head, "--", *paths).stdout
 
@@ -1759,9 +2191,14 @@ def main(argv: list[str] | None = None) -> int:
                                 f"wall-clock assertion added in {path}: {line.strip()}"
                             )
                 errors.extend(check_python_suppressions(path_diff, path=path))
-                test_file = ROOT / path
-                if test_file.is_file():
-                    source = test_file.read_text(encoding="utf-8")
+                source = _read_head_text(head, path)
+                if source is not None:
+                    added_linenos = {ln for ln, _ in added_lines_with_lineno(path_diff)}
+                    errors.extend(
+                        check_python_warnings_filters(
+                            source, path=path, added_linenos=added_linenos
+                        )
+                    )
                     errors.extend(check_test_file_ast(source, path=path))
                     if not is_benchmark_test_path(path):
                         errors.extend(
@@ -1771,11 +2208,18 @@ def main(argv: list[str] | None = None) -> int:
                 path_diff = _diff(base, head, [path])
                 errors.extend(check_python_suppressions(path_diff, path=path))
                 errors.extend(check_python_stubs(path_diff, path=path))
+                source = _read_head_text(head, path)
+                if source is not None:
+                    added_linenos = {ln for ln, _ in added_lines_with_lineno(path_diff)}
+                    errors.extend(
+                        check_python_warnings_filters(
+                            source, path=path, added_linenos=added_linenos
+                        )
+                    )
             elif path.startswith("crates/") and path.endswith(".rs"):
                 path_diff = _diff(base, head, [path])
                 is_prod_rs = "/src/" in path.replace("\\", "/")
-                rs_file = ROOT / path
-                rs_source = rs_file.read_text(encoding="utf-8") if rs_file.is_file() else None
+                rs_source = _read_head_text(head, path)
                 errors.extend(
                     check_rust_diff(path_diff, path=path, is_prod=is_prod_rs, source=rs_source)
                 )
@@ -1803,11 +2247,9 @@ def main(argv: list[str] | None = None) -> int:
             added_text = "\n".join(added_lines(wording_diff))
             errors.extend(check_banned_wording(added_text, context="diff"))
         if "scripts/policy_check.py" in changed:
-            pc_file = ROOT / "scripts/policy_check.py"
-            if pc_file.is_file():
-                stripped_lines = _strip_policy_regex_literals(
-                    pc_file.read_text(encoding="utf-8")
-                ).splitlines()
+            pc_text = _read_head_text(head, "scripts/policy_check.py")
+            if pc_text is not None:
+                stripped_lines = _strip_policy_regex_literals(pc_text).splitlines()
                 pc_added = [
                     stripped_lines[lineno - 1]
                     if 1 <= lineno <= len(stripped_lines)
@@ -1925,12 +2367,9 @@ def main(argv: list[str] | None = None) -> int:
                 for path in changed
             )
             inline_rust_tests = any(
-                any(
-                    re.search(
-                        r"#\[\s*(?:test|cfg\s*\(\s*test\s*\))\s*\]",
-                        _strip_rust_line_comment(line),
-                    )
-                    for line in added_lines(_diff(base, head, [path]))
+                _has_substantive_inline_rust_test(
+                    _diff(base, head, [path]),
+                    _read_head_text(head, path),
                 )
                 for path in executable_rust
             )

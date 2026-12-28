@@ -1127,3 +1127,181 @@ def test_u4r2_f007_f010_policy_bypasses_and_false_positives(monkeypatch, tmp_pat
     )
 
 
+def test_u4r3_f001_f002_rust_lexer_char_lifetime_and_raw_strings() -> None:
+    # U4R3-F-001: char literals '{', '}', '\'', '\\', '\x7b', '\u{007b}' and lifetimes inside #[cfg(test)]
+    # must never corrupt brace depth or disable production checks for the rest of the file.
+    unw = ".un" + "wrap()"
+    rs_src = "\n".join(
+        [
+            "#[cfg(test)]",
+            "mod tests {",
+            "    #[test]",
+            "    fn chars_and_lifetimes<'a, 'b>() {",
+            "        let _a = '{';",
+            "        let _b = '}';",
+            "        let _c = '\\'';",
+            "        let _d = '\\\\';",
+            "        let _e = '\\x7b';",
+            "        let _f = '\\u{007b}';",
+            "        let _g: &'a str = \"{\";",
+            "        let _h = b'{';",
+            "    }",
+            "}",
+            "fn prod(opt: Option<i32>) -> i32 {",
+            "    opt" + unw,
+            "}",
+        ]
+    )
+    cfg_lines = policy._rust_cfg_test_lines(rs_src)
+    assert 1 in cfg_lines and 14 in cfg_lines
+    assert 15 not in cfg_lines and 16 not in cfg_lines
+    prod_diff = "@@ -15,0 +16,1 @@\n+    opt" + unw + "\n"
+    assert len(policy.check_rust_diff(prod_diff, path="crates/x/src/lib.rs", is_prod=True, source=rs_src)) == 1
+
+    # U4R3-F-002: raw strings r"...", r#"..."#, br#"..."# containing // must never hide trailing banned tokens.
+    raw_uns = 'let s = r#"a" // b"#; ' + "un" + "safe { foo() }"
+    braw_uns = 'let s = br#"a" // b"#; ' + "un" + "safe { foo() }"
+    plain_raw = 'let s = r"a // b"; ' + "opt" + unw
+    assert "un" + "safe" in policy._strip_rust_line_comment(raw_uns)
+    assert "un" + "safe" in policy._strip_rust_line_comment(braw_uns)
+    assert "opt" + unw in policy._strip_rust_line_comment(plain_raw)
+    assert len(policy.check_rust_diff("+" + raw_uns + "\n", path="crates/x/src/lib.rs", is_prod=True)) == 1
+    assert len(policy.check_rust_diff("+" + braw_uns + "\n", path="crates/x/src/lib.rs", is_prod=True)) == 1
+    assert len(policy.check_rust_diff("+" + plain_raw + "\n", path="crates/x/src/lib.rs", is_prod=True)) == 1
+
+
+def test_u4r3_f004_noqa_anchor_and_multiline_warnings_ast() -> None:
+    # Anchored noqa directive rejects trailing commas and garbage while accepting clean rule lists and trailing comment.
+    noqa = "# no" + "qa"
+    assert policy.check_python_suppressions("+x = 1  " + noqa + ": E501\n", path="a.py") == []
+    assert policy.check_python_suppressions("+x = 1  " + noqa + ": E501, F401\n", path="a.py") == []
+    assert policy.check_python_suppressions("+x = 1  " + noqa + ": E501  # valid reason\n", path="a.py") == []
+    assert len(policy.check_python_suppressions("+x = 1  " + noqa + ": E501,\n", path="a.py")) == 1
+    assert len(policy.check_python_suppressions("+x = 1  " + noqa + ": E501, garbage\n", path="a.py")) == 1
+    assert len(policy.check_python_suppressions("+x = 1  " + noqa + ": E501 garbage\n", path="a.py")) == 1
+
+    # Full-file AST catches multi-line, aliased, and direct-import warnings filter calls.
+    ign = '"' + "ignore" + '"'
+    mod_src = (
+        "import warnings as w\n"
+        "def f():\n"
+        "    w." + "filterwarnings(\n"
+        f"        {ign},\n"
+        "    )\n"
+    )
+    from_src = (
+        "from warnings import simplefilter as sf\n"
+        "def g():\n"
+        f"    sf(\n        action={ign},\n    )\n"
+    )
+    safe_src = (
+        "import warnings as w\n"
+        "def h():\n"
+        "    w." + 'filterwarnings(\n        "default",\n    )\n'
+    )
+    assert len(policy.check_python_warnings_filters(mod_src, path="a.py")) == 1
+    assert len(policy.check_python_warnings_filters(mod_src, path="a.py", added_linenos={4})) == 1
+    assert policy.check_python_warnings_filters(mod_src, path="a.py", added_linenos={1}) == []
+    assert len(policy.check_python_warnings_filters(from_src, path="a.py")) == 1
+    assert policy.check_python_warnings_filters(safe_src, path="a.py") == []
+
+
+def test_u4r3_f005_swallowed_except_uniform_noop_check() -> None:
+    single_underscore = (
+        "def test_u():\n"
+        "    try:\n"
+        "        x = 1\n"
+        "    except Exception:\n"
+        "        _ = 1\n"
+        "    assert x == 1\n"
+    )
+    multi_assign_only = (
+        "def test_m():\n"
+        "    try:\n"
+        "        x = 1\n"
+        "    except Exception as e:\n"
+        "        _ = e\n"
+        "        _ = 0\n"
+        "    assert x == 1\n"
+    )
+    real_handler = (
+        "def test_r():\n"
+        "    errs = []\n"
+        "    try:\n"
+        "        x = 1\n"
+        "    except Exception as e:\n"
+        "        errs.append(e)\n"
+        "    assert errs == [] and x == 1\n"
+    )
+    assert any("swallowed" in e for e in policy.check_test_file_ast(single_underscore, path="tests/t.py"))
+    assert any("swallowed" in e for e in policy.check_test_file_ast(multi_assign_only, path="tests/t.py"))
+    assert policy.check_test_file_ast(real_handler, path="tests/t.py") == []
+
+
+def test_u4r3_f006_block_comment_stubs_clock_cmp_bool_and_inline_rust_tests() -> None:
+    # 1. TODO/FIXME/HACK/XXX inside /* ... */ block comments in Rust prod files are rejected.
+    mk_todo = "TO" + "DO"
+    mk_fix = "FIX" + "ME"
+    single_blk = f"+/* {mk_todo}: fix later */\n"
+    multi_blk_src = f"fn f() {{\n    /*\n     * {mk_fix}: broken\n     */\n}}\n"
+    multi_blk_diff = f"@@ -2,0 +3,1 @@\n+     * {mk_fix}: broken\n"
+    str_lit_ok = f'+let s = "{mk_todo}: literal";\n'
+    assert len(policy.check_rust_diff(single_blk, path="crates/x/src/lib.rs", is_prod=True)) == 1
+    assert len(policy.check_rust_diff(multi_blk_diff, path="crates/x/src/lib.rs", is_prod=True, source=multi_blk_src)) == 1
+    assert policy.check_rust_diff(str_lit_ok, path="crates/x/src/lib.rs", is_prod=True) == []
+
+    # 2. Propagated comparison booleans over clock_vars are flagged (ok = elapsed < 1.0; assert ok).
+    clk_bool_src = (
+        "import time\n"
+        "def test_bool_cmp():\n"
+        "    t0 = time." + "perf_counter()\n"
+        "    elapsed = time." + "perf_counter() - t0\n"
+        "    ok = elapsed < 1.0\n"
+        "    assert ok\n"
+    )
+    clk_bool_alias = (
+        "import time\n"
+        "def test_bool_alias():\n"
+        "    elapsed = time." + "monotonic()\n"
+        "    flag = elapsed <= 5.0\n"
+        "    copy_flag = flag\n"
+        "    assert copy_flag\n"
+    )
+    clk_non_cmp_ok = (
+        "import time\n"
+        "def test_non_cmp():\n"
+        "    elapsed = time." + "perf_counter()\n"
+        "    assert elapsed == 0 or True\n"
+    )
+    assert any("multi-line" in e for e in policy.check_python_multiline_timing_assertions(clk_bool_src, path="tests/t.py"))
+    assert any("multi-line" in e for e in policy.check_python_multiline_timing_assertions(clk_bool_alias, path="tests/t.py"))
+    assert policy.check_python_multiline_timing_assertions(clk_non_cmp_ok, path="tests/t.py") == []
+
+    # 3. Empty #[cfg(test)] mod empty {} does NOT satisfy inline_rust_tests; real #[test] with assert! does.
+    empty_mod_src = "#[cfg(test)]\nmod empty {}\n"
+    empty_mod_diff = "@@ -0,0 +1,2 @@\n+#[cfg(test)]\n+mod empty {}\n"
+    no_assert_src = "#[cfg(test)]\nmod t {\n    #[test]\n    fn f() { let _ = 1; }\n}\n"
+    no_assert_diff = "@@ -2,0 +3,2 @@\n+    #[test]\n+    fn f() { let _ = 1; }\n"
+    real_test_src = "#[cfg(test)]\nmod t {\n    #[test]\n    fn f() {\n        assert_eq!(1 + 1, 2);\n    }\n}\n"
+    real_test_diff = "@@ -2,0 +3,4 @@\n+    #[test]\n+    fn f() {\n+        assert_eq!(1 + 1, 2);\n+    }\n"
+    assert not policy._has_substantive_inline_rust_test(empty_mod_diff, empty_mod_src)
+    assert not policy._has_substantive_inline_rust_test(no_assert_diff, no_assert_src)
+    assert policy._has_substantive_inline_rust_test(real_test_diff, real_test_src)
+
+
+def test_u4r3_f007_read_head_text_uses_git_show_for_non_head_ref(monkeypatch) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def _fake_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        seen.append(args)
+        if args == ("show", "deadbeef:scripts/policy_check.py"):
+            return _completed(0, "# from git show\n")
+        return _completed(1, "")
+
+    monkeypatch.setattr(policy, "_git", _fake_git)
+    assert policy._read_head_text("deadbeef", "scripts/policy_check.py") == "# from git show\n"
+    assert policy._read_head_text("deadbeef", "missing.py") is None
+    assert ("show", "deadbeef:scripts/policy_check.py") in seen
+    assert ("show", "deadbeef:missing.py") in seen
+
+

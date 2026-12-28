@@ -3,10 +3,14 @@
 
 """Symbolic lazy weight algebra and on-demand recipe evaluator (MKT-1801).
 
-During e-graph saturation, passes that synthesize new weights (horizontal
-concatenation, affine norm folding, SVD/block-diagonal factorization, reshaping)
-emit symbolic weight e-nodes instead of eagerly allocating tensors. This
-module provides:
+During e-graph saturation, passes that synthesize new weights emit symbolic
+weight e-nodes instead of eagerly allocating tensors. All 20 operators in
+``SYMBOLIC_WEIGHT_OPS`` (mirroring ``crates/markat-egraph/src/lazy_weights.rs``)
+are: ``w_ref``, ``w_cat``, ``w_scale``, ``w_bias_shift``, ``w_fold_bn``,
+``w_svd_u``, ``w_svd_v``, ``w_block_diag``, ``w_reshape``, ``w_transpose``,
+``w_matmul``, ``w_add``, ``w_sub``, ``w_mul``, ``w_div``, ``w_neg``,
+``w_cast_fp16``, ``w_cast_bf16``, ``w_quant_int8``, and ``w_quant_int8_scale``.
+This module provides:
 
 1. ``SYMBOLIC_WEIGHT_OPS`` and :func:`propagate_weight_meta` — exact Python
    mirror of ``crates/markat-egraph/src/lazy_weights.rs`` for ``shape``,
@@ -231,22 +235,29 @@ def _propagate_w_fold_bn(
         )
         return
     w_meta = child_metas[0]
-    if w_meta is None:
-        return
-    out.dtype = w_meta.dtype
-    if w_meta.shape is None:
+    if w_meta is not None:
+        out.dtype = w_meta.dtype
+    if len(node.attrs) > 1:
+        if not _is_concrete_int(node.attrs[1]):
+            _set_conflict(
+                out, "shape conflict: w_fold_bn channel_axis must be an integer"
+            )
+            return
+        raw_axis = int(node.attrs[1])
+    else:
+        raw_axis = 0
+    if w_meta is None or w_meta.shape is None:
         return
     if len(w_meta.shape) == 0:
         _set_conflict(out, "shape conflict: w_fold_bn weight must be at least 1D")
         return
-    raw_axis = (
-        int(node.attrs[1])
-        if len(node.attrs) > 1 and _is_concrete_int(node.attrs[1])
-        else 0
-    )
-    channel_axis = raw_axis + len(w_meta.shape) if raw_axis < 0 else raw_axis
-    if channel_axis < 0 or channel_axis >= len(w_meta.shape):
-        _set_conflict(out, "shape conflict: w_fold_bn channel_axis out of range")
+    ndim = len(w_meta.shape)
+    channel_axis = raw_axis + ndim if raw_axis < 0 else raw_axis
+    if channel_axis < 0 or channel_axis >= ndim:
+        _set_conflict(
+            out,
+            f"shape conflict: w_fold_bn channel_axis {raw_axis} out of range for {ndim}D tensor",
+        )
         return
     out.shape = tuple(w_meta.shape)
     out_c = w_meta.shape[channel_axis]
@@ -587,6 +598,13 @@ def _propagate_w_quant_int8(
         return
     is_scale = node.op == "w_quant_int8_scale"
     out.dtype = "torch.float32" if is_scale else "torch.int8"
+    if node.attrs:
+        if not _is_concrete_int(node.attrs[0]):
+            _set_conflict(out, f"shape conflict: {node.op} axis must be an integer")
+            return
+        raw_axis = int(node.attrs[0])
+    else:
+        raw_axis = 0
     w_meta = child_metas[0]
     if w_meta is None or w_meta.shape is None:
         return
@@ -595,11 +613,6 @@ def _propagate_w_quant_int8(
     if ndim == 0:
         _set_conflict(out, f"shape conflict: {node.op} weight must be at least 1D")
         return
-    raw_axis = (
-        int(node.attrs[0])
-        if node.attrs and _is_concrete_int(node.attrs[0])
-        else 0
-    )
     norm_axis = raw_axis + ndim if raw_axis < 0 else raw_axis
     if norm_axis < 0 or norm_axis >= ndim:
         _set_conflict(
@@ -781,11 +794,12 @@ class WeightRecipeEvaluator:
             gamma = eval_child(node.args[1]).to(dtype=torch.float32, device=w.device)
             var = eval_child(node.args[2]).to(dtype=torch.float32, device=w.device)
             eps = float(node.attrs[0]) if node.attrs else 1e-5
-            raw_axis = (
-                int(node.attrs[1])
-                if len(node.attrs) > 1 and _is_concrete_int(node.attrs[1])
-                else 0
-            )
+            if len(node.attrs) > 1:
+                if not _is_concrete_int(node.attrs[1]):
+                    raise ValueError("w_fold_bn channel_axis must be an integer")
+                raw_axis = int(node.attrs[1])
+            else:
+                raw_axis = 0
             channel_axis = raw_axis + w.ndim if raw_axis < 0 else raw_axis
             if channel_axis < 0 or channel_axis >= w.ndim:
                 raise ValueError(
@@ -851,7 +865,12 @@ class WeightRecipeEvaluator:
             )
 
             w = eval_child(node.args[0])
-            axis = int(node.attrs[0]) if len(node.attrs) > 0 and _is_concrete_int(node.attrs[0]) else 0
+            if len(node.attrs) > 0:
+                if not _is_concrete_int(node.attrs[0]):
+                    raise ValueError(f"{op} axis must be an integer")
+                axis = int(node.attrs[0])
+            else:
+                axis = 0
             qdq_safe = bool(node.attrs[1]) if len(node.attrs) > 1 else True
             w_moved = w.movedim(axis, 0).contiguous() if axis != 0 else w
             amax = (
@@ -947,7 +966,12 @@ class WeightRecipeEvaluator:
         )
 
         local_memo: dict[int, torch.Tensor] = {}
-        cache_key = ("eg", cache_token, sel_key, root)
+        tok_key: tuple[str, Hashable] | None = (
+            (type(cache_token).__qualname__, cache_token)
+            if use_persistent_cache and cache_token is not None
+            else None
+        )
+        cache_key = ("eg", tok_key, sel_key, root)
         if use_persistent_cache and cache_key in self._cache:
             return self._cache[cache_key]
 
@@ -957,7 +981,7 @@ class WeightRecipeEvaluator:
             c_root = egraph.find(class_id)
             if c_root in local_memo:
                 return local_memo[c_root]
-            c_key = ("eg", cache_token, sel_key, c_root)
+            c_key = ("eg", tok_key, sel_key, c_root)
             if use_persistent_cache and c_key in self._cache:
                 return self._cache[c_key]
             if c_root in visiting:

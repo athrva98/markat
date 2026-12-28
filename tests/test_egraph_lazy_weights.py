@@ -602,3 +602,115 @@ def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
         assert rs_meta.is_const == py_meta.is_const, f"is_const mismatch for {node.op}: {rs_meta.is_const} vs {py_meta.is_const}"
     assert seen_ops == SYMBOLIC_WEIGHT_OPS
 
+
+def test_negative_and_non_int_axis_attrs_parity_and_eval_errors() -> None:
+    w_nhwc = _w_meta((4, 3, 2, 16), "torch.float32", 0.0)
+    g16 = _w_meta((16,), "torch.float32", 0.0)
+    v16 = _w_meta((16,), "torch.float32", 0.0)
+
+    # Negative axis valid and out-of-range for w_fold_bn
+    py_neg_ok = propagate_weight_meta(
+        ENode("w_fold_bn", (0, 1, 2), (1e-5, -1)),
+        [w_nhwc, g16, v16],
+    )
+    assert py_neg_ok.conflict is None and py_neg_ok.shape == (4, 3, 2, 16)
+    py_neg_oob = propagate_weight_meta(
+        ENode("w_fold_bn", (0, 1, 2), (1e-5, -5)),
+        [w_nhwc, g16, v16],
+    )
+    assert py_neg_oob.conflict is not None and "out of range" in py_neg_oob.conflict
+
+    # Non-int explicit axis attrs rejected in propagate_weight_meta and evaluate_node
+    ev = WeightRecipeEvaluator(
+        {
+            "w": torch.randn(4, 3, 2, 16),
+            "g": torch.ones(16),
+            "v": torch.ones(16),
+        }
+    )
+    base_nodes = {
+        0: ENode("w_ref", (), ("w",)),
+        1: ENode("w_ref", (), ("g",)),
+        2: ENode("w_ref", (), ("v",)),
+    }
+
+    def eval_id(cid: int) -> torch.Tensor:
+        return ev.evaluate_node(base_nodes[cid], eval_id)
+
+    bad_axes: list[object] = ["bad", 1.5, True]
+    for bad in bad_axes:
+        bn_bad = ENode("w_fold_bn", (0, 1, 2), (1e-5, bad))
+        py_bn_bad = propagate_weight_meta(bn_bad, [w_nhwc, g16, v16])
+        assert py_bn_bad.conflict is not None
+        assert py_bn_bad.conflict.startswith("shape conflict:")
+        with pytest.raises(ValueError, match="integer"):
+            ev.evaluate_node(bn_bad, eval_id)
+
+        for op in ("w_quant_int8", "w_quant_int8_scale"):
+            q_bad = ENode(op, (0,), (bad,))
+            py_q_bad = propagate_weight_meta(q_bad, [w_nhwc])
+            assert py_q_bad.conflict is not None
+            assert py_q_bad.conflict.startswith("shape conflict:")
+            with pytest.raises(ValueError, match="integer"):
+                ev.evaluate_node(q_bad, eval_id)
+
+    # Cross-language parity with Rust e-graph engine.
+    # Note: Rust lazy_weights.rs rejects Attr::Str, Attr::Float, and Attr::Other("True")
+    # directly (covered in Rust unit tests). The PyO3 bridge attr_from_python in
+    # crates/markat-egraph/src/lib.rs currently extracts PyBool via extract::<i64>(),
+    # so Python bool is checked directly on the Python path above and via Attr::Other in Rust.
+    if not rust_extension_available():
+        return
+    eg = make_egraph()
+    cw = eg.add(ENode("w_ref", (), ("w",)), w_nhwc)
+    cg = eg.add(ENode("w_ref", (), ("g",)), g16)
+    cv = eg.add(ENode("w_ref", (), ("v",)), v16)
+    parity_cases: list[tuple[ENode, list[ClassMeta]]] = [
+        (ENode("w_fold_bn", (cw, cg, cv), (1e-5, -1)), [w_nhwc, g16, v16]),
+        (ENode("w_fold_bn", (cw, cg, cv), (1e-5, -5)), [w_nhwc, g16, v16]),
+    ]
+    for bad in ("bad", 1.5):
+        parity_cases.append((ENode("w_fold_bn", (cw, cg, cv), (1e-5, bad)), [w_nhwc, g16, v16]))
+        parity_cases.append((ENode("w_quant_int8", (cw,), (bad,)), [w_nhwc]))
+        parity_cases.append((ENode("w_quant_int8_scale", (cw,), (bad,)), [w_nhwc]))
+    expected: list[tuple[ENode, int, ClassMeta]] = []
+    for node, cmetas in parity_cases:
+        py_m = propagate_weight_meta(node, cmetas)
+        cid = eg.add(node)
+        expected.append((node, cid, py_m))
+    eg.rebuild()
+    for node, cid, py_m in expected:
+        rs_m = eg.classes[eg.find(cid)].meta
+        assert rs_m.shape == py_m.shape, f"shape mismatch for {node}: {rs_m.shape} vs {py_m.shape}"
+        assert rs_m.conflict == py_m.conflict, f"conflict mismatch for {node}: {rs_m.conflict} vs {py_m.conflict}"
+
+
+def test_evaluate_egraph_cache_token_distinguishes_int_and_bool() -> None:
+    class _StubClass:
+        def __init__(self, nodes: list[ENode]) -> None:
+            self.nodes = nodes
+
+    class _StubEGraph:
+        def __init__(self) -> None:
+            self.classes: dict[int, _StubClass] = {}
+
+        def find(self, cid: int) -> int:
+            return cid
+
+    t1 = torch.tensor([1.0, 2.0])
+    t2 = torch.tensor([3.0, 4.0])
+    ev = WeightRecipeEvaluator({"w": t1})
+    stub_eg = _StubEGraph()
+    node = ENode("w_ref", (), ("w",))
+    stub_eg.classes[0] = _StubClass([node])
+    sel = {0: node}
+
+    out_int = ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token=1)
+    assert torch.equal(out_int, t1)
+    # Swap underlying weight while using cache_token=True (same equality hash as 1 in Python dicts).
+    ev._base_weights["w"] = t2
+    out_bool = ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token=True)
+    assert torch.equal(out_bool, t2)
+    assert out_int is not out_bool
+    assert torch.equal(ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token=1), t1)
+

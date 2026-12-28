@@ -11,7 +11,7 @@ schema: markat-registry-manifest/v1
 #   min_sqnr_db       strict executed-output SQNR floor (dB) vs FP32 reference
 #   min_cosine        strict executed-output cosine similarity floor vs FP32 reference
 #   required_backends subset of [cuda, trt, openvino, cpu, tpu]
-#   colab_gpu         Google Colab GPU tier for remote execution (T4, L4, or A100)
+#   colab_gpu         Google Colab GPU tier for remote execution (T4, L4, G4, A100, or H100)
 #   notes             exact checkpoint/submodule/runtime physics notes
 
 models:
@@ -907,25 +907,25 @@ excluded_known_blockers:
     repo: ZikangZhou/QCNet
     domain: av_prediction
     blocker_type: export_fail
-    reason: "torch.stack(act_0) site-boundary metadata gap (list of tensors missing element specs)"
+    reason: "Tracked #779 (no dedicated open sub-issue): torch.stack(act_0) site-boundary metadata gap (list of tensors missing element specs)"
 
   - key: sparsedrive_heads
     repo: hous-lab/sparsedrive-trt-edge
     domain: av_planning
     blocker_type: custom_op
-    reason: "Requires TensorRT plugin custom_op:DeformableAggregationPlugin (sparsedrive_head/map/motion_plan_sim.onnx)"
+    reason: "Tracked #779 (no dedicated open sub-issue): requires TensorRT plugin custom_op:DeformableAggregationPlugin (sparsedrive_head/map/motion_plan_sim.onnx)"
 
   - key: uniad_stage1
     repo: PeterBaker/uniad-trt-model
     domain: av_perception
     blocker_type: custom_op
-    reason: "Requires mmcv:ModulatedDeformConv2d / mmcv:MultiScaleDeformableAttention (stage1.onnx)"
+    reason: "Tracked #779 (no dedicated open sub-issue): requires mmcv:ModulatedDeformConv2d / mmcv:MultiScaleDeformableAttention (stage1.onnx)"
 
   - key: diffusion_planner_decoder
     repo: AutowareFoundation/diffusion_planner
     domain: av_planning
     blocker_type: input_shape
-    reason: "Dummy zero/ones sampled_trajectories shape mismatch inside /dit/Reshape_1 and /model/decoder/Reshape_2 (diffusion_planner_decoder.onnx / diffusion_planner.onnx)"
+    reason: "Tracked #779 (no dedicated open sub-issue): dummy zero/ones sampled_trajectories shape mismatch inside /dit/Reshape_1 and /model/decoder/Reshape_2 (diffusion_planner_decoder.onnx / diffusion_planner.onnx)"
 
   - key: fastvit_sa12
     repo: timm/fastvit_sa12.apple_in1k

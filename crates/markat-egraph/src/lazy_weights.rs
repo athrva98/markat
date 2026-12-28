@@ -275,10 +275,25 @@ fn propagate_w_fold_bn(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &m
         );
         return;
     }
+    if let Some(w_meta) = child_metas[0] {
+        out.dtype = w_meta.dtype.clone();
+    }
+    let raw_axis = match node.attrs.get(1) {
+        Some(attr) => match attr.as_int() {
+            Some(v) => v,
+            None => {
+                set_conflict(
+                    out,
+                    "shape conflict: w_fold_bn channel_axis must be an integer".to_string(),
+                );
+                return;
+            }
+        },
+        None => 0,
+    };
     let Some(w_meta) = child_metas[0] else {
         return;
     };
-    out.dtype = w_meta.dtype.clone();
     let Some(ref w_shape) = w_meta.shape else {
         return;
     };
@@ -289,14 +304,22 @@ fn propagate_w_fold_bn(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &m
         );
         return;
     }
-    let channel_axis = node.attrs.get(1).and_then(|a| a.as_int()).unwrap_or(0) as usize;
-    if channel_axis >= w_shape.len() {
+    let ndim = w_shape.len() as i64;
+    let norm_axis = if raw_axis < 0 {
+        raw_axis + ndim
+    } else {
+        raw_axis
+    };
+    if norm_axis < 0 || norm_axis >= ndim {
         set_conflict(
             out,
-            "shape conflict: w_fold_bn channel_axis out of range".to_string(),
+            format!(
+                "shape conflict: w_fold_bn channel_axis {raw_axis} out of range for {ndim}D tensor"
+            ),
         );
         return;
     }
+    let channel_axis = norm_axis as usize;
     out.shape = Some(w_shape.clone());
     let out_c = &w_shape[channel_axis];
     for (name, param_meta) in [("gamma", child_metas[1]), ("var", child_metas[2])] {
@@ -777,6 +800,19 @@ fn propagate_w_quant_int8(node: &ENode, child_metas: &[Option<&ClassMeta>], out:
     } else {
         "torch.int8".to_string()
     });
+    let raw_axis = match node.attrs.first() {
+        Some(attr) => match attr.as_int() {
+            Some(v) => v,
+            None => {
+                set_conflict(
+                    out,
+                    format!("shape conflict: {} axis must be an integer", node.op),
+                );
+                return;
+            }
+        },
+        None => 0,
+    };
     let Some(w_meta) = child_metas[0] else {
         return;
     };
@@ -788,7 +824,6 @@ fn propagate_w_quant_int8(node: &ENode, child_metas: &[Option<&ClassMeta>], out:
             );
             return;
         }
-        let raw_axis = node.attrs.first().and_then(|a| a.as_int()).unwrap_or(0);
         let ndim = w_shape.len() as i64;
         let norm_axis = if raw_axis < 0 {
             raw_axis + ndim
@@ -1296,7 +1331,57 @@ mod tests {
         assert!(res
             .conflict
             .as_deref()
-            .is_some_and(|c| c.contains("channel_axis out of range")));
+            .is_some_and(|c| c.contains("channel_axis") && c.contains("out of range")));
+        // Negative channel_axis normalizes against rank and validates bounds.
+        let w_nhwc = weight_meta(vec![4, 3, 2, 16], "torch.float32");
+        let g16 = weight_meta(vec![16], "torch.float32");
+        let res_neg_ok = propagate_weight_meta(
+            &ENode::new(
+                "w_fold_bn",
+                vec![0, 1, 2],
+                vec![Attr::float(1e-5), Attr::Int(-1)],
+            ),
+            &[Some(&w_nhwc), Some(&g16), Some(&g16)],
+            None,
+        );
+        assert_eq!(res_neg_ok.conflict, None);
+        assert_eq!(
+            res_neg_ok.shape,
+            Some(vec![Dim::Int(4), Dim::Int(3), Dim::Int(2), Dim::Int(16)])
+        );
+        let res_neg_oob = propagate_weight_meta(
+            &ENode::new(
+                "w_fold_bn",
+                vec![0, 1, 2],
+                vec![Attr::float(1e-5), Attr::Int(-5)],
+            ),
+            &[Some(&w_nhwc), Some(&g16), Some(&g16)],
+            None,
+        );
+        assert!(res_neg_oob
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("channel_axis -5 out of range")));
+        // Explicit non-int axis attrs rejected for w_fold_bn.
+        for bad_attr in [
+            Attr::Str("bad".into()),
+            Attr::float(1.5),
+            Attr::Other("True".into()),
+        ] {
+            let res_bad = propagate_weight_meta(
+                &ENode::new(
+                    "w_fold_bn",
+                    vec![0, 1, 2],
+                    vec![Attr::float(1e-5), bad_attr],
+                ),
+                &[Some(&w), Some(&unit), Some(&unit)],
+                None,
+            );
+            assert!(res_bad
+                .conflict
+                .as_deref()
+                .is_some_and(|c| c.starts_with("shape conflict:") && c.contains("integer")));
+        }
     }
 
     #[test]
@@ -1659,6 +1744,24 @@ mod tests {
             .conflict
             .as_deref()
             .is_some_and(|c| c.contains("at least 1D")));
+
+        for op in ["w_quant_int8", "w_quant_int8_scale"] {
+            for bad_attr in [
+                Attr::Str("bad".into()),
+                Attr::float(1.5),
+                Attr::Other("True".into()),
+            ] {
+                let res_bad = propagate_weight_meta(
+                    &ENode::new(op, vec![0], vec![bad_attr]),
+                    &[Some(&w)],
+                    None,
+                );
+                assert!(res_bad
+                    .conflict
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("shape conflict:") && c.contains("integer")));
+            }
+        }
 
         let tr_def = propagate_weight_meta(
             &ENode::new("w_transpose", vec![0], vec![]),

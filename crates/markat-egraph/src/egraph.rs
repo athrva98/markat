@@ -685,17 +685,11 @@ impl EGraph {
         })
     }
 
-    fn eager_scalar_result_ok(op: &str, val: f64, tag: &str) -> bool {
+    fn eager_scalar_result_ok(val: f64, tag: &str) -> bool {
         if !val.is_finite() {
             return false;
         }
-        if let Some((max_finite, _, _)) = crate::rules::float_extremes(tag) {
-            return val.abs() <= max_finite;
-        }
-        if op == "div" || val.fract() != 0.0 || Self::is_integral_dtype_tag(tag) {
-            return false;
-        }
-        false
+        crate::rules::float_extremes(tag).is_some_and(|(max_finite, _, _)| val.abs() <= max_finite)
     }
 
     fn try_eager_fold(&mut self, canonical: &ENode, meta: Option<&ClassMeta>) -> Option<usize> {
@@ -752,7 +746,7 @@ impl EGraph {
                             let ok = if tag.is_empty() {
                                 (-v).is_finite()
                             } else {
-                                Self::eager_scalar_result_ok("neg", -v, tag)
+                                Self::eager_scalar_result_ok(-v, tag)
                             };
                             if ok {
                                 return Some(self.add_raw(
@@ -897,7 +891,7 @@ impl EGraph {
                                     _ => None,
                                 };
                                 if let Some(val) =
-                                    res.filter(|&v| Self::eager_scalar_result_ok(op, v, l_tag))
+                                    res.filter(|&v| Self::eager_scalar_result_ok(v, l_tag))
                                 {
                                     let out_dtype = out_dtype.cloned();
                                     return Some(self.add_raw(

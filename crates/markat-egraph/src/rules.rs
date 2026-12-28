@@ -942,13 +942,23 @@ fn interval_max_abs(iv: (f64, f64)) -> f64 {
     iv.0.abs().max(iv.1.abs())
 }
 
+/// For strictly-positive or strictly-negative intervals returns the exact
+/// smallest nonzero `|x|`. For exact `[0.0, 0.0]` returns `None`. For
+/// non-degenerate intervals crossing or touching zero, returns `max(|lo|, |hi|)`
+/// so intervals wholly inside `(-min_normal, min_normal)` are conservatively
+/// rejected as subnormal-possible.
 fn interval_min_nonzero_abs(iv: (f64, f64)) -> Option<f64> {
     if iv.0 > 0.0 {
         Some(iv.0)
     } else if iv.1 < 0.0 {
         Some(-iv.1)
     } else {
-        None
+        let max_abs = interval_max_abs(iv);
+        if max_abs > 0.0 {
+            Some(max_abs)
+        } else {
+            None
+        }
     }
 }
 
@@ -1701,10 +1711,26 @@ fn flat_mul_const_assoc(eg: &mut EGraph, cid: usize, cid_meta: ClassMeta) -> Opt
                 if interval_max_abs(acc_iv) > max_finite || interval_max_abs(b_iv) > max_finite {
                     return None;
                 }
+                if let Some(min_n) = min_normal {
+                    for op_iv in [acc_iv, b_iv] {
+                        if let Some(min_nz) = interval_min_nonzero_abs(op_iv) {
+                            if min_nz < min_n {
+                                return None;
+                            }
+                        }
+                    }
+                }
                 let prod_iv = interval_mul(acc_iv, b_iv);
                 if interval_has_nan(prod_iv)
                     || !interval_is_finite_valid(prod_iv)
                     || interval_max_abs(prod_iv) > max_finite
+                {
+                    return None;
+                }
+                if extremes.is_some()
+                    && prod_iv == (0.0, 0.0)
+                    && acc_iv != (0.0, 0.0)
+                    && b_iv != (0.0, 0.0)
                 {
                     return None;
                 }
@@ -1767,13 +1793,44 @@ fn flat_mul_const_assoc(eg: &mut EGraph, cid: usize, cid_meta: ClassMeta) -> Opt
         acc_meta = next_meta.clone();
         step_metas.push(next_meta);
     }
+    let mut nc_step_metas: Vec<ClassMeta> = Vec::with_capacity(non_consts.len().saturating_sub(1));
+    let mut nc_meta = meta(eg, non_consts[0]);
+    for &nc in &non_consts[1..] {
+        let mb = meta(eg, nc);
+        let comb_shape = infer_broadcast_shape(&nc_meta.shape, &mb.shape);
+        if comb_shape.is_none() && (nc_meta.shape.is_some() || mb.shape.is_some()) {
+            return None;
+        }
+        let comb_interval = if nc_meta.interval.is_some() || mb.interval.is_some() {
+            match (derived_interval(&nc_meta), derived_interval(&mb)) {
+                (Some(ia), Some(ib)) => Some(interval_mul(ia, ib)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let next_nc_meta = ClassMeta {
+            conflict: None,
+            shape: comb_shape,
+            dtype: nc_meta.dtype.clone().or_else(|| mb.dtype.clone()),
+            is_const: false,
+            scalar_val: None,
+            const_bounds: None,
+            interval: comb_interval,
+            contiguity: None,
+            fanout: 0,
+            error_bound: None,
+        };
+        nc_meta = next_nc_meta.clone();
+        nc_step_metas.push(next_nc_meta);
+    }
     let mut acc_const = consts[0];
     for (&c, step_meta) in consts[1..].iter().zip(step_metas) {
         acc_const = add_node(eg, "mul", vec![acc_const, c], step_meta);
     }
     let mut acc_non_const = non_consts[0];
-    for &nc in &non_consts[1..] {
-        acc_non_const = add_node(eg, "mul", vec![acc_non_const, nc], cid_meta.clone());
+    for (&nc, step_meta) in non_consts[1..].iter().zip(nc_step_metas) {
+        acc_non_const = add_node(eg, "mul", vec![acc_non_const, nc], step_meta);
     }
     Some(add_node(
         eg,
@@ -14392,6 +14449,157 @@ mod tests {
         );
         let om3_meta = meta(&mut eg4_ov, om3);
         assert!(flat_mul_const_assoc(&mut eg4_ov, om3, om3_meta).is_none());
+
+        // Zero-crossing subnormal intervals are conservatively bounded; exact [0, 0] returns None.
+        assert_eq!(interval_min_nonzero_abs((0.0, 0.0)), None);
+        assert_eq!(interval_min_nonzero_abs((-1e-6, 1e-6)), Some(1e-6));
+        assert_eq!(interval_min_nonzero_abs((0.0, 1e-6)), Some(1e-6));
+        assert_eq!(interval_min_nonzero_abs((-1e-6, 0.0)), Some(1e-6));
+        assert_eq!(interval_min_nonzero_abs((-10.0, 10.0)), Some(10.0));
+        assert_eq!(interval_min_nonzero_abs((0.25, 2.0)), Some(0.25));
+        assert_eq!(interval_min_nonzero_abs((-2.0, -0.25)), Some(0.25));
+
+        // Odd trailing chunk with a subnormal operand in float16 must refuse even if product is normal.
+        let mut eg4_sub = EGraph::new();
+        let x4_sub = eg4_sub.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x4_sub".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(4)]),
+                dtype: Some("torch.float16".into()),
+                interval: Some((1.0, 1.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let mk_c_sub = |g: &mut EGraph, v: f64| {
+            g.add(
+                ENode::new("scalar", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    shape: Some(vec![]),
+                    dtype: Some("torch.float16".into()),
+                    is_const: true,
+                    scalar_val: Some(v),
+                    interval: Some((v, v)),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let s1 = mk_c_sub(&mut eg4_sub, 10.0);
+        let s2 = mk_c_sub(&mut eg4_sub, 10.0);
+        let s3 = mk_c_sub(&mut eg4_sub, 1e-6); // subnormal in float16
+        let sm1 = eg4_sub.add(
+            ENode::new("mul", vec![x4_sub, s1], vec![]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(4)]),
+                dtype: Some("torch.float16".into()),
+                interval: Some((10.0, 10.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let sm2 = eg4_sub.add(
+            ENode::new("mul", vec![sm1, s2], vec![]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(4)]),
+                dtype: Some("torch.float16".into()),
+                interval: Some((100.0, 100.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let sm3 = eg4_sub.add(
+            ENode::new("mul", vec![sm2, s3], vec![]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(4)]),
+                dtype: Some("torch.float16".into()),
+                interval: Some((1e-4, 1e-4)),
+                ..ClassMeta::default()
+            }),
+        );
+        let sm3_meta = meta(&mut eg4_sub, sm3);
+        assert!(
+            flat_mul_const_assoc(&mut eg4_sub, sm3, sm3_meta).is_none(),
+            "odd trailing chunk must reject subnormal operand in float16"
+        );
+
+        // Multi non-const chain propagates pairwise intermediate broadcast shapes, not outer cid_meta.
+        let mut eg_nc = EGraph::new();
+        let a_nc = eg_nc.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("a_nc".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(1), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                interval: Some((1.0, 2.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let b_nc = eg_nc.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("b_nc".into())]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(1), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                interval: Some((1.0, 2.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let mk_c32 = |g: &mut EGraph, v: f64, sh: Vec<Dim>| {
+            g.add(
+                ENode::new("const_t", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    shape: Some(sh),
+                    dtype: Some("torch.float32".into()),
+                    is_const: true,
+                    scalar_val: None,
+                    const_bounds: Some((v, v, false)),
+                    interval: Some((v, v)),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let kc1 = mk_c32(&mut eg_nc, 2.0, vec![Dim::Int(3), Dim::Int(4)]);
+        let kc2 = mk_c32(&mut eg_nc, 3.0, vec![]);
+        let kc3 = mk_c32(&mut eg_nc, 4.0, vec![]);
+        let n1 = eg_nc.add(
+            ENode::new("mul", vec![a_nc, b_nc], vec![]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(1), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                interval: Some((1.0, 4.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let n2 = eg_nc.add(
+            ENode::new("mul", vec![n1, kc1], vec![]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(3), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                interval: Some((2.0, 8.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let n3 = eg_nc.add(
+            ENode::new("mul", vec![n2, kc2], vec![]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(3), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                interval: Some((6.0, 24.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let n4 = eg_nc.add(
+            ENode::new("mul", vec![n3, kc3], vec![]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(3), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                interval: Some((24.0, 96.0)),
+                ..ClassMeta::default()
+            }),
+        );
+        let n4_meta = meta(&mut eg_nc, n4);
+        let nc_res = flat_mul_const_assoc(&mut eg_nc, n4, n4_meta);
+        assert!(nc_res.is_some());
+        let root_cls = eg_nc.find(nc_res.unwrap());
+        let out_nodes = nodes_of(&eg_nc, root_cls);
+        let pair_cid = out_nodes[0].args[0];
+        let pair_meta = meta(&mut eg_nc, pair_cid);
+        assert_eq!(pair_meta.shape, Some(vec![Dim::Int(1), Dim::Int(4)]));
     }
 
     #[test]
