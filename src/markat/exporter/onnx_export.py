@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import copy
 import json
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Literal, Sequence
 import warnings
@@ -1708,10 +1709,15 @@ def export_onnx(
             onnx.checker.check_model(proto)
         except onnx.checker.ValidationError as val_err:
             err_msg = str(val_err)
-            lower_msg = err_msg.lower()
-            is_missing_initializer = any(
-                tok in lower_msg
-                for tok in ("not in graph", "initializer", "not a graph input", "does not exist")
+            is_missing_initializer = bool(
+                re.search(
+                    r"(?:"
+                    r"input '[^']+' of node:.*is not output of any previous nodes"
+                    r"|initializer\s+'[^']+'\s+(?:does not exist|is not in graph|not found)"
+                    r")",
+                    err_msg,
+                    re.IGNORECASE | re.DOTALL,
+                )
             )
             if not is_missing_initializer:
                 raise
@@ -1737,6 +1743,7 @@ def export_onnx(
             )
             assert onnx_prog is not None
             proto = onnx_prog.model_proto
+            onnx.checker.check_model(proto)
     if use_plugin and proto.functions:
         proto = onnx.inliner.inline_local_functions(proto)
 

@@ -273,10 +273,21 @@ class SimplificationConfig:
 
     def __post_init__(self) -> None:
         # Copy nested configs so resolving backend constraints never mutates caller instances.
+        self.robotics = copy.copy(self.robotics)
         self.algebraic = copy.copy(self.algebraic)
         self.structural = copy.copy(self.structural)
         self.quantization = copy.copy(self.quantization)
         self.quantization.candidate_schemes = list(self.quantization.candidate_schemes)
+        self.quantization.protected_module_patterns = list(
+            self.quantization.protected_module_patterns
+        )
+        self.quantization.protected_allowed_schemes = list(
+            self.quantization.protected_allowed_schemes
+        )
+        if self.quantization.output_channel_weights is not None:
+            self.quantization.output_channel_weights = list(
+                self.quantization.output_channel_weights
+            )
 
         if not self.unified_egraph_mode:
             self.algebraic.unified_egraph_mode = False
@@ -318,7 +329,15 @@ class SimplificationConfig:
         # plan a scheme (for example BF16) that the same default export refuses.
         from markat.backends.profiles import resolve_profile
 
-        allowed = set(resolve_profile(None).allowed_schemes)
-        self.quantization.candidate_schemes = [
+        default_profile = resolve_profile(None)
+        allowed = set(default_profile.allowed_schemes)
+        intersected = [
             scheme for scheme in self.quantization.candidate_schemes if scheme in allowed
         ]
+        if not intersected:
+            raise ValueError(
+                f"No requested candidate_schemes {self.quantization.candidate_schemes!r} "
+                f"are permitted by default profile {default_profile.name!r} "
+                f"(allowed: {default_profile.allowed_schemes!r})"
+            )
+        self.quantization.candidate_schemes = intersected

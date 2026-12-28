@@ -123,6 +123,9 @@ def test_frontend_fx_fails_loudly_without_export_fallback() -> None:
     with pytest.raises(RuntimeError, match="frontend='fx'"):
         ingest_model(_DataDep().eval(), example_inputs=(torch.randn(2, 4),), frontend="fx")
 
+    with pytest.raises(ValueError, match="Unsupported frontend"):
+        ingest_model(_DataDep().eval(), frontend="bogus")
+
 
 def test_script_div_rounding_mode_and_invalid_mode() -> None:
     class _FloorDiv(nn.Module):
@@ -134,6 +137,22 @@ def test_script_div_rounding_mode_and_invalid_mode() -> None:
     x = torch.tensor([5.0, -5.0, 7.0])
     y = torch.tensor([2.0, 2.0, 3.0])
     assert torch.equal(scripted(x, y), gm(x, y))
+
+    self_val = _FakeTSValue("self")
+    a = _FakeTSValue("a")
+    b = _FakeTSValue("b")
+    mode = _FakeTSValue("mode", ivalue="bogus")
+    out = _FakeTSValue("out")
+    bad_graph = _FakeTSGraph(
+        inputs=[self_val, a, b],
+        nodes=[
+            _FakeTSNode("prim::Constant", [], [mode]),
+            _FakeTSNode("aten::div", [a, b, mode], [out]),
+        ],
+        outputs=[out],
+    )
+    with pytest.raises(ValueError, match="Unsupported rounding_mode 'bogus'"):
+        _translate_torchscript_static(_FakeScriptGraph(bad_graph))  # type: ignore[arg-type]
 
 
 class _NestedOnlyBuffer(nn.Module):

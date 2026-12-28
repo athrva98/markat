@@ -117,7 +117,8 @@ def test_yaml_validation_errors(tmp_path: Path) -> None:
         ("prec.yaml", "ponnx_precision_candidates: [int2]\n", "Invalid ponnx precision candidate"),
         ("bool_for_int.yaml", "tile_alignment: true\n", "must be an int"),
         ("tile_zero.yaml", "tile_alignment: 0\n", "must be >= 1"),
-        ("opset_zero.yaml", "opset_version: 0\n", "must be >= 1"),
+        ("opset_zero.yaml", "opset_version: 0\n", "must be >= 7"),
+        ("opset_six.yaml", "opset_version: 6\n", "must be >= 7"),
         ("bool_for_float.yaml", "fmha_min_block_sparsity: true\n", "must be a float"),
         ("sparsity_oob.yaml", "fmha_min_block_sparsity: 1.5\n", "must be <= 1.0"),
         ("non_bool.yaml", "allow_dynamic_quant: 'yes'\n", "must be a bool"),
@@ -141,7 +142,7 @@ def test_yaml_validation_errors(tmp_path: Path) -> None:
         ),
         (
             "dyn_mismatch_false.yaml",
-            "allow_dynamic_quant: false\nallowed_schemes: [fp32, int8_dynamic]\n",
+            "allow_dynamic_quant: false\nint8_kernels: true\nallowed_schemes: [fp32, int8_dynamic]\n",
             "allow_dynamic_quant=False conflicts",
         ),
         (
@@ -159,11 +160,38 @@ def test_yaml_validation_errors(tmp_path: Path) -> None:
             "matmul_dtypes: [float32]\nponnx_precision_candidates: [bf16]\n",
             "'bf16' in ponnx_precision_candidates requires",
         ),
+        (
+            "trt_sym_mismatch.yaml",
+            "qdq_dialect: trt_static_symmetric_int8\nqdq_symmetry: asymmetric_static\n",
+            "requires qdq_symmetry='symmetric_per_channel'",
+        ),
+        (
+            "qnn_sym_mismatch.yaml",
+            "qdq_dialect: qnn_static_asymmetric\nqdq_symmetry: symmetric_per_channel\n",
+            "requires qdq_symmetry='asymmetric_static'",
+        ),
+        (
+            "qop_no_int8.yaml",
+            "quant_format: qoperator\n",
+            "quant_format='qoperator' requires int8_kernels=True",
+        ),
+        (
+            "omitted_int8_mismatch.yaml",
+            "allowed_schemes: [fp32, int8_static_qdq]\n",
+            "int8_kernels=False conflicts",
+        ),
+        (
+            "ponnx_not_in_allowed.yaml",
+            "conv_dtypes: [float16]\nmatmul_dtypes: [float16]\n"
+            "ponnx_precision_candidates: [fp16]\nallowed_schemes: [fp32, int8_dynamic]\nint8_kernels: true\n",
+            "'fp16' in ponnx_precision_candidates requires 'fp16' in allowed_schemes",
+        ),
     ]
-    base = "name: x\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\n"
+    base_template = "name: x\nep_name: CPUExecutionProvider\n"
     for fname, extra, pattern in cases:
         p = tmp_path / fname
-        p.write_text(base + extra, encoding="utf-8")
+        dialect_line = "" if "qdq_dialect:" in extra else "qdq_dialect: ort_dynamic_and_static\n"
+        p.write_text(base_template + dialect_line + extra, encoding="utf-8")
         with pytest.raises(ValueError, match=pattern):
             load_target_capability_yaml(p)
 
@@ -276,7 +304,47 @@ def test_probe_ep_capabilities_cpu_unavailable_and_cache() -> None:
         use_cache=False,
     )
     assert res_opts.active is True
-    assert callable(maybe_add_openvino_win_libs)
+
+
+def test_maybe_add_openvino_win_libs_behavior_and_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    fake_ov_libs = types.ModuleType("onnxruntime.tools.add_openvino_win_libs")
+    fake_ov_libs.add_openvino_libs_to_path = lambda: calls.append("called")
+    fake_tools = types.ModuleType("onnxruntime.tools")
+    fake_tools.add_openvino_win_libs = fake_ov_libs
+
+    # Non-OpenVINO provider is a no-op even on win32.
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "onnxruntime.tools", fake_tools)
+    monkeypatch.setitem(sys.modules, "onnxruntime.tools.add_openvino_win_libs", fake_ov_libs)
+    maybe_add_openvino_win_libs(["CPUExecutionProvider"])
+    assert calls == []
+
+    # OpenVINO provider invokes helper once on win32.
+    maybe_add_openvino_win_libs([("OpenVINOExecutionProvider", {"device_type": "CPU"})])
+    assert calls == ["called"]
+
+    # Non-win32 platform is a no-op.
+    monkeypatch.setattr(sys, "platform", "linux")
+    maybe_add_openvino_win_libs(["OpenVINOExecutionProvider"])
+    assert calls == ["called"]
+
+    # Error handling emits RuntimeWarning naming exception type and message.
+    monkeypatch.setattr(sys, "platform", "win32")
+    for exc_cls, msg in (
+        (ImportError, "missing ov"),
+        (AttributeError, "no hook"),
+        (OSError, "dll load failed"),
+        (RuntimeError, "init boom"),
+    ):
+        def _boom(cls: type[Exception] = exc_cls, text: str = msg) -> None:
+            raise cls(text)
+
+        fake_ov_libs.add_openvino_libs_to_path = _boom
+        with pytest.warns(RuntimeWarning, match=rf"{exc_cls.__name__}: {msg}"):
+            maybe_add_openvino_win_libs(["OpenVINOExecutionProvider"])
 
 
 def test_run_probe_rejects_silent_cpu_fallback(
@@ -357,6 +425,9 @@ def test_probe_bf16_without_np_bfloat16_and_without_ml_dtypes(
         seen_models.append(model.SerializeToString())
         return True, None
 
+    import onnx
+    from onnx import TensorProto
+
     monkeypatch.setattr(probe_mod, "_run_probe_checked", _capture_probe)
     # Force fallback path when ml_dtypes is absent (and stock NumPy has no np.bfloat16).
     monkeypatch.setitem(sys.modules, "ml_dtypes", None)
@@ -364,6 +435,14 @@ def test_probe_bf16_without_np_bfloat16_and_without_ml_dtypes(
     assert ok_cast is True
     assert err_cast is None
     assert len(seen_models) == 1
+    cast_proto = onnx.load_from_string(seen_models[0])
+    assert [n.op_type for n in cast_proto.graph.node] == ["Cast", "MatMul", "Cast"]
+    assert cast_proto.graph.input[0].type.tensor_type.elem_type == TensorProto.FLOAT
+    assert cast_proto.graph.output[0].type.tensor_type.elem_type == TensorProto.FLOAT
+    assert cast_proto.graph.initializer[0].data_type == TensorProto.BFLOAT16
+    assert list(cast_proto.graph.initializer[0].dims) == [4, 4]
+    assert cast_proto.graph.node[0].attribute[0].i == TensorProto.BFLOAT16
+    assert cast_proto.graph.node[2].attribute[0].i == TensorProto.FLOAT
 
     # Also test ml_dtypes path explicitly when ml_dtypes.bfloat16 exists.
     fake_ml_dtypes = types.ModuleType("ml_dtypes")
@@ -373,3 +452,34 @@ def test_probe_bf16_without_np_bfloat16_and_without_ml_dtypes(
     assert ok_direct is True
     assert err_direct is None
     assert len(seen_models) == 2
+    direct_proto = onnx.load_from_string(seen_models[1])
+    assert [n.op_type for n in direct_proto.graph.node] == ["MatMul"]
+    assert direct_proto.graph.input[0].type.tensor_type.elem_type == TensorProto.BFLOAT16
+    assert direct_proto.graph.output[0].type.tensor_type.elem_type == TensorProto.BFLOAT16
+    assert direct_proto.graph.initializer[0].data_type == TensorProto.BFLOAT16
+    assert list(direct_proto.graph.initializer[0].dims) == [4, 4]
+
+
+def test_probe_jax_tpu_caches_under_real_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_ep_probe_cache()
+    probe_calls = 0
+    fake_jax = types.ModuleType("jax")
+    fake_jax.__version__ = "0.9.99-test"
+
+    def _fake_probe(ep_name: str) -> EpProbeResult:
+        nonlocal probe_calls
+        probe_calls += 1
+        monkeypatch.setitem(sys.modules, "jax", fake_jax)
+        return EpProbeResult(ep_name=ep_name, active=True, supports_bf16=True)
+
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    monkeypatch.setattr(probe_mod, "_probe_jax_tpu", _fake_probe)
+
+    res1 = probe_ep_capabilities("JaxXlaExecutionProvider")
+    res2 = probe_ep_capabilities("JaxXlaExecutionProvider")
+    assert res1 is res2
+    assert probe_calls == 1
+    assert not any(key[3] in ("unloaded", "unavailable") for key in probe_mod._PROBE_CACHE)
+    assert any(key[3] == "0.9.99-test" for key in probe_mod._PROBE_CACHE)

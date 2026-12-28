@@ -13,7 +13,8 @@ import tempfile
 import time
 
 import numpy as np
-import onnxruntime as ort
+import onnx
+from onnx import TensorProto
 from rich.console import Console
 from rich.table import Table
 import torch
@@ -136,6 +137,14 @@ class _DemoMultiCamDiTPolicy(nn.Module):
         return self.action_head(a)
 
 
+def _format_speedup(baseline_ms: float, candidate_ms: float) -> str:
+    """Format a measured latency ratio honestly, flagging regressions below 1.00x."""
+    ratio = baseline_ms / max(candidate_ms, 1e-6)
+    if ratio < 1.0:
+        return f"{ratio:.2f}x (slower)"
+    return f"{ratio:.2f}x faster"
+
+
 def run_demo(seq_len: int = 512, min_sqnr_db: float = 28.0) -> None:
     console = Console()
     torch.manual_seed(0)
@@ -200,7 +209,7 @@ def run_demo(seq_len: int = 512, min_sqnr_db: float = 28.0) -> None:
         "Measured Wall-Clock",
         f"{orig_ms:.2f} ms",
         f"{simp_ms:.2f} ms",
-        f"{orig_ms / max(simp_ms, 1e-6):.2f}x faster",
+        _format_speedup(orig_ms, simp_ms),
     )
     if report.fidelity is not None:
         table.add_row(
@@ -285,7 +294,7 @@ def run_robotics_demo(num_steps: int = 10) -> None:
         "Batch=1 Control Tick Latency",
         f"{orig_tick_ms:.2f} ms",
         f"{opt_tick_ms:.2f} ms",
-        f"{orig_tick_ms / max(opt_tick_ms, 1e-6):.2f}x faster",
+        _format_speedup(orig_tick_ms, opt_tick_ms),
     )
     table.add_row(
         "ONNX Scene + Step EP Partitions",
@@ -396,46 +405,56 @@ def run_bisect(
 
 
 def _benchmark_example_inputs(onnx_path: str) -> tuple[np.ndarray, ...]:
-    """Synthesize deterministic non-zero session inputs from declared ONNX shapes/dtypes."""
-    dtype_by_type: dict[str, Any] = {
-        "tensor(float)": np.float32,
-        "tensor(double)": np.float64,
-        "tensor(float16)": np.float16,
-        "tensor(int64)": np.int64,
-        "tensor(int32)": np.int32,
-        "tensor(int16)": np.int16,
-        "tensor(int8)": np.int8,
-        "tensor(uint8)": np.uint8,
-        "tensor(bool)": np.bool_,
+    """Synthesize deterministic session inputs from declared ONNX graph inputs without loading external weights."""
+    dtype_by_elem: dict[int, Any] = {
+        TensorProto.FLOAT: np.float32,
+        TensorProto.DOUBLE: np.float64,
+        TensorProto.FLOAT16: np.float16,
+        TensorProto.INT64: np.int64,
+        TensorProto.INT32: np.int32,
+        TensorProto.INT16: np.int16,
+        TensorProto.INT8: np.int8,
+        TensorProto.UINT8: np.uint8,
+        TensorProto.BOOL: np.bool_,
     }
     rng = np.random.default_rng(0)
-    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    model = onnx.load(str(onnx_path), load_external_data=False)
+    init_names = {init.name for init in model.graph.initializer}
     inputs: list[np.ndarray] = []
-    for meta in session.get_inputs():
+    for vi in model.graph.input:
+        if vi.name in init_names:
+            continue
+        tt = vi.type.tensor_type
         shape = [
-            dim if isinstance(dim, int) and dim > 0 else 1 for dim in meta.shape
+            int(dim.dim_value) if dim.HasField("dim_value") and dim.dim_value > 0 else 1
+            for dim in tt.shape.dim
         ]
-        if meta.type == "tensor(bfloat16)":
+        if tt.elem_type == TensorProto.BFLOAT16:
             try:
                 import ml_dtypes
             except ImportError as exc:
                 raise ValueError(
-                    f"cannot synthesize bfloat16 input {meta.name!r}: ml_dtypes is required"
+                    f"cannot synthesize bfloat16 input {vi.name!r}: ml_dtypes is required"
                 ) from exc
             inputs.append(rng.standard_normal(shape).astype(ml_dtypes.bfloat16))
             continue
-        dtype = dtype_by_type.get(meta.type)
+        dtype = dtype_by_elem.get(tt.elem_type)
         if dtype is None:
+            type_label = (
+                TensorProto.DataType.Name(tt.elem_type)
+                if tt.elem_type in TensorProto.DataType.values()
+                else tt.elem_type
+            )
             raise ValueError(
-                f"cannot synthesize input {meta.name!r}: "
-                f"unsupported ONNX input type {meta.type!r}"
+                f"cannot synthesize input {vi.name!r}: "
+                f"unsupported ONNX input type {type_label!r}"
             )
         if np.issubdtype(dtype, np.floating):
             inputs.append(rng.standard_normal(shape).astype(dtype))
         elif dtype is np.bool_:
             inputs.append(rng.integers(0, 2, size=shape).astype(np.bool_))
         else:
-            inputs.append(rng.integers(1, 5, size=shape, dtype=dtype))
+            inputs.append(rng.integers(0, 2, size=shape, dtype=dtype))
     return tuple(inputs)
 
 
@@ -535,14 +554,8 @@ def run_resolve(
     if regimes is not None:
         if replay_lock_path is not None:
             raise ValueError("--regimes cannot be combined with --replay-lock")
-        if cache_dir is not None:
-            raise ValueError("--cache-dir is not supported with --regimes")
-        if probe_ep:
-            raise ValueError("--probe-ep is not supported with --regimes")
-        if min_sqnr_db is not None:
-            raise ValueError("--min-sqnr is not supported with --regimes")
-        if min_cosine is not None:
-            raise ValueError("--min-cosine is not supported with --regimes")
+        if lock_path is not None:
+            raise ValueError("--lock is not supported with --regimes")
         if budget < 1:
             raise ValueError(f"--budget must be >= 1, got {budget}")
         regime_specs, default_regime = _parse_regimes_spec(regimes)
@@ -567,6 +580,10 @@ def run_resolve(
             default_regime=default_regime,
             backend=backend,
             budget=budget,
+            cache_dir=cache_dir,
+            probe_ep=probe_ep,
+            min_sqnr_db=min_sqnr_db,
+            min_cosine=min_cosine,
             manifest_path=manifest_file,
         )
         table = Table(title="Markat PONNX Multi-Regime Resolution")

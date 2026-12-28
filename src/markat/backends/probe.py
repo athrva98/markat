@@ -39,16 +39,13 @@ def maybe_add_openvino_win_libs(
         from onnxruntime.tools import add_openvino_win_libs as ov_libs
 
         ov_libs.add_openvino_libs_to_path()
-    except (ImportError, AttributeError) as exc:
+    except (ImportError, AttributeError, OSError, RuntimeError) as exc:
         warnings.warn(
             "Failed to register OpenVINO Windows runtime libraries via "
-            f"onnxruntime.tools.add_openvino_win_libs: {exc}",
+            f"onnxruntime.tools.add_openvino_win_libs ({type(exc).__name__}: {exc})",
             RuntimeWarning,
             stacklevel=2,
         )
-
-
-_maybe_add_openvino_win_libs = maybe_add_openvino_win_libs
 
 
 @dataclass(frozen=True)
@@ -330,6 +327,11 @@ def _probe_int8_static_qdq(
     *,
     opset_version: int = 19,
 ) -> tuple[bool, str | None]:
+    """Verify static symmetric QDQ-graph executability on ``ep_name`` without CPU fallback.
+
+    This checks that the EP accepts and executes the QDQ graph with zero CPU fallback;
+    it does not assert native INT8 kernel lowering inside the EP's compiler/backend.
+    """
     from onnx import TensorProto, helper, numpy_helper
 
     a = np.ones((1, 4), dtype=np.float32)
@@ -371,6 +373,11 @@ def _probe_int8_per_channel(
     *,
     opset_version: int = 19,
 ) -> tuple[bool, str | None]:
+    """Verify per-channel static QDQ-graph executability on ``ep_name`` without CPU fallback.
+
+    This checks that the EP accepts and executes the per-channel QDQ graph with zero
+    CPU fallback; it does not assert native INT8 kernel lowering inside the EP.
+    """
     from onnx import TensorProto, helper, numpy_helper
 
     a = np.ones((1, 4), dtype=np.float32)
@@ -412,6 +419,11 @@ def _probe_int8_asymmetric_qdq(
     *,
     opset_version: int = 19,
 ) -> tuple[bool, str | None]:
+    """Verify static asymmetric uint8 QDQ-graph executability on ``ep_name`` without CPU fallback.
+
+    This checks that the EP accepts and executes the asymmetric QDQ graph with zero
+    CPU fallback; it does not assert native INT8 kernel lowering inside the EP.
+    """
     from onnx import TensorProto, helper, numpy_helper
 
     a = np.ones((1, 4), dtype=np.float32)
@@ -518,13 +530,24 @@ def probe_ep_capabilities(
     platform_key = f"{sys.platform}:{platform.machine()}"
 
     if ep_name == "JaxXlaExecutionProvider":
-        jax_ver = getattr(sys.modules.get("jax"), "__version__", "unloaded")
+        jax_mod = sys.modules.get("jax")
+        if jax_mod is None:
+            try:
+                import jax as jax_mod
+            except ImportError:
+                jax_mod = None
+        jax_ver = (
+            getattr(jax_mod, "__version__", "unavailable")
+            if jax_mod is not None
+            else "unavailable"
+        )
         cache_key: tuple[Any, ...] = (ep_name, opts_key, opset_version, jax_ver, platform_key)
         if use_cache and cache_key in _PROBE_CACHE:
             return _PROBE_CACHE[cache_key]
         result = _probe_jax_tpu(ep_name)
         if use_cache and result.active:
-            _PROBE_CACHE[cache_key] = result
+            real_jax_ver = getattr(sys.modules.get("jax"), "__version__", jax_ver)
+            _PROBE_CACHE[(ep_name, opts_key, opset_version, real_jax_ver, platform_key)] = result
         return result
 
     from onnx import TensorProto

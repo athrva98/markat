@@ -445,6 +445,11 @@ def ingest_model(
     emitted once per call: the exported graph can carry `aten.*` ops the
     rewrites do not lift. An explicit `frontend="export"` does not warn.
     """
+    if frontend not in ("auto", "fx", "export"):
+        raise ValueError(
+            f"Unsupported frontend {frontend!r}; expected one of ('auto', 'fx', 'export')."
+        )
+
     # 1. Handle torch.export.ExportedProgram directly
     if isinstance(model, torch.export.ExportedProgram):
         return _unwrap_exported_program(model)
@@ -459,7 +464,7 @@ def ingest_model(
                     gm = make_fx(model)(*example_inputs)
                 gm.eval()
                 return gm
-            except (RuntimeError, ValueError, TypeError, NotImplementedError, AttributeError) as make_fx_err:
+            except (RuntimeError, ValueError, TypeError, AttributeError) as make_fx_err:
                 warnings.warn(
                     f"make_fx failed for ScriptModule ({type(make_fx_err).__name__}: "
                     f"{_shorten_trace_error(make_fx_err)}); falling back to static TorchScript translation.",

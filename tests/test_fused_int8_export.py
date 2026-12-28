@@ -1041,7 +1041,9 @@ def test_graph_dtype_audit_ignores_non_tensor_constants() -> None:
 
     # No tensor payload means no resolvable weight dtype; the audit must not
     # raise on an unrelated constant.
-    onnx_export_module._audit_graph_dtypes(graph, resolve_profile(None))
+    assert onnx_export_module._constant_tensor(constant) is None
+    assert list(constant.attribute[0].ints) == [0]
+    assert onnx_export_module._audit_graph_dtypes(graph, resolve_profile(None)) is None
 
 
 def test_graph_dtype_audit_recurses_into_control_flow_subgraphs() -> None:
@@ -1212,3 +1214,81 @@ def test_require_fused_int8_warns_when_graph_has_no_quantize_nodes() -> None:
         )
 
     assert report.fusion_audit == {}
+
+
+def test_optimize_false_fallback_matches_missing_init_and_rechecks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import onnx
+
+    class _Id(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    valid_graph = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "id",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+    )
+    valid_proto = helper.make_model(
+        valid_graph, ir_version=10, opset_imports=[helper.make_opsetid("", 19)]
+    )
+    opt_calls: list[bool] = []
+    check_calls: list[int] = []
+
+    def _fake_export(*args: object, **kwargs: object) -> object:
+        opt_calls.append(bool(kwargs["optimize"]))
+        return types.SimpleNamespace(model_proto=valid_proto)
+
+    def _missing_init_then_pass(proto: object) -> None:
+        check_calls.append(1)
+        if len(check_calls) == 1:
+            raise onnx.checker.ValidationError(
+                "Nodes in a graph must be topologically sorted, however input 'w' of node: "
+                "\nname:  OpType: MatMul\n is not output of any previous nodes."
+            )
+
+    monkeypatch.setattr(torch.onnx, "export", _fake_export)
+    monkeypatch.setattr(onnx.checker, "check_model", _missing_init_then_pass)
+
+    with pytest.warns(RuntimeWarning, match="missing initializer"):
+        _proto, report = export_onnx(
+            _Id().eval(),
+            torch.randn(1, 2),
+            verify_ort=False,
+        )
+    assert opt_calls == [True, False]
+    assert len(check_calls) == 3
+    assert report.optimize_fallback_reason is not None
+    assert "not output of any previous nodes" in report.optimize_fallback_reason
+
+    # Unrelated ValidationError mentioning "initializer" must NOT retry.
+    opt_calls.clear()
+
+    def _unrelated_init_error(proto: object) -> None:
+        raise onnx.checker.ValidationError("Invalid initializer dtype in node Foo")
+
+    monkeypatch.setattr(onnx.checker, "check_model", _unrelated_init_error)
+    with pytest.raises(onnx.checker.ValidationError, match="Invalid initializer dtype"):
+        export_onnx(_Id().eval(), torch.randn(1, 2), verify_ort=False)
+    assert opt_calls == [True]
+
+    # If the retried optimize=False proto is still invalid, check_model raises.
+    opt_calls.clear()
+    check_calls.clear()
+
+    def _always_missing_init(proto: object) -> None:
+        check_calls.append(1)
+        raise onnx.checker.ValidationError(
+            "Nodes in a graph must be topologically sorted, however input 'w' of node: "
+            "\nname:  OpType: MatMul\n is not output of any previous nodes."
+        )
+
+    monkeypatch.setattr(onnx.checker, "check_model", _always_missing_init)
+    with pytest.warns(RuntimeWarning, match="missing initializer"):
+        with pytest.raises(onnx.checker.ValidationError, match="not output of any previous nodes"):
+            export_onnx(_Id().eval(), torch.randn(1, 2), verify_ort=False)
+    assert opt_calls == [True, False]
+    assert len(check_calls) == 2

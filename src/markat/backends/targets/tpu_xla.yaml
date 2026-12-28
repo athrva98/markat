@@ -1,5 +1,5 @@
 # Declarative legality and candidate-menu descriptor for TPU / XLA.
-# No latency priors: live probing and Stage-1/Stage-2 ChoiceGraph resolution pick winners.
+# No measured latency priors: live probing and Stage-1/Stage-2 ChoiceGraph resolution pick winners.
 name: tpu_xla
 ep_name: JaxXlaExecutionProvider
 qdq_dialect: ort_dynamic_and_static
@@ -18,6 +18,7 @@ matmul_dtypes: [float32, bfloat16]
 supports_fp64_trig: true
 ponnx_precision_candidates: [bf16]
 allowed_schemes: [fp32, bf16]
+# Uncalibrated AOT roofline HardwareProfile parameters (not measured latency priors).
 hardware:
   name: tpu_xla
   peak_tflops_fp32: 20.0

@@ -175,6 +175,34 @@ def _align_up(size_bytes: int, alignment: int = DEFAULT_BUFFER_ALIGNMENT_BYTES) 
     return ((size_bytes + alignment - 1) // alignment) * alignment
 
 
+def _format_cpp_float32_literal(value: float) -> str:
+    """Format a finite float as a well-formed C++ float32 literal with '.' or 'e' before 'f'."""
+    if not math.isfinite(value):
+        raise ValueError(f"float32 literal value must be finite, got {value!r}")
+    if value == 0.0:
+        return "-0.0f" if math.copysign(1.0, value) < 0 else "0.0f"
+    text = f"{value:.9g}"
+    if "." not in text and "e" not in text and "E" not in text:
+        text += ".0"
+    return f"{text}f"
+
+
+def _validate_f32_finite(name: str, raw: Any) -> float:
+    """Validate that a schedule scalar is a finite non-bool float fitting in IEEE-754 float32."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"schedule {name} must be a finite float, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"schedule {name} must be a finite float, got {raw!r}")
+    try:
+        f32 = struct.unpack("f", struct.pack("f", val))[0]
+    except OverflowError as exc:
+        raise ValueError(f"schedule {name}={raw!r} overflows IEEE-754 float32") from exc
+    if not math.isfinite(f32):
+        raise ValueError(f"schedule {name}={raw!r} overflows IEEE-754 float32")
+    return val
+
+
 def _resolve_time_grid(schedule: Mapping[str, Any]) -> tuple[RolloutConvention, float, float, float, int]:
     """Validate and extract ``(convention, t_start, t_end, dt, num_steps)`` from a schedule."""
     num_steps = schedule.get("num_steps")
@@ -193,8 +221,12 @@ def _resolve_time_grid(schedule: Mapping[str, Any]) -> tuple[RolloutConvention, 
     raw_convention = schedule.get("convention")
     if raw_convention is None:
         convention: RolloutConvention = "noise_at_one" if dt < 0 else "noise_at_zero"
-        t_start = float(schedule.get("t_start", 1.0 if convention == "noise_at_one" else 0.0))
-        t_end = float(schedule.get("t_end", 0.0 if convention == "noise_at_one" else 1.0))
+        t_start = _validate_f32_finite(
+            "t_start", schedule.get("t_start", 1.0 if convention == "noise_at_one" else 0.0)
+        )
+        t_end = _validate_f32_finite(
+            "t_end", schedule.get("t_end", 0.0 if convention == "noise_at_one" else 1.0)
+        )
     else:
         convention = _validate_rollout_convention(raw_convention)
         if (convention == "noise_at_one") != (dt < 0):
@@ -204,8 +236,8 @@ def _resolve_time_grid(schedule: Mapping[str, Any]) -> tuple[RolloutConvention, 
             )
         expected_t_start = 1.0 if convention == "noise_at_one" else 0.0
         expected_t_end = 0.0 if convention == "noise_at_one" else 1.0
-        t_start = float(schedule.get("t_start", expected_t_start))
-        t_end = float(schedule.get("t_end", expected_t_end))
+        t_start = _validate_f32_finite("t_start", schedule.get("t_start", expected_t_start))
+        t_end = _validate_f32_finite("t_end", schedule.get("t_end", expected_t_end))
         if t_start != expected_t_start or t_end != expected_t_end:
             raise ValueError(
                 f"schedule t_start/t_end disagree with convention {convention!r}: "
@@ -251,7 +283,12 @@ def _resolve_cache_layout(schedule: Mapping[str, Any]) -> tuple[int, int, list[i
             elem_count *= dim
         aligned_sizes.append(_align_up(elem_count * elem_bytes))
 
-    return elem_bytes, len(aligned_sizes), aligned_sizes, sum(aligned_sizes)
+    total_cache_bytes = sum(aligned_sizes)
+    if total_cache_bytes > (1 << 64) - 1:
+        raise ValueError(
+            f"schedule total scene cache bytes {total_cache_bytes} exceeds uint64 max {(1 << 64) - 1}"
+        )
+    return elem_bytes, len(aligned_sizes), aligned_sizes, total_cache_bytes
 
 
 def emit_cpp20_runner_header(schedule: Mapping[str, Any]) -> str:
@@ -279,7 +316,7 @@ def emit_cpp20_runner_header(schedule: Mapping[str, Any]) -> str:
         raise ValueError(f"schedule dt={dt!r} overflows IEEE-754 float32")
     if dt_f32 == 0.0:
         raise ValueError(f"schedule dt={dt!r} underflows to 0.0f in IEEE-754 float32")
-    dt_literal = f"{dt:.9g}f"
+    dt_literal = _format_cpp_float32_literal(dt)
     if float(dt_literal[:-1]) == 0.0:
         raise ValueError(f"schedule dt={dt!r} rounds to 0.0f")
 
@@ -295,8 +332,8 @@ def emit_cpp20_runner_header(schedule: Mapping[str, Any]) -> str:
         t_end=t_end,
         dt=dt,
         num_steps=num_steps,
-        t_start_f=f"{t_start:.9g}f",
-        t_end_f=f"{t_end:.9g}f",
+        t_start_f=_format_cpp_float32_literal(t_start),
+        t_end_f=_format_cpp_float32_literal(t_end),
         dt_f=dt_literal,
         is_noise_at_one="true" if convention == "noise_at_one" else "false",
         num_scene_inputs=len(scene_inputs),
