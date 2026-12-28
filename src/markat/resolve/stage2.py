@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass
 import json
@@ -52,6 +52,7 @@ class Stage2ResolutionResult:
     fell_back_to_baseline: bool
     lockfile: PonnXLockfile
     rejected_for_parity: int = 0
+    bisect_probes_used: int = 0
 
 
 def _run_ort_outputs(
@@ -392,6 +393,159 @@ def _candidate_order(
     return ordered
 
 
+def _normalize_allowed_candidates(
+    group_ids: Sequence[str],
+    num_candidates: Mapping[str, int],
+    allowed_candidates_by_group: Mapping[str, Sequence[int]] | None,
+) -> dict[str, list[int]] | None:
+    """Validate and deduplicate optional per-group allowed candidate indices."""
+    if allowed_candidates_by_group is None:
+        return None
+    allowed_sets: dict[str, list[int]] = {}
+    for gid in group_ids:
+        if gid in allowed_candidates_by_group:
+            deduped: list[int] = []
+            seen_allowed: set[int] = set()
+            for raw_idx in allowed_candidates_by_group[gid]:
+                idx = int(raw_idx)
+                if idx < 0 or idx >= num_candidates[gid]:
+                    raise ValueError(
+                        f"allowed_candidates_by_group[{gid!r}] index {idx} out of range "
+                        f"[0, {num_candidates[gid]})"
+                    )
+                if idx not in seen_allowed:
+                    seen_allowed.add(idx)
+                    deduped.append(idx)
+            if not deduped:
+                raise ValueError(
+                    f"allowed_candidates_by_group[{gid!r}] must contain at least one index"
+                )
+            allowed_sets[gid] = deduped
+        else:
+            allowed_sets[gid] = list(range(num_candidates[gid]))
+    return allowed_sets
+
+
+def _normalize_extra_seeds(
+    group_ids: Sequence[str],
+    num_candidates: Mapping[str, int],
+    extra_seeds: Sequence[Mapping[str, int]] | None,
+    exclude_seeds: Sequence[Mapping[str, int]],
+) -> list[dict[str, int]]:
+    """Validate and deduplicate optional backend-specific Stage-2 seeds."""
+    if not extra_seeds:
+        return []
+    seen_seed_keys: set[tuple[tuple[str, int], ...]] = {
+        tuple((gid, int(seed[gid])) for gid in group_ids) for seed in exclude_seeds
+    }
+    normalized: list[dict[str, int]] = []
+    for raw_seed in extra_seeds:
+        norm_seed: dict[str, int] = {}
+        for gid in group_ids:
+            choice = int(raw_seed.get(gid, 0))
+            if choice < 0 or choice >= num_candidates[gid]:
+                raise ValueError(
+                    f"extra_seeds choice {choice} out of range [0, {num_candidates[gid]}) "
+                    f"for group {gid!r}"
+                )
+            norm_seed[gid] = choice
+        seed_key = tuple((gid, norm_seed[gid]) for gid in group_ids)
+        if seed_key in seen_seed_keys:
+            continue
+        seen_seed_keys.add(seed_key)
+        normalized.append(norm_seed)
+    return normalized
+
+
+def _find_parity_safe_fast_seed(
+    seed: Mapping[str, int],
+    c_base: Mapping[str, int],
+    group_ids: Sequence[str],
+    probe_parity: Callable[[dict[str, int]], bool],
+    *,
+    max_probes: int,
+    probe_cache: dict[tuple[tuple[str, int], ...], bool] | None = None,
+) -> tuple[dict[str, int] | None, int]:
+    """Isolate parity-breaking outlier groups in *seed* via binary-split bisection.
+
+    Precondition: *c_base* passes parity while *seed* fails parity. Reverts only
+    outlier groups to *c_base* and keeps non-outlier groups at *seed*. Uses at
+    most *max_probes* calls to *probe_parity* (never consuming latency budget).
+    Returns ``(parity_safe_candidate_or_none, probes_used)``.
+    """
+    if max_probes <= 0:
+        return None, 0
+    active_groups = [
+        gid for gid in group_ids if int(seed.get(gid, 0)) != int(c_base[gid])
+    ]
+    if len(active_groups) <= 1:
+        return None, 0
+
+    cache: dict[tuple[tuple[str, int], ...], bool] = (
+        probe_cache if probe_cache is not None else {}
+    )
+    base_key = tuple((gid, int(c_base[gid])) for gid in group_ids)
+    seed_key = tuple((gid, int(seed.get(gid, 0))) for gid in group_ids)
+    cache[base_key] = True
+    cache[seed_key] = False
+
+    probes_used = 0
+    budget_hit = False
+    safe: set[str] = set()
+
+    def _probe(subset: set[str]) -> bool | None:
+        nonlocal probes_used, budget_hit
+        cand = {
+            gid: (int(seed[gid]) if gid in subset else int(c_base[gid]))
+            for gid in group_ids
+        }
+        key = tuple((gid, cand[gid]) for gid in group_ids)
+        if key in cache:
+            return cache[key]
+        if probes_used >= max_probes:
+            budget_hit = True
+            return None
+        probes_used += 1
+        ok = bool(probe_parity(cand))
+        cache[key] = ok
+        return ok
+
+    def _isolate(suspects: list[str], known_fails: bool) -> None:
+        nonlocal budget_hit
+        if budget_hit or not suspects:
+            return
+        if not known_fails:
+            ok = _probe(safe | set(suspects))
+            if ok is None:
+                return
+            if ok:
+                safe.update(suspects)
+                return
+        if len(suspects) == 1:
+            return
+        mid = len(suspects) // 2
+        left = suspects[:mid]
+        right = suspects[mid:]
+        ok_left = _probe(safe | set(left))
+        if ok_left is None:
+            return
+        if ok_left:
+            safe.update(left)
+            _isolate(right, known_fails=True)
+        else:
+            _isolate(left, known_fails=True)
+            _isolate(right, known_fails=False)
+
+    _isolate(active_groups, known_fails=True)
+    if not safe:
+        return None, probes_used
+    candidate = {
+        gid: (int(seed[gid]) if gid in safe else int(c_base[gid]))
+        for gid in group_ids
+    }
+    return candidate, probes_used
+
+
 def _is_strictly_faster(
     candidate: LatencyStats,
     incumbent: LatencyStats,
@@ -409,7 +563,7 @@ def _violates_monotonicity_floor(
     alpha: float,
 ) -> bool:
     """Return ``True`` when *candidate* regresses relative to *baseline*."""
-    if candidate.p50_ms > baseline.p50_ms:
+    if candidate.p50_ms >= baseline.p50_ms:
         return True
     cmp = compare_latencies(baseline, candidate, alpha=alpha)
     return bool(cmp.is_significant and cmp.diff_ms > 0.0)
@@ -428,6 +582,9 @@ def _resolve_whole_graph_disk_backed(
     check_output_finite: bool,
     min_sqnr_db: float | None,
     min_cosine: float | None,
+    extra_seeds: Sequence[Mapping[str, int]] | None,
+    allowed_candidates_by_group: Mapping[str, Sequence[int]] | None,
+    max_parity_bisect_probes: int,
     workspace: DiskBackedWorkspace,
     weight_store: ExternalWeightStore,
     output_path: Path | None,
@@ -448,6 +605,7 @@ def _resolve_whole_graph_disk_backed(
         evaluations_used: int,
         fell_back_to_baseline: bool,
         rejected_for_parity: int,
+        bisect_probes_used: int = 0,
     ) -> Stage2ResolutionResult:
         if output_path is not None:
             win_model, _ = materialize_onnx(
@@ -496,6 +654,7 @@ def _resolve_whole_graph_disk_backed(
             fell_back_to_baseline=fell_back_to_baseline,
             lockfile=lockfile,
             rejected_for_parity=rejected_for_parity,
+            bisect_probes_used=bisect_probes_used,
         )
 
     def _materialize_to_path(choices: Mapping[str, int], label: str) -> Path:
@@ -544,6 +703,8 @@ def _resolve_whole_graph_disk_backed(
     eval_cache: dict[tuple[tuple[str, int], ...], LatencyStats] = {}
     evaluations_used = 0
     rejected_for_parity = 0
+    bisect_probes_used = 0
+    bisect_probe_cache: dict[tuple[tuple[str, int], ...], bool] = {}
     parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
     oracle_providers = getattr(oracle, "providers", None)
     if oracle_providers is None:
@@ -554,9 +715,11 @@ def _resolve_whole_graph_disk_backed(
             oracle_providers = getattr(inner_oracle, "providers", None)
     base_ref_outputs: list[np.ndarray] | None = None
     baseline_prec_indices = _extract_baseline_prec_indices(working_ponnx.graph)
+    allowed_sets = _normalize_allowed_candidates(
+        group_ids, num_candidates, allowed_candidates_by_group
+    )
 
-    def _passes_parity(cand_path: Path, choices: Mapping[str, int]) -> bool:
-        nonlocal rejected_for_parity
+    def _check_parity_path(cand_path: Path, choices: Mapping[str, int]) -> bool:
         if not parity_enabled or choices == c_base:
             return True
         cand_outputs = _run_ort_outputs(
@@ -566,7 +729,6 @@ def _resolve_whole_graph_disk_backed(
             external_data_threshold_bytes=external_data_threshold_bytes,
         )
         if cand_outputs is None:
-            rejected_for_parity += 1
             return False
         if base_ref_outputs is None:
             if check_output_finite:
@@ -574,22 +736,31 @@ def _resolve_whole_graph_disk_backed(
                     if np.issubdtype(cand_arr.dtype, np.floating) and not bool(
                         np.isfinite(cand_arr).all()
                     ):
-                        rejected_for_parity += 1
                         return False
             if min_sqnr_db is not None or min_cosine is not None:
-                rejected_for_parity += 1
                 return False
             return True
-        ok = _outputs_pass_parity_gate(
+        return _outputs_pass_parity_gate(
             base_ref_outputs,
             cand_outputs,
             check_finite=check_output_finite,
             min_sqnr_db=min_sqnr_db,
             min_cosine=min_cosine,
         )
+
+    def _passes_parity(cand_path: Path, choices: Mapping[str, int]) -> bool:
+        nonlocal rejected_for_parity
+        ok = _check_parity_path(cand_path, choices)
         if not ok:
             rejected_for_parity += 1
         return ok
+
+    def _probe_parity_path(choices: dict[str, int]) -> bool:
+        probe_path = _materialize_to_path(choices, "s2_bisect")
+        try:
+            return _check_parity_path(probe_path, choices)
+        finally:
+            workspace.remove_file(probe_path)
 
     def _evaluate_path(
         choices: Mapping[str, int],
@@ -624,6 +795,35 @@ def _resolve_whole_graph_disk_backed(
         finally:
             workspace.remove_file(check_path)
 
+    def _try_bisect_fast_seed(seed: Mapping[str, int]) -> None:
+        nonlocal best_choices, best_stats, bisect_probes_used
+        if not parity_enabled or base_ref_outputs is None:
+            return
+        remaining = max_parity_bisect_probes - bisect_probes_used
+        if remaining <= 0:
+            return
+        cand, used = _find_parity_safe_fast_seed(
+            seed,
+            c_base,
+            group_ids,
+            _probe_parity_path,
+            max_probes=remaining,
+            probe_cache=bisect_probe_cache,
+        )
+        bisect_probes_used += used
+        if cand is None:
+            return
+        cand_key = tuple((gid, cand[gid]) for gid in group_ids)
+        if cand_key in eval_cache:
+            return
+        safe_eval = _evaluate_path(cand, "s2_bisect_win")
+        if safe_eval is None:
+            return
+        safe_path, safe_stats = safe_eval
+        if _accept_if_better(cand, safe_path, safe_stats, best_stats, "s2_bisect_p"):
+            best_choices = dict(cand)
+            best_stats = safe_stats
+
     base_eval = _evaluate_path(c_base, "s2_base")
     assert base_eval is not None
     base_path, baseline_stats = base_eval
@@ -652,6 +852,7 @@ def _resolve_whole_graph_disk_backed(
                 evaluations_used=evaluations_used,
                 fell_back_to_baseline=True,
                 rejected_for_parity=rejected_for_parity,
+                bisect_probes_used=bisect_probes_used,
             )
         init_path, init_stats = init_eval
         if _accept_if_better(c_init, init_path, init_stats, baseline_stats, "s2_init_p"):
@@ -659,8 +860,13 @@ def _resolve_whole_graph_disk_backed(
             best_stats = init_stats
         else:
             fell_back_from_init = True
+            if _is_strictly_faster(init_stats, baseline_stats, alpha):
+                _try_bisect_fast_seed(c_init)
 
-    c_uniform_top: dict[str, int] = {gid: num_candidates[gid] - 1 for gid in group_ids}
+    c_uniform_top: dict[str, int] = {
+        gid: max(allowed_sets[gid]) if allowed_sets is not None else num_candidates[gid] - 1
+        for gid in group_ids
+    }
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
         top_eval = _evaluate_path(c_uniform_top, "s2_top")
         if top_eval is not None:
@@ -668,12 +874,18 @@ def _resolve_whole_graph_disk_backed(
             if _accept_if_better(c_uniform_top, top_path, top_stats, best_stats, "s2_top_p"):
                 best_choices = dict(c_uniform_top)
                 best_stats = top_stats
+            elif _is_strictly_faster(top_stats, best_stats, alpha):
+                _try_bisect_fast_seed(c_uniform_top)
 
     c_uniform_base_prec: dict[str, int] = {
         gid: baseline_prec_indices.get(gid, 0) for gid in group_ids
     }
+    bp_allowed = allowed_sets is None or all(
+        c_uniform_base_prec[gid] in allowed_sets[gid] for gid in group_ids
+    )
     if (
         len(group_ids) >= 2
+        and bp_allowed
         and any(v != 0 for v in c_uniform_base_prec.values())
         and c_uniform_base_prec not in (c_base, c_init, c_uniform_top)
     ):
@@ -683,6 +895,24 @@ def _resolve_whole_graph_disk_backed(
             if _accept_if_better(c_uniform_base_prec, bp_path, bp_stats, best_stats, "s2_bprec_p"):
                 best_choices = dict(c_uniform_base_prec)
                 best_stats = bp_stats
+            elif _is_strictly_faster(bp_stats, best_stats, alpha):
+                _try_bisect_fast_seed(c_uniform_base_prec)
+
+    for norm_seed in _normalize_extra_seeds(
+        group_ids,
+        num_candidates,
+        extra_seeds,
+        (c_base, c_init, c_uniform_top, c_uniform_base_prec),
+    ):
+        seed_eval = _evaluate_path(norm_seed, "s2_xseed")
+        if seed_eval is None:
+            break
+        seed_path, seed_stats = seed_eval
+        if _accept_if_better(norm_seed, seed_path, seed_stats, best_stats, "s2_xseed_p"):
+            best_choices = dict(norm_seed)
+            best_stats = seed_stats
+        elif _is_strictly_faster(seed_stats, best_stats, alpha):
+            _try_bisect_fast_seed(norm_seed)
 
     group_stats: dict[str, float] = {
         gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
@@ -702,7 +932,15 @@ def _resolve_whole_graph_disk_backed(
         adjacent_pairs, inferred_pairs, set(group_ids)
     )
     candidate_orders = {
-        gid: _candidate_order(gid, num_candidates[gid], stage1_result.rankings)
+        gid: (
+            [
+                idx
+                for idx in _candidate_order(gid, num_candidates[gid], stage1_result.rankings)
+                if idx in set(allowed_sets[gid])
+            ]
+            if allowed_sets is not None
+            else _candidate_order(gid, num_candidates[gid], stage1_result.rankings)
+        )
         for gid in group_ids
     }
 
@@ -766,8 +1004,8 @@ def _resolve_whole_graph_disk_backed(
     fell_back_to_baseline = fell_back_from_init and best_choices == c_base
     if best_choices != c_base:
         floor_violated = (
-            best_stats.p50_ms > baseline_stats.p50_ms
-            or _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
+            _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
+            or not _is_strictly_faster(best_stats, baseline_stats, alpha)
         )
         if not floor_violated:
             win_check_path = _materialize_to_path(best_choices, "s2_floor")
@@ -787,6 +1025,7 @@ def _resolve_whole_graph_disk_backed(
         evaluations_used=evaluations_used,
         fell_back_to_baseline=fell_back_to_baseline,
         rejected_for_parity=rejected_for_parity,
+        bisect_probes_used=bisect_probes_used,
     )
 
 
@@ -805,6 +1044,7 @@ def resolve_whole_graph(
     min_cosine: float | None = None,
     extra_seeds: Sequence[Mapping[str, int]] | None = None,
     allowed_candidates_by_group: Mapping[str, Sequence[int]] | None = None,
+    max_parity_bisect_probes: int = 24,
     base_dir: Path | str | None = None,
     disk_workspace: DiskBackedWorkspace | None = None,
     external_weight_store: ExternalWeightStore | None = None,
@@ -840,6 +1080,14 @@ def resolve_whole_graph(
     """
     if isinstance(max_evaluations, bool) or not isinstance(max_evaluations, int) or max_evaluations < 1:
         raise ValueError(f"max_evaluations must be an integer >= 1, got {max_evaluations!r}")
+    if (
+        isinstance(max_parity_bisect_probes, bool)
+        or not isinstance(max_parity_bisect_probes, int)
+        or max_parity_bisect_probes < 0
+    ):
+        raise ValueError(
+            f"max_parity_bisect_probes must be an integer >= 0, got {max_parity_bisect_probes!r}"
+        )
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
 
@@ -863,6 +1111,9 @@ def resolve_whole_graph(
             check_output_finite=check_output_finite,
             min_sqnr_db=min_sqnr_db,
             min_cosine=min_cosine,
+            extra_seeds=extra_seeds,
+            allowed_candidates_by_group=allowed_candidates_by_group,
+            max_parity_bisect_probes=max_parity_bisect_probes,
             workspace=disk_workspace,
             weight_store=ws_store,
             output_path=resolved_out_path,
@@ -884,6 +1135,9 @@ def resolve_whole_graph(
                 check_output_finite=check_output_finite,
                 min_sqnr_db=min_sqnr_db,
                 min_cosine=min_cosine,
+                extra_seeds=extra_seeds,
+                allowed_candidates_by_group=allowed_candidates_by_group,
+                max_parity_bisect_probes=max_parity_bisect_probes,
                 workspace=owned_ws,
                 weight_store=owned_store,
                 output_path=resolved_out_path,
@@ -936,6 +1190,8 @@ def resolve_whole_graph(
     eval_cache: dict[tuple[tuple[str, int], ...], LatencyStats] = {}
     evaluations_used = 0
     rejected_for_parity = 0
+    bisect_probes_used = 0
+    bisect_probe_cache: dict[tuple[tuple[str, int], ...], bool] = {}
     parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
     oracle_providers = getattr(oracle, "providers", None)
     if oracle_providers is None:
@@ -946,6 +1202,9 @@ def resolve_whole_graph(
             oracle_providers = getattr(inner_oracle, "providers", None)
     base_ref_outputs: list[np.ndarray] | None = None
     baseline_prec_indices = _extract_baseline_prec_indices(working_ponnx.graph)
+    allowed_sets = _normalize_allowed_candidates(
+        group_ids, num_candidates, allowed_candidates_by_group
+    )
 
     def _materialize(choices: Mapping[str, int]) -> ModelProto:
         model, _ = materialize_onnx(
@@ -958,13 +1217,11 @@ def resolve_whole_graph(
         )
         return model
 
-    def _passes_parity(model: ModelProto, choices: Mapping[str, int]) -> bool:
-        nonlocal rejected_for_parity
+    def _check_parity_mem(model: ModelProto, choices: Mapping[str, int]) -> bool:
         if not parity_enabled or choices == c_base:
             return True
         cand_outputs = _run_ort_outputs(model, input_feed, providers=oracle_providers)
         if cand_outputs is None:
-            rejected_for_parity += 1
             return False
         if base_ref_outputs is None:
             if check_output_finite:
@@ -972,22 +1229,27 @@ def resolve_whole_graph(
                     if np.issubdtype(cand_arr.dtype, np.floating) and not bool(
                         np.isfinite(cand_arr).all()
                     ):
-                        rejected_for_parity += 1
                         return False
             if min_sqnr_db is not None or min_cosine is not None:
-                rejected_for_parity += 1
                 return False
             return True
-        ok = _outputs_pass_parity_gate(
+        return _outputs_pass_parity_gate(
             base_ref_outputs,
             cand_outputs,
             check_finite=check_output_finite,
             min_sqnr_db=min_sqnr_db,
             min_cosine=min_cosine,
         )
+
+    def _passes_parity(model: ModelProto, choices: Mapping[str, int]) -> bool:
+        nonlocal rejected_for_parity
+        ok = _check_parity_mem(model, choices)
         if not ok:
             rejected_for_parity += 1
         return ok
+
+    def _probe_parity_mem(choices: dict[str, int]) -> bool:
+        return _check_parity_mem(_materialize(choices), choices)
 
     def _evaluate(
         choices: Mapping[str, int], *, enable_profiling: bool = False
@@ -1003,6 +1265,38 @@ def resolve_whole_graph(
         evaluations_used += 1
         eval_cache[key] = stats
         return model, stats
+
+    def _try_bisect_fast_seed(seed: Mapping[str, int]) -> None:
+        nonlocal best_choices, best_model, best_stats, bisect_probes_used
+        if not parity_enabled or base_ref_outputs is None:
+            return
+        remaining = max_parity_bisect_probes - bisect_probes_used
+        if remaining <= 0:
+            return
+        cand, used = _find_parity_safe_fast_seed(
+            seed,
+            c_base,
+            group_ids,
+            _probe_parity_mem,
+            max_probes=remaining,
+            probe_cache=bisect_probe_cache,
+        )
+        bisect_probes_used += used
+        if cand is None:
+            return
+        cand_key = tuple((gid, cand[gid]) for gid in group_ids)
+        if cand_key in eval_cache:
+            return
+        safe_eval = _evaluate(cand)
+        if safe_eval is None:
+            return
+        safe_model, safe_stats = safe_eval
+        if _is_strictly_faster(safe_stats, best_stats, alpha):
+            safe_model_mat = safe_model if safe_model is not None else _materialize(cand)
+            if _passes_parity(safe_model_mat, cand):
+                best_choices = dict(cand)
+                best_model = safe_model_mat
+                best_stats = safe_stats
 
     base_eval = _evaluate(c_base, enable_profiling=False)
     assert base_eval is not None  # max_evaluations >= 1 guarantees baseline runs
@@ -1033,6 +1327,7 @@ def resolve_whole_graph(
                 fell_back_to_baseline=True,
                 lockfile=lockfile,
                 rejected_for_parity=rejected_for_parity,
+                bisect_probes_used=bisect_probes_used,
             )
         init_model, init_stats = init_eval
         init_model_mat = init_model if init_model is not None else _materialize(c_init)
@@ -1047,34 +1342,10 @@ def resolve_whole_graph(
             best_model = base_model
             best_stats = baseline_stats
             fell_back_from_init = True
+            if _is_strictly_faster(init_stats, baseline_stats, alpha):
+                _try_bisect_fast_seed(c_init)
     # Drop extra reference to base_model when best_model already moved on.
     del base_model
-
-    # Normalize optional allowed candidate pools per group (e.g. TRT pruning).
-    allowed_sets: dict[str, list[int]] | None = None
-    if allowed_candidates_by_group is not None:
-        allowed_sets = {}
-        for gid in group_ids:
-            if gid in allowed_candidates_by_group:
-                deduped: list[int] = []
-                seen_allowed: set[int] = set()
-                for raw_idx in allowed_candidates_by_group[gid]:
-                    idx = int(raw_idx)
-                    if idx < 0 or idx >= num_candidates[gid]:
-                        raise ValueError(
-                            f"allowed_candidates_by_group[{gid!r}] index {idx} out of range "
-                            f"[0, {num_candidates[gid]})"
-                        )
-                    if idx not in seen_allowed:
-                        seen_allowed.add(idx)
-                        deduped.append(idx)
-                if not deduped:
-                    raise ValueError(
-                        f"allowed_candidates_by_group[{gid!r}] must contain at least one index"
-                    )
-                allowed_sets[gid] = deduped
-            else:
-                allowed_sets[gid] = list(range(num_candidates[gid]))
 
     # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
     # eliminate internal boundary Cast round-trips in a single step.
@@ -1092,6 +1363,8 @@ def resolve_whole_graph(
                     best_choices = dict(c_uniform_top)
                     best_model = top_model_mat
                     best_stats = top_stats
+                else:
+                    _try_bisect_fast_seed(c_uniform_top)
 
     # 1c. Evaluate uniform baseline-precision seed (e.g. v1.1 all-base-FP16) so
     # structural precision alternatives can never starve or regress vs baseline precision.
@@ -1118,37 +1391,28 @@ def resolve_whole_graph(
                     best_choices = dict(c_uniform_base_prec)
                     best_model = bp_model_mat
                     best_stats = bp_stats
+                else:
+                    _try_bisect_fast_seed(c_uniform_base_prec)
 
     # 1d. Evaluate optional backend-specific boundary seeds (e.g. TRT Myelin).
-    if extra_seeds:
-        seen_seed_keys: set[tuple[tuple[str, int], ...]] = {
-            tuple((gid, seed[gid]) for gid in group_ids)
-            for seed in (c_base, c_init, c_uniform_top, c_uniform_base_prec)
-        }
-        for raw_seed in extra_seeds:
-            norm_seed: dict[str, int] = {}
-            for gid in group_ids:
-                choice = int(raw_seed.get(gid, 0))
-                if choice < 0 or choice >= num_candidates[gid]:
-                    raise ValueError(
-                        f"extra_seeds choice {choice} out of range [0, {num_candidates[gid]}) "
-                        f"for group {gid!r}"
-                    )
-                norm_seed[gid] = choice
-            seed_key = tuple((gid, norm_seed[gid]) for gid in group_ids)
-            if seed_key in seen_seed_keys:
-                continue
-            seen_seed_keys.add(seed_key)
-            seed_eval = _evaluate(norm_seed)
-            if seed_eval is None:
-                break
-            seed_model, seed_stats = seed_eval
-            if _is_strictly_faster(seed_stats, best_stats, alpha):
-                seed_model_mat = seed_model if seed_model is not None else _materialize(norm_seed)
-                if _passes_parity(seed_model_mat, norm_seed):
-                    best_choices = dict(norm_seed)
-                    best_model = seed_model_mat
-                    best_stats = seed_stats
+    for norm_seed in _normalize_extra_seeds(
+        group_ids,
+        num_candidates,
+        extra_seeds,
+        (c_base, c_init, c_uniform_top, c_uniform_base_prec),
+    ):
+        seed_eval = _evaluate(norm_seed)
+        if seed_eval is None:
+            break
+        seed_model, seed_stats = seed_eval
+        if _is_strictly_faster(seed_stats, best_stats, alpha):
+            seed_model_mat = seed_model if seed_model is not None else _materialize(norm_seed)
+            if _passes_parity(seed_model_mat, norm_seed):
+                best_choices = dict(norm_seed)
+                best_model = seed_model_mat
+                best_stats = seed_stats
+            else:
+                _try_bisect_fast_seed(norm_seed)
 
     group_stats: dict[str, float] = {
         gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
@@ -1252,8 +1516,8 @@ def resolve_whole_graph(
     # and the selected graph satisfies the active parity gate.
     fell_back_to_baseline = fell_back_from_init and best_choices == c_base
     if best_choices != c_base and (
-        best_stats.p50_ms > baseline_stats.p50_ms
-        or _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
+        _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
+        or not _is_strictly_faster(best_stats, baseline_stats, alpha)
         or not _passes_parity(best_model, best_choices)
     ):
         best_choices = dict(c_base)
@@ -1276,4 +1540,5 @@ def resolve_whole_graph(
         fell_back_to_baseline=fell_back_to_baseline,
         lockfile=lockfile,
         rejected_for_parity=rejected_for_parity,
+        bisect_probes_used=bisect_probes_used,
     )
