@@ -217,7 +217,12 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "multistream_zipper_layer_norm_batch"
         | "multistream_zipper_rms_norm_batch"
         | "multistream_zipper_whole_block_batch"
-        | "multistream_zipper_unbatch" => RuleClass::Bridge,
+        | "multistream_zipper_unbatch"
+        | "swiglu_horizontal_fuse"
+        | "geglu_horizontal_fuse"
+        | "layernorm_affine_absorption_linear"
+        | "layernorm_affine_absorption_linear_no_bias"
+        | "rmsnorm_affine_absorption_linear" => RuleClass::Bridge,
         _ => match name.strip_prefix("layout_canonical_") {
             Some(op) if LAYOUT_CANONICAL_OPS.contains(&op) => RuleClass::Shrinking,
             _ => RuleClass::Bridge,

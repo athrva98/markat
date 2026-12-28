@@ -588,7 +588,7 @@ def test_stage2_helper_edge_branches() -> None:
 
 
 def test_stage2_uniform_top_fallback_when_faster_p50_overlaps_ci() -> None:
-    """When uniform top seed has lower p50_ms but overlapping CI vs best, line 578-580 selects it."""
+    """When uniform top seed has lower p50_ms but overlapping CI vs best, stay on baseline."""
     ponnx_model, _ = _make_two_site_ponnx(num_cands_a=2, num_cands_b=2)
 
     class _OverlappingOracle:
@@ -606,8 +606,7 @@ def test_stage2_uniform_top_fallback_when_faster_p50_overlaps_ci() -> None:
                 return compute_latency_stats([10.0] * 10, seed=0)
             if sig == ("Sigmoid", "Tanh"):
                 # p50=9.95 < 10.0, mean=9.99 < 10.0, CI overlaps 10.0 so
-                # _is_strictly_faster returns False while top_eval_saved is retained
-                # and _violates_monotonicity_floor also returns False.
+                # _is_strictly_faster rejects it under the strict zero-regression gate.
                 return compute_latency_stats([9.95] * 6 + [10.05] * 4, seed=0)
             return compute_latency_stats([12.0] * 10, seed=0)
 
@@ -623,9 +622,9 @@ def test_stage2_uniform_top_fallback_when_faster_p50_overlaps_ci() -> None:
         {"model_in": np.ones((1, 4), dtype=np.float32)},
         max_evaluations=10,
     )
-    assert result.winning_choices == {"grp_a": 1, "grp_b": 1}
-    assert result.winning_stats.p50_ms == pytest.approx(9.95)
-    assert result.fell_back_to_baseline is False
+    assert result.winning_choices == {"grp_a": 0, "grp_b": 0}
+    assert result.winning_stats.p50_ms == pytest.approx(10.0)
+    assert result.fell_back_to_baseline is True
 
 
 def test_stage2_pair_swap_improvement_and_budget_exhaustion() -> None:

@@ -8,6 +8,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import copy
 from dataclasses import dataclass
+import json
+from pathlib import Path
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -17,8 +20,10 @@ from onnx import GraphProto, ModelProto
 from markat.benchmark.oracle import LatencyStats, RuntimeOracle, compare_latencies
 from markat.benchmark.profiler_attribution import rank_groups_with_optional_profile
 from markat.ponnx.materializer import (
+    EXTERNAL_DATA_THRESHOLD_BYTES,
     PonnXLockfile,
     _extract_base_weights,
+    estimate_proto_bytes,
     materialize_onnx,
 )
 from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN, read_weight_recipes
@@ -47,6 +52,8 @@ def _run_ort_outputs(
     model: ModelProto,
     input_feed: Any,
     providers: Sequence[str] | None = None,
+    *,
+    external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
 ) -> list[np.ndarray] | None:
     """Execute *model* once in ONNX Runtime and return outputs, or ``None`` if unusable."""
     if not isinstance(input_feed, Mapping) or not input_feed:
@@ -61,7 +68,44 @@ def _run_ort_outputs(
         attempts.append(["CPUExecutionProvider"])
     try:
         import onnxruntime as ort
+    except Exception:
+        return None
 
+    use_external = estimate_proto_bytes(model) >= external_data_threshold_bytes
+    if use_external:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_onnx = Path(tmpdir) / "model.onnx"
+            clone = ModelProto()
+            clone.CopyFrom(model)
+            try:
+                onnx.save_model(
+                    clone,
+                    str(tmp_onnx),
+                    save_as_external_data=True,
+                    all_tensors_to_one_file=True,
+                    location="model.onnx.data",
+                    size_threshold=1024,
+                )
+            except Exception:
+                return None
+            for attempt_eps in attempts:
+                try:
+                    so = ort.SessionOptions()
+                    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    sess = ort.InferenceSession(str(tmp_onnx), sess_options=so, providers=attempt_eps)
+                    feed = {
+                        vi.name: np.asarray(input_feed[vi.name])
+                        for vi in sess.get_inputs()
+                        if vi.name in input_feed
+                    }
+                    if len(feed) != len(sess.get_inputs()):
+                        return None
+                    return [np.asarray(out) for out in sess.run(None, feed)]
+                except Exception:
+                    continue
+        return None
+
+    try:
         model_bytes = model.SerializeToString()
     except Exception:
         return None
@@ -123,6 +167,68 @@ def _outputs_pass_parity_gate(
             elif diff_norm > 0.0:
                 return False
     return True
+
+
+def _check_model_safe(
+    model: ModelProto,
+    *,
+    external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
+) -> None:
+    """Run ``onnx.checker.check_model`` safely even when *model* exceeds 2 GiB."""
+    if estimate_proto_bytes(model) < external_data_threshold_bytes:
+        onnx.checker.check_model(model)
+        return
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_onnx = Path(tmpdir) / "model.onnx"
+        clone = ModelProto()
+        clone.CopyFrom(model)
+        onnx.save_model(
+            clone,
+            str(tmp_onnx),
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location="model.onnx.data",
+            size_threshold=1024,
+        )
+        onnx.checker.check_model(str(tmp_onnx))
+
+
+def _extract_baseline_prec_indices(graph: GraphProto) -> dict[str, int]:
+    """Return first baseline-precision candidate index per choice group when metadata declares it."""
+    baseline_prec_idx: dict[str, int] = {}
+    for node in graph.node:
+        if node.op_type != CHOICE_SITE_OP or node.domain != PONNX_DOMAIN:
+            continue
+        group_id = next(
+            (attr.s.decode("utf-8") for attr in node.attribute if attr.name == "choice_group_id"),
+            "",
+        )
+        if not group_id or group_id in baseline_prec_idx:
+            continue
+        meta_attr = next(
+            (attr for attr in node.attribute if attr.name == "candidate_meta_json"),
+            None,
+        )
+        if meta_attr is None:
+            continue
+        first_prec_fallback: int | None = None
+        found_baseline_source = False
+        for idx, raw_meta in enumerate(meta_attr.strings):
+            try:
+                parsed = json.loads(raw_meta.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            if parsed.get("precision_source") == "baseline":
+                baseline_prec_idx[group_id] = idx
+                found_baseline_source = True
+                break
+            if first_prec_fallback is None and "precision" in parsed:
+                first_prec_fallback = idx
+        if not found_baseline_source and first_prec_fallback is not None:
+            baseline_prec_idx[group_id] = first_prec_fallback
+    return baseline_prec_idx
 
 
 def _prepare_working_ponnx(
@@ -362,7 +468,7 @@ def resolve_whole_graph(
             )
         c_init[gid] = choice
 
-    eval_cache: dict[tuple[tuple[str, int], ...], tuple[ModelProto, LatencyStats]] = {}
+    eval_cache: dict[tuple[tuple[str, int], ...], LatencyStats] = {}
     evaluations_used = 0
     rejected_for_parity = 0
     parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
@@ -374,6 +480,18 @@ def resolve_whole_graph(
         if inner_oracle is not None:
             oracle_providers = getattr(inner_oracle, "providers", None)
     base_ref_outputs: list[np.ndarray] | None = None
+    baseline_prec_indices = _extract_baseline_prec_indices(working_ponnx.graph)
+
+    def _materialize(choices: Mapping[str, int]) -> ModelProto:
+        model, _ = materialize_onnx(
+            working_ponnx,
+            choices,
+            validate_input=False,
+            check_model=False,
+            recipe_table=cached_recipe_table,
+            base_weights=cached_base_weights,
+        )
+        return model
 
     def _passes_parity(model: ModelProto, choices: Mapping[str, int]) -> bool:
         nonlocal rejected_for_parity
@@ -408,29 +526,23 @@ def resolve_whole_graph(
 
     def _evaluate(
         choices: Mapping[str, int], *, enable_profiling: bool = False
-    ) -> tuple[ModelProto, LatencyStats] | None:
+    ) -> tuple[ModelProto | None, LatencyStats] | None:
         nonlocal evaluations_used
         key = tuple((gid, choices[gid]) for gid in group_ids)
         if key in eval_cache:
-            return eval_cache[key]
+            return None, eval_cache[key]
         if evaluations_used >= max_evaluations:
             return None
-        model, _ = materialize_onnx(
-            working_ponnx,
-            choices,
-            validate_input=False,
-            check_model=False,
-            recipe_table=cached_recipe_table,
-            base_weights=cached_base_weights,
-        )
+        model = _materialize(choices)
         stats = oracle.benchmark(model, input_feed, enable_profiling=enable_profiling)
         evaluations_used += 1
-        eval_cache[key] = (model, stats)
+        eval_cache[key] = stats
         return model, stats
 
     base_eval = _evaluate(c_base, enable_profiling=False)
     assert base_eval is not None  # max_evaluations >= 1 guarantees baseline runs
     base_model, baseline_stats = base_eval
+    assert base_model is not None
     if parity_enabled:
         base_ref_outputs = _run_ort_outputs(base_model, input_feed, providers=oracle_providers)
 
@@ -442,7 +554,7 @@ def resolve_whole_graph(
     else:
         init_eval = _evaluate(c_init, enable_profiling=False)
         if init_eval is None:
-            onnx.checker.check_model(base_model)
+            _check_model_safe(base_model)
             lockfile = PonnXLockfile(
                 choices=dict(c_base),
                 measured_latency_ms=baseline_stats.p50_ms,
@@ -458,30 +570,56 @@ def resolve_whole_graph(
                 rejected_for_parity=rejected_for_parity,
             )
         init_model, init_stats = init_eval
-        if init_stats.p50_ms < baseline_stats.p50_ms and _passes_parity(init_model, c_init):
+        init_model_mat = init_model if init_model is not None else _materialize(c_init)
+        if _is_strictly_faster(init_stats, baseline_stats, alpha) and _passes_parity(
+            init_model_mat, c_init
+        ):
             best_choices = dict(c_init)
-            best_model = init_model
+            best_model = init_model_mat
             best_stats = init_stats
         else:
             best_choices = dict(c_base)
             best_model = base_model
             best_stats = baseline_stats
             fell_back_from_init = True
+    # Drop extra reference to base_model when best_model already moved on.
+    del base_model
 
     # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
     # eliminate internal boundary Cast round-trips in a single step.
     c_uniform_top: dict[str, int] = {gid: num_candidates[gid] - 1 for gid in group_ids}
-    top_eval_saved: tuple[ModelProto, LatencyStats] | None = None
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
         top_eval = _evaluate(c_uniform_top)
         if top_eval is not None:
             top_model, top_stats = top_eval
-            if _passes_parity(top_model, c_uniform_top):
-                top_eval_saved = top_eval
-                if _is_strictly_faster(top_stats, best_stats, alpha):
+            if _is_strictly_faster(top_stats, best_stats, alpha):
+                top_model_mat = top_model if top_model is not None else _materialize(c_uniform_top)
+                if _passes_parity(top_model_mat, c_uniform_top):
                     best_choices = dict(c_uniform_top)
-                    best_model = top_model
+                    best_model = top_model_mat
                     best_stats = top_stats
+
+    # 1c. Evaluate uniform baseline-precision seed (e.g. v1.1 all-base-FP16) so
+    # structural precision alternatives can never starve or regress vs baseline precision.
+    c_uniform_base_prec: dict[str, int] = {
+        gid: baseline_prec_indices.get(gid, 0) for gid in group_ids
+    }
+    if (
+        len(group_ids) >= 2
+        and any(v != 0 for v in c_uniform_base_prec.values())
+        and c_uniform_base_prec not in (c_base, c_init, c_uniform_top)
+    ):
+        bp_eval = _evaluate(c_uniform_base_prec)
+        if bp_eval is not None:
+            bp_model, bp_stats = bp_eval
+            if _is_strictly_faster(bp_stats, best_stats, alpha):
+                bp_model_mat = (
+                    bp_model if bp_model is not None else _materialize(c_uniform_base_prec)
+                )
+                if _passes_parity(bp_model_mat, c_uniform_base_prec):
+                    best_choices = dict(c_uniform_base_prec)
+                    best_model = bp_model_mat
+                    best_stats = bp_stats
 
     group_stats: dict[str, float] = {
         gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
@@ -522,14 +660,14 @@ def resolve_whole_graph(
                     budget_exhausted = True
                     break
                 trial_model, trial_stats = result
-                if _is_strictly_faster(trial_stats, best_stats, alpha) and _passes_parity(
-                    trial_model, trial
-                ):
-                    best_choices = trial
-                    best_model = trial_model
-                    best_stats = trial_stats
-                    current_idx = cand_idx
-                    improved = True
+                if _is_strictly_faster(trial_stats, best_stats, alpha):
+                    trial_model_mat = trial_model if trial_model is not None else _materialize(trial)
+                    if _passes_parity(trial_model_mat, trial):
+                        best_choices = trial
+                        best_model = trial_model_mat
+                        best_stats = trial_stats
+                        current_idx = cand_idx
+                        improved = True
             if budget_exhausted:
                 break
 
@@ -554,15 +692,17 @@ def resolve_whole_graph(
                         budget_exhausted = True
                         break
                     trial_model, trial_stats = result
-                    if _is_strictly_faster(trial_stats, best_stats, alpha) and _passes_parity(
-                        trial_model, trial
-                    ):
-                        best_choices = trial
-                        best_model = trial_model
-                        best_stats = trial_stats
-                        cur_a = idx_a
-                        cur_b = idx_b
-                        improved = True
+                    if _is_strictly_faster(trial_stats, best_stats, alpha):
+                        trial_model_mat = (
+                            trial_model if trial_model is not None else _materialize(trial)
+                        )
+                        if _passes_parity(trial_model_mat, trial):
+                            best_choices = trial
+                            best_model = trial_model_mat
+                            best_stats = trial_stats
+                            cur_a = idx_a
+                            cur_b = idx_b
+                            improved = True
                 if budget_exhausted:
                     break
             if budget_exhausted:
@@ -570,14 +710,6 @@ def resolve_whole_graph(
 
         if not improved:
             break
-
-    # 2b. Never end worse than the uniform all-top-candidate seed when it was faster.
-    if top_eval_saved is not None:
-        top_model, top_stats = top_eval_saved
-        if best_choices != c_uniform_top and top_stats.p50_ms < best_stats.p50_ms:
-            best_choices = dict(c_uniform_top)
-            best_model = top_model
-            best_stats = top_stats
 
     # 3. Hard monotonicity & parity floor: emit c_star only if L(c_star) <= L(c_base)
     # and the selected graph satisfies the active parity gate.
@@ -588,11 +720,11 @@ def resolve_whole_graph(
         or not _passes_parity(best_model, best_choices)
     ):
         best_choices = dict(c_base)
-        best_model = base_model
+        best_model = _materialize(c_base)
         best_stats = baseline_stats
         fell_back_to_baseline = True
 
-    onnx.checker.check_model(best_model)
+    _check_model_safe(best_model)
 
     lockfile = PonnXLockfile(
         choices=dict(best_choices),

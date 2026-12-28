@@ -341,11 +341,53 @@ Across EPIC 20 Phases 1–3, **38 unique real-weight Hugging Face models** verif
 | `HuggingFaceTB/SmolVLM-256M-Instruct` (`vision_model`) | `926.557 → 660.006 ms` | **1.40x** (6.86 dB / 0.893305) | `438.753 → 514.269 ms` | 0.85x | 6.87 dB / 0.893931 | `True` |
 | `Qwen/Qwen2.5-0.5B-Instruct` (prefill) | `75.771 ms` (`112.37 dB` vs PT) | *`valid_ponnx=True`; `m_dyn` hit 2 GiB proto limit* | — | — | — | `True` (base) |
 
-¶ **`SmolLM2-135M-Instruct` FP16 note:** Raw FP32 baseline matches PyTorch at `122.39 dB` (`cos=1.0`), while both TensorRT Myelin FP16 (`0.43 dB`) and CUDA FP16 (`-5.80 dB`) degrade logit parity in pure FP16. Pass `min_sqnr_db` / `min_cosine` to `resolve_ponnx()` to fall back to FP32 when strict accuracy floors apply.
+¶ **`SmolLM2-135M-Instruct` FP16 note:** Prior to the v1.2 RMSNorm FP32 fence, raw FP32 baseline matched PyTorch at `122.39 dB` (`cos=1.0`), while both TensorRT Myelin FP16 (`0.43 dB`) and CUDA FP16 (`-5.80 dB`) degraded logit parity in pure FP16. With the v1.2 RMSNorm FP32 fence (see Section 8 below), **CUDA EP FP16 SQNR is restored to `70.39 dB` (`cos=1.0`, `finite=True`)**. Under TensorRT 10 EP with global `trt_fp16_enable=True`, TensorRT overrides FP32 reduction nodes to FP16 on both baseline and Markat graphs (`0.19 dB`); pass `min_sqnr_db` / `min_cosine` to `resolve_ponnx()` or disable global TRT FP16 when strict accuracy floors apply.
 
 ---
 
-## 8. How to Add a Model
+## 8. v1.2 E-Graph Structural Depth & Blocker Fixes (MKT-1836, MKT-1850)
+
+Measured directly on `v12-dev` (`dece303` on Tesla T4 / `8c63892` on local CPU) with the rebuilt safe Rust extension (`44` unified ported rules, complete `aten.*` / `timm.BatchNormAct2d` lifting, `swiglu_horizontal_fuse`, `geglu_horizontal_fuse`, `layernorm_affine_absorption_linear[_no_bias]`, `rmsnorm_affine_absorption_linear`, `decomposed_attn` FX lowering, `w_neg` / `w_matmul` weight recipes, Option A precision slot reservation + `c_uniform_base_prec` seed, `OUTPUT_TYPE_MISMATCH` guard, `int8_static_qdq` derived-weight calibration, `stage2.py` `ModelProto` RAM-leak fix & strict Welch CI gate, `>2 GiB` end-to-end external-data streaming hash/spill, FP16 RMSNorm FP32 reduction fencing, and `torch 2.13+` `get_attr` unwrapping).
+
+### 8.1 E-Graph Structural Audit (6 Real HF Models, Before vs After)
+
+| Model | Frontend | Lifted Ops (Before → After) | Pareto Sites ≥2 (Before → After) | Lowered Alt Sites (Before → After) | Lowering Errors (Before → After) |
+|---|---|---:|---:|---:|---:|
+| `hustvl/yolos-tiny` | `torch.export` | `0.0% → 98.5%` | `0 → 15` | `0 → 15/15` | `12 (mid) → 0` |
+| `openai/clip-vit-base-patch16` (`vision_model`) | `torch.export` | `0.0% → 98.5%` | `0 → 13` | `0 → 13/13` | `12 (mid) → 0` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `torch.export` | `0.0% → 88.5%` | `0 → 39` | `0 → 39/39` | `0 → 0` |
+| `timm/mobilenetv3_large_100.ra_in1k` | `fx` | `47.4% → 94.6%` | `0 → 28` | `0 → 28/28` | `0 → 0` |
+| `facebook/deit-small-patch16-224` | `torch.export` | `0.0% → 97.4%` | `0 → 19` | `0 → 19/19` | `12 (mid) → 0` |
+| `lerobot/smolvla_base` (`vision_model`) | `torch.export` | `0.0% → 90.7%` | `0 → 26` | `0 → 26/26` | `12 (mid) → 0` |
+
+### 8.2 Local CPU `resolve_ponnx()` (FP32, MLAS-Resolved, Interleaved A-B Timing)
+
+| Model | Nodes (`base → resolved`) | Groups Flipped | MLAS `base → resolved` (Speedup) | MLAS SQNR / Cos | Cross-EP OpenVINO `base → resolved` (Ratio)* | OV SQNR / Cos | Finite |
+|---|---:|---:|---|---|---|---:|---|
+| `timm/mobilenetv3_large_100.ra_in1k` | `210 → 164` (`-46`) | `21/21` | `57.380 → 50.419 ms` (**`1.138x`**) | `122.18 dB / 1.0` | `3.545 → 3.458 ms` (**`1.025x`**) | `119.48 dB / 1.0` | `True` |
+| `hustvl/yolos-tiny` | `668 → 638` (`-30`) | `4/4` | `244.175 → 242.247 ms` (**`1.008x`**) | `123.35 dB / 1.0` | `11.798 → 12.275 ms` (`0.961x`) | `125.16 dB / 1.0` | `True` |
+| `openai/clip-vit-base-patch16` (`vision_model`) | `578 → 542` (`-36`) | `2/2` | `448.894 → 359.482 ms` (**`1.249x`**) | `119.69 dB / 1.0` | `129.661 → 126.980 ms` (**`1.021x`**) | `118.17 dB / 1.0` | `True` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `2849 → 2848` | `12/12` | `229.699 → 234.453 ms` (`0.980x`) | `150.00 dB / 1.0` | `71.883 → 73.150 ms` (`0.983x`) | `138.80 dB / 1.0` | `True` |
+| `Qwen/Qwen2.5-0.5B-Instruct` (`>2 GiB` external data) | `2375 → 2494` | — | *Export/validate/spill + MLAS `150.0 dB / 1.0` verified; protobuf streaming-hash & `OrtEpOracle` spill pass; 16 GB laptop hit ORT `bad allocation` during multi-eval `resolve_ponnx()`* | `150.00 dB / 1.0` | — (skipped) | — | `True` |
+
+*Resolved with `resolve_ponnx(backend="cpu", budget=20, min_sqnr_db=40.0)` and timed with 20 interleaved `(base, resolved)` pairs (16 pairs on OpenVINO EP) to eliminate laptop thermal/frequency drift. \*OpenVINO EP rows evaluate the MLAS-resolved graph cross-EP (not separately resolved with `backend="openvino"`). `HuggingFaceTB/SmolLM2-135M-Instruct` now exports cleanly under `torch 2.13.0+cpu` via `_unwrap_exported_program()` plain `get_attr` copying.*
+
+### 8.3 Tesla T4 `resolve_ponnx()` (CUDA EP Resolved, `budget=20, min_sqnr_db=35.0`, VM `0b74f4`)
+
+| Model | Nodes (`base → resolved`) | Groups Flipped | Rejected | CUDA `base → resolved` (Speedup) | CUDA SQNR / Cos | Cross-EP TRT10 vs Myelin (Informational)* | TRT10 SQNR | Finite |
+|---|---:|---:|---:|---|---|---|---:|---|
+| `timm/mobilenetv3_large_100.ra_in1k` | `210 → 214` | `27/27` | `0` | `2.467 → 1.706 ms` (**`1.446x`**, v1.1: `1.11x`) | `48.45 dB / 0.999993` | `1.632 → 1.643 ms` (`0.993x`) | `47.72 dB` | `True` |
+| `hustvl/yolos-tiny` | `668 → 709` | `5/6` | `0` | `6.368 → 3.225 ms` (**`1.975x`**, v1.1: `1.58x`) | `58.49 dB / 0.999999` | `1.003 → 2.091 ms` (`0.480x`) | `51.34 dB` | `True` |
+| `facebook/deit-small-patch16-224` | `724 → 786` | `7/9` | `0` | `6.412 → 2.513 ms` (**`2.552x`**, v1.1: `1.69x`) | `58.42 dB / 0.999999` | `2.212 → 3.128 ms` (`0.707x`) | `52.08 dB` | `True` |
+| `openai/clip-vit-base-patch16` (`vision_model`) | `578 → 616` | `1/5` | `0` | `13.740 → 4.527 ms` (**`3.035x`**, prior: `0.98x`) | `56.88 dB / 0.999999` | `5.568 → 5.107 ms` (**`1.090x`**) | `47.22 dB` | `True` |
+| `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` (`vision_model`) | `1025 → 1025` | `8/15` | `0` | `40.969 → 15.203 ms` (**`2.695x`**) | `43.96 dB / 0.999980` | `9.276 → 9.485 ms` (`0.978x`) | `37.71 dB` | `True` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `2872 / 2874` | — | — | *Prior `e84204`: `10.611 → 10.195 ms` (`1.04x`; R2 `1.08x`) — `resolve_ponnx()` hit Colab T4 12.7 GB CPU RAM limit (`rc=-9`)* | **`70.39 dB / 1.0`** *(was `-5.80 dB`)* | *Prior `e84204`: `5.002 → 4.978 ms` (`1.00x`; R2 `0.86x`)* | `0.19 dB**` | `True` |
+
+*\*Cross-EP TRT10 rows evaluate the CUDA-resolved graph under `TensorrtExecutionProvider` (`trt_fp16_enable=True`) without running a separate `resolve_ponnx(backend="trt")` pass; `yolos_tiny` and `deit_small_224` reflect CUDA-tuned graph choices plus cold/warm TRT10 variance. `SmolVLM2-500M-Video-Instruct` (`vision_model`) previously failed with `OUTPUT_TYPE_MISMATCH` (`site_0021`) and now validates and resolves cleanly at `2.695x` (`rejected_for_parity=0`). \*\*`SmolLM2-135M` TRT10 global `trt_fp16_enable=True` overrides FP32 RMSNorm reduction nodes to FP16 on both baseline and Markat graphs (`0.19 dB`), while CUDA EP respects the FP32 fence (`70.39 dB`, `cos=1.0`).*
+
+---
+
+## 9. How to Add a Model
 
 Every PR adding or updating a row in this registry must record **real hardware measurements**:
 

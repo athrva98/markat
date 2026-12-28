@@ -117,9 +117,41 @@ def _load_model_proto(model_path_or_proto: Path | str | ModelProto) -> ModelProt
     )
 
 
+def _stream_model_hash(model: ModelProto) -> str:
+    """Deterministically SHA-256 hash a ModelProto without hitting the 2 GiB protobuf limit."""
+    hasher = hashlib.sha256()
+    hasher.update(f"ir:{model.ir_version}".encode("utf-8"))
+    for opset in model.opset_import:
+        hasher.update(f"opset:{opset.domain}:{opset.version}".encode("utf-8"))
+    graph = model.graph
+    for vi in graph.input:
+        hasher.update(b"in:")
+        hasher.update(vi.SerializeToString(deterministic=True))
+    for vo in graph.output:
+        hasher.update(b"out:")
+        hasher.update(vo.SerializeToString(deterministic=True))
+    for node in graph.node:
+        hasher.update(b"nd:")
+        hasher.update(node.SerializeToString(deterministic=True))
+    for init in graph.initializer:
+        hasher.update(f"init:{init.name}:{init.data_type}:{list(init.dims)}:".encode("utf-8"))
+        if init.raw_data:
+            hasher.update(init.raw_data)
+        else:
+            hasher.update(init.SerializeToString(deterministic=True))
+    return hasher.hexdigest()
+
+
 def canonical_model_hash(model_path_or_proto: Path | str | ModelProto) -> str:
     """Compute a deterministic SHA-256 hex digest of an ONNX ``ModelProto``."""
+    from markat.ponnx.materializer import (
+        EXTERNAL_DATA_THRESHOLD_BYTES,
+        estimate_proto_bytes,
+    )
+
     model = _load_model_proto(model_path_or_proto)
+    if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+        return _stream_model_hash(model)
     payload = model.SerializeToString(deterministic=True)
     return hashlib.sha256(payload).hexdigest()
 
@@ -706,8 +738,16 @@ class CachedRuntimeOracle:
         model = _load_model_proto(model_path_or_proto)
         serialized_payload: bytes | None = None
         if isinstance(model_path_or_proto, ModelProto):
-            serialized_payload = model.SerializeToString(deterministic=True)
-            subgraph_hash = hashlib.sha256(serialized_payload).hexdigest()
+            from markat.ponnx.materializer import (
+                EXTERNAL_DATA_THRESHOLD_BYTES,
+                estimate_proto_bytes,
+            )
+
+            if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+                subgraph_hash = _stream_model_hash(model)
+            else:
+                serialized_payload = model.SerializeToString(deterministic=True)
+                subgraph_hash = hashlib.sha256(serialized_payload).hexdigest()
         else:
             subgraph_hash = canonical_model_hash(model)
         key = TimingCacheKey(

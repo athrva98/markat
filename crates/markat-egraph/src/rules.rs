@@ -173,8 +173,8 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
     "multistream_zipper_unbatch",
 ];
 
-/// Ported external pass rules for unified e-graph mode (MKT-1826).
-pub const UNIFIED_PORTED_RULE_NAMES: [&str; 39] = [
+/// Ported external pass rules for unified e-graph mode (MKT-1826, MKT-1850).
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 44] = [
     "detach_elision",
     "decomposed_silu_to_silu_left",
     "decomposed_silu_to_silu_right",
@@ -214,6 +214,11 @@ pub const UNIFIED_PORTED_RULE_NAMES: [&str; 39] = [
     "conv_transpose_bn_fold_no_affine",
     "matmul_horizontal_fuse",
     "matmul_bias_horizontal_fuse",
+    "swiglu_horizontal_fuse",
+    "geglu_horizontal_fuse",
+    "layernorm_affine_absorption_linear",
+    "layernorm_affine_absorption_linear_no_bias",
+    "rmsnorm_affine_absorption_linear",
 ];
 
 /// Layout e-nodes the slot map composes.
@@ -753,6 +758,32 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
             vec![
                 Pattern::op("matmul", vec![x, Pattern::var("w")]),
                 Pattern::var("b"),
+            ],
+        ),
+        "swiglu_horizontal_fuse" | "geglu_horizontal_fuse" => Pattern::op("mul", vec![x, y]),
+        "layernorm_affine_absorption_linear" => Pattern::op(
+            "linear",
+            vec![
+                Pattern::op(
+                    "layer_norm",
+                    vec![x, Pattern::var("gamma"), Pattern::var("beta")],
+                ),
+                Pattern::var("w"),
+                Pattern::var("b"),
+            ],
+        ),
+        "layernorm_affine_absorption_linear_no_bias" => Pattern::op(
+            "linear",
+            vec![
+                Pattern::op("layer_norm", vec![x, Pattern::var("gamma")]),
+                Pattern::var("w"),
+            ],
+        ),
+        "rmsnorm_affine_absorption_linear" => Pattern::op(
+            "linear",
+            vec![
+                Pattern::op("rms_norm", vec![x, Pattern::var("gamma")]),
+                Pattern::var("w"),
             ],
         ),
         _ => return None,
@@ -3433,6 +3464,21 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "conv_transpose_bn_fold_no_affine" => return apply_conv_transpose_bn_fold(eg, cid, 3),
         "matmul_horizontal_fuse" => return apply_matmul_horizontal_fuse(eg, cid, subst, false),
         "matmul_bias_horizontal_fuse" => return apply_matmul_horizontal_fuse(eg, cid, subst, true),
+        "swiglu_horizontal_fuse" => {
+            return apply_gated_mlp_horizontal_fuse(eg, cid, x, y?, "silu");
+        }
+        "geglu_horizontal_fuse" => {
+            return apply_gated_mlp_horizontal_fuse(eg, cid, x, y?, "gelu");
+        }
+        "layernorm_affine_absorption_linear" => {
+            return apply_norm_affine_absorption_linear(eg, cid, x, subst, "layer_norm", true);
+        }
+        "layernorm_affine_absorption_linear_no_bias" => {
+            return apply_norm_affine_absorption_linear(eg, cid, x, subst, "layer_norm", false);
+        }
+        "rmsnorm_affine_absorption_linear" => {
+            return apply_norm_affine_absorption_linear(eg, cid, x, subst, "rms_norm", false);
+        }
         _ => {}
     }
 
@@ -7401,6 +7447,329 @@ fn apply_rmsnorm_affine_absorption(
         const_meta_like(wt_m.dtype.clone(), Some(wt_shape.clone())),
     );
     Some(add_node(eg, "matmul", vec![rms_raw, wt_new], cid_meta))
+}
+
+struct LinearProjInfo {
+    in_x: usize,
+    w_cid: usize,
+    b_cid: Option<usize>,
+    out_f: i64,
+    in_f: i64,
+}
+
+fn match_concrete_linear_proj(
+    eg: &mut EGraph,
+    cid: usize,
+    expected_dtype: &Option<String>,
+) -> Option<LinearProjInfo> {
+    for node in class_nodes(eg, cid)? {
+        if node.op != "linear" || (node.args.len() != 2 && node.args.len() != 3) {
+            continue;
+        }
+        if is_sibling_protected(eg, &node) {
+            continue;
+        }
+        let in_x = eg.find(node.args[0]);
+        let w_cid = eg.find(node.args[1]);
+        if has_w_cat(eg, w_cid) {
+            continue;
+        }
+        let w_m = meta(eg, w_cid);
+        if !w_m.is_const || !same_float_dtype(expected_dtype, &w_m.dtype) {
+            continue;
+        }
+        let Some(sw) = w_m.shape.as_deref() else {
+            continue;
+        };
+        let [Dim::Int(out_f), Dim::Int(in_f)] = sw else {
+            continue;
+        };
+        if *out_f <= 0 || *in_f <= 0 {
+            continue;
+        }
+        let b_cid = if node.args.len() == 3 {
+            let bc = eg.find(node.args[2]);
+            let bm = meta(eg, bc);
+            if !bm.is_const
+                || !same_float_dtype(expected_dtype, &bm.dtype)
+                || bm.shape.as_deref() != Some(&[Dim::Int(*out_f)])
+            {
+                continue;
+            }
+            Some(bc)
+        } else {
+            None
+        };
+        return Some(LinearProjInfo {
+            in_x,
+            w_cid,
+            b_cid,
+            out_f: *out_f,
+            in_f: *in_f,
+        });
+    }
+    None
+}
+
+fn apply_gated_mlp_horizontal_fuse(
+    eg: &mut EGraph,
+    cid: usize,
+    x: usize,
+    y: usize,
+    act_op: &str,
+) -> Option<usize> {
+    let cid_meta = meta(eg, cid);
+    if !is_float_dtype_tag(dtype_tag_of(&cid_meta.dtype)) {
+        return None;
+    }
+    for (act_cid, up_cid) in [(x, y), (y, x)] {
+        let Some(act_nodes) = class_nodes(eg, act_cid) else {
+            continue;
+        };
+        let Some(act_node) = act_nodes
+            .into_iter()
+            .find(|n| n.op == act_op && n.args.len() == 1)
+        else {
+            continue;
+        };
+        let gate_cid = eg.find(act_node.args[0]);
+        let Some(gate) = match_concrete_linear_proj(eg, gate_cid, &cid_meta.dtype) else {
+            continue;
+        };
+        let Some(up) = match_concrete_linear_proj(eg, up_cid, &cid_meta.dtype) else {
+            continue;
+        };
+        if gate.in_x != up.in_x
+            || gate.in_f != up.in_f
+            || gate.w_cid == up.w_cid
+            || gate.b_cid.is_some() != up.b_cid.is_some()
+        {
+            continue;
+        }
+        let Some(sx) = concrete(eg, gate.in_x) else {
+            continue;
+        };
+        if sx.is_empty() || sx.iter().any(|&d| d <= 0) || sx.last() != Some(&gate.in_f) {
+            continue;
+        }
+        let total_out = gate.out_f + up.out_f;
+        let w_cat = add_node_attrs(
+            eg,
+            "w_cat",
+            vec![gate.w_cid, up.w_cid],
+            vec![Attr::Int(0)],
+            const_meta_like(
+                cid_meta.dtype.clone(),
+                Some(vec![Dim::Int(total_out), Dim::Int(gate.in_f)]),
+            ),
+        );
+        let mut fused_args = vec![gate.in_x, w_cat];
+        if let (Some(bg), Some(bu)) = (gate.b_cid, up.b_cid) {
+            let b_cat = add_node_attrs(
+                eg,
+                "w_cat",
+                vec![bg, bu],
+                vec![Attr::Int(0)],
+                const_meta_like(cid_meta.dtype.clone(), Some(vec![Dim::Int(total_out)])),
+            );
+            fused_args.push(b_cat);
+        }
+        let mut fused_shape = sx[..sx.len() - 1].to_vec();
+        fused_shape.push(total_out);
+        let fused_meta = ClassMeta {
+            shape: Some(dims_of(&fused_shape)),
+            dtype: cid_meta.dtype.clone(),
+            ..ClassMeta::default()
+        };
+        let fused = add_node(eg, "linear", fused_args, fused_meta);
+        let last_dim = (sx.len() - 1) as i64;
+        let gate_meta = meta(eg, gate_cid);
+        let up_meta = meta(eg, up_cid);
+        let act_meta = meta(eg, act_cid);
+        let gate_sl = add_node_attrs(
+            eg,
+            "slice",
+            vec![fused],
+            vec![
+                Attr::Int(last_dim),
+                Attr::Int(0),
+                Attr::Int(gate.out_f),
+                Attr::Int(1),
+            ],
+            gate_meta,
+        );
+        let up_sl = add_node_attrs(
+            eg,
+            "slice",
+            vec![fused],
+            vec![
+                Attr::Int(last_dim),
+                Attr::Int(gate.out_f),
+                Attr::Int(total_out),
+                Attr::Int(1),
+            ],
+            up_meta,
+        );
+        let act_sl = add_node_attrs(eg, act_op, vec![gate_sl], act_node.attrs, act_meta);
+        return Some(add_node(eg, "mul", vec![act_sl, up_sl], cid_meta));
+    }
+    None
+}
+
+fn apply_norm_affine_absorption_linear(
+    eg: &mut EGraph,
+    cid: usize,
+    x: usize,
+    subst: &Subst,
+    norm_op: &str,
+    has_beta: bool,
+) -> Option<usize> {
+    let cid_meta = meta(eg, cid);
+    if !is_float_dtype_tag(dtype_tag_of(&cid_meta.dtype)) {
+        return None;
+    }
+    let gamma = eg.find(subst_get(subst, "gamma")?);
+    let w = eg.find(subst_get(subst, "w")?);
+    let beta = if has_beta {
+        Some(eg.find(subst_get(subst, "beta")?))
+    } else {
+        None
+    };
+    let bias = if has_beta {
+        Some(eg.find(subst_get(subst, "b")?))
+    } else {
+        None
+    };
+    let gamma_m = meta(eg, gamma);
+    let w_m = meta(eg, w);
+    if !gamma_m.is_const
+        || !w_m.is_const
+        || !same_float_dtype(&cid_meta.dtype, &gamma_m.dtype)
+        || !same_float_dtype(&cid_meta.dtype, &w_m.dtype)
+    {
+        return None;
+    }
+    let [Dim::Int(out_f), Dim::Int(in_f)] = w_m.shape.as_deref()? else {
+        return None;
+    };
+    let (out_f, in_f) = (*out_f, *in_f);
+    if out_f <= 0 || in_f <= 0 || gamma_m.shape.as_deref() != Some(&[Dim::Int(in_f)]) {
+        return None;
+    }
+    let tag = const_float_tag(&cid_meta.dtype, &cid_meta.dtype);
+    scale_const_safe(&gamma_m, &w_m, &tag)?;
+    if let (Some(bt), Some(b)) = (beta, bias) {
+        let bt_m = meta(eg, bt);
+        let b_m = meta(eg, b);
+        if !bt_m.is_const
+            || !b_m.is_const
+            || !same_float_dtype(&cid_meta.dtype, &bt_m.dtype)
+            || !same_float_dtype(&cid_meta.dtype, &b_m.dtype)
+            || bt_m.shape.as_deref() != Some(&[Dim::Int(in_f)])
+            || b_m.shape.as_deref() != Some(&[Dim::Int(out_f)])
+        {
+            return None;
+        }
+        let delta_bounds = matmul_const_bounds(&bt_m, &w_m, &Dim::Int(in_f));
+        if matmul_intermediate_refused(delta_bounds, &tag) {
+            return None;
+        }
+        let (Some(db), Some(bb)) = (delta_bounds, meta_const_bounds(&b_m)) else {
+            return None;
+        };
+        if add_tensor_const_refused((bb, db), &tag) {
+            return None;
+        }
+    }
+
+    let expected_lin_arity = if has_beta { 3 } else { 2 };
+    let expected_norm_arity = if has_beta { 3 } else { 2 };
+    let mut norm_found: Option<(Vec<Attr>, ClassMeta)> = None;
+    for lin in class_nodes(eg, cid)? {
+        if lin.op != "linear"
+            || lin.args.len() != expected_lin_arity
+            || eg.find(lin.args[1]) != w
+            || (has_beta && bias != Some(eg.find(lin.args[2])))
+        {
+            continue;
+        }
+        let norm_cid = eg.find(lin.args[0]);
+        for n in class_nodes(eg, norm_cid)? {
+            if n.op == norm_op
+                && n.args.len() == expected_norm_arity
+                && eg.find(n.args[0]) == x
+                && eg.find(n.args[1]) == gamma
+                && (!has_beta || beta == Some(eg.find(n.args[2])))
+            {
+                norm_found = Some((n.attrs, meta(eg, norm_cid)));
+                break;
+            }
+        }
+        if norm_found.is_some() {
+            break;
+        }
+    }
+    let (norm_attrs, norm_meta) = norm_found?;
+    let norm_raw = add_node_attrs(eg, norm_op, vec![x], norm_attrs, norm_meta);
+    let gamma_row = add_node_attrs(
+        eg,
+        "w_reshape",
+        vec![gamma],
+        vec![int_tuple(&[1, in_f])],
+        const_meta_like(w_m.dtype.clone(), Some(vec![Dim::Int(1), Dim::Int(in_f)])),
+    );
+    let w_new = add_node(
+        eg,
+        "w_scale",
+        vec![w, gamma_row],
+        const_meta_like(w_m.dtype.clone(), w_m.shape.clone()),
+    );
+    if let (Some(bt), Some(b)) = (beta, bias) {
+        let bt_row = add_node_attrs(
+            eg,
+            "w_reshape",
+            vec![bt],
+            vec![int_tuple(&[1, in_f])],
+            const_meta_like(w_m.dtype.clone(), Some(vec![Dim::Int(1), Dim::Int(in_f)])),
+        );
+        let wt_t = add_node_attrs(
+            eg,
+            "w_transpose",
+            vec![w],
+            vec![int_tuple(&[1, 0])],
+            const_meta_like(
+                w_m.dtype.clone(),
+                Some(vec![Dim::Int(in_f), Dim::Int(out_f)]),
+            ),
+        );
+        let delta_row = add_node(
+            eg,
+            "w_matmul",
+            vec![bt_row, wt_t],
+            const_meta_like(w_m.dtype.clone(), Some(vec![Dim::Int(1), Dim::Int(out_f)])),
+        );
+        let delta_1d = add_node_attrs(
+            eg,
+            "w_reshape",
+            vec![delta_row],
+            vec![int_tuple(&[out_f])],
+            const_meta_like(w_m.dtype.clone(), Some(vec![Dim::Int(out_f)])),
+        );
+        let b_new = add_node(
+            eg,
+            "w_bias_shift",
+            vec![b, delta_1d],
+            const_meta_like(cid_meta.dtype.clone(), Some(vec![Dim::Int(out_f)])),
+        );
+        Some(add_node(
+            eg,
+            "linear",
+            vec![norm_raw, w_new, b_new],
+            cid_meta,
+        ))
+    } else {
+        Some(add_node(eg, "linear", vec![norm_raw, w_new], cid_meta))
+    }
 }
 
 fn apply_per_channel_scale_linear(
@@ -12103,5 +12472,255 @@ mod tests {
                 && eg_s.num_nodes() > 0
                 && eg_bs.num_nodes() > 0
         );
+    }
+
+    #[test]
+    fn v12_gated_mlp_and_linear_norm_affine_rules() {
+        let tm = |shape: &[i64], dtype: &str, is_const: bool| ClassMeta {
+            const_bounds: if is_const {
+                Some((0.5, 0.05, false))
+            } else {
+                None
+            },
+            ..tensor_meta(shape, dtype, is_const)
+        };
+        assert_eq!(rule_tier("swiglu_horizontal_fuse"), RuleTier::Tier2);
+        assert_eq!(rule_tier("geglu_horizontal_fuse"), RuleTier::Tier2);
+        assert_eq!(
+            rule_tier("layernorm_affine_absorption_linear"),
+            RuleTier::Tier2
+        );
+        assert_eq!(
+            rule_tier("layernorm_affine_absorption_linear_no_bias"),
+            RuleTier::Tier2
+        );
+        assert_eq!(
+            rule_tier("rmsnorm_affine_absorption_linear"),
+            RuleTier::Tier2
+        );
+
+        // 1. SwiGLU (unbiased + commuted) and GeGLU (biased) horizontal gate+up fusion
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(tm(&[1, 4, 8], "torch.float32", false)),
+        );
+        let wg = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("wg".into())]),
+            Some(tm(&[16, 8], "torch.float32", true)),
+        );
+        let wu = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("wu".into())]),
+            Some(tm(&[12, 8], "torch.float32", true)),
+        );
+        let bg = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("bg".into())]),
+            Some(tm(&[16], "torch.float32", true)),
+        );
+        let bu = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("bu".into())]),
+            Some(tm(&[12], "torch.float32", true)),
+        );
+        let g_nb = eg.add(
+            ENode::new("linear", vec![x, wg], vec![]),
+            Some(tm(&[1, 4, 16], "torch.float32", false)),
+        );
+        let u_nb = eg.add(
+            ENode::new("linear", vec![x, wu], vec![]),
+            Some(tm(&[1, 4, 12], "torch.float32", false)),
+        );
+        let g_silu = eg.add(
+            ENode::new("silu", vec![g_nb], vec![]),
+            Some(tm(&[1, 4, 16], "torch.float32", false)),
+        );
+        let swiglu = eg.add(
+            ENode::new("mul", vec![u_nb, g_silu], vec![]),
+            Some(tm(&[1, 4, 16], "torch.float32", false)),
+        );
+        let g_b = eg.add(
+            ENode::new("linear", vec![x, wg, bg], vec![]),
+            Some(tm(&[1, 4, 16], "torch.float32", false)),
+        );
+        let u_b = eg.add(
+            ENode::new("linear", vec![x, wu, bu], vec![]),
+            Some(tm(&[1, 4, 12], "torch.float32", false)),
+        );
+        let g_gelu = eg.add(
+            ENode::new("gelu", vec![g_b], vec![]),
+            Some(tm(&[1, 4, 16], "torch.float32", false)),
+        );
+        let geglu = eg.add(
+            ENode::new("mul", vec![g_gelu, u_b], vec![]),
+            Some(tm(&[1, 4, 16], "torch.float32", false)),
+        );
+        // Guard rejection: mismatched bias presence and integer dtype must not fire.
+        let mixed = eg.add(
+            ENode::new("mul", vec![g_silu, u_b], vec![]),
+            Some(tm(&[1, 4, 16], "torch.float32", false)),
+        );
+        let int_mul = eg.add(
+            ENode::new("mul", vec![g_silu, u_nb], vec![]),
+            Some(tm(&[1, 4, 16], "torch.int64", false)),
+        );
+        let fired_mlp = saturate(
+            &mut eg,
+            &[
+                "swiglu_horizontal_fuse".to_string(),
+                "geglu_horizontal_fuse".to_string(),
+            ],
+            1,
+            500,
+        );
+        assert!(fired_mlp.contains(&"swiglu_horizontal_fuse".to_string()));
+        assert!(fired_mlp.contains(&"geglu_horizontal_fuse".to_string()));
+        assert!(class_nodes(&mut eg, swiglu).is_some_and(|ns| ns.len() >= 2));
+        assert!(class_nodes(&mut eg, geglu).is_some_and(|ns| ns.len() >= 2));
+        assert_eq!(class_nodes(&mut eg, mixed).map(|ns| ns.len()), Some(1));
+        assert_eq!(class_nodes(&mut eg, int_mul).map(|ns| ns.len()), Some(1));
+
+        // 2. Linear LayerNorm (with/without beta) and RMSNorm affine absorption
+        let mut eg2 = EGraph::new();
+        let lx = eg2.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(tm(&[1, 4, 8], "torch.float32", false)),
+        );
+        let gamma = eg2.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("gamma".into())]),
+            Some(tm(&[8], "torch.float32", true)),
+        );
+        let beta = eg2.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("beta".into())]),
+            Some(tm(&[8], "torch.float32", true)),
+        );
+        let lw = eg2.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w".into())]),
+            Some(tm(&[6, 8], "torch.float32", true)),
+        );
+        let lb = eg2.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("b".into())]),
+            Some(tm(&[6], "torch.float32", true)),
+        );
+        let ln_wb = eg2.add(
+            ENode::new(
+                "layer_norm",
+                vec![lx, gamma, beta],
+                vec![int_tuple(&[8]), Attr::float(1e-5)],
+            ),
+            Some(tm(&[1, 4, 8], "torch.float32", false)),
+        );
+        let lin_ln_wb = eg2.add(
+            ENode::new("linear", vec![ln_wb, lw, lb], vec![]),
+            Some(tm(&[1, 4, 6], "torch.float32", false)),
+        );
+        let ln_nb = eg2.add(
+            ENode::new(
+                "layer_norm",
+                vec![lx, gamma],
+                vec![int_tuple(&[8]), Attr::float(1e-5)],
+            ),
+            Some(tm(&[1, 4, 8], "torch.float32", false)),
+        );
+        let lin_ln_nb = eg2.add(
+            ENode::new("linear", vec![ln_nb, lw], vec![]),
+            Some(tm(&[1, 4, 6], "torch.float32", false)),
+        );
+        let rms = eg2.add(
+            ENode::new(
+                "rms_norm",
+                vec![lx, gamma],
+                vec![int_tuple(&[8]), Attr::float(1e-6)],
+            ),
+            Some(tm(&[1, 4, 8], "torch.float32", false)),
+        );
+        let lin_rms = eg2.add(
+            ENode::new("linear", vec![rms, lw], vec![]),
+            Some(tm(&[1, 4, 6], "torch.float32", false)),
+        );
+        let fired_norm = saturate(
+            &mut eg2,
+            &[
+                "layernorm_affine_absorption_linear".to_string(),
+                "layernorm_affine_absorption_linear_no_bias".to_string(),
+                "rmsnorm_affine_absorption_linear".to_string(),
+            ],
+            1,
+            500,
+        );
+        assert!(fired_norm.contains(&"layernorm_affine_absorption_linear".to_string()));
+        assert!(fired_norm.contains(&"layernorm_affine_absorption_linear_no_bias".to_string()));
+        assert!(fired_norm.contains(&"rmsnorm_affine_absorption_linear".to_string()));
+        assert!(class_nodes(&mut eg2, lin_ln_wb).is_some_and(|ns| ns.len() >= 2));
+        assert!(class_nodes(&mut eg2, lin_ln_nb).is_some_and(|ns| ns.len() >= 2));
+        assert!(class_nodes(&mut eg2, lin_rms).is_some_and(|ns| ns.len() >= 2));
+
+        // 3. Guard rejections (overflowing fp16 beta@W^T, bad weight rank, non-const gamma, int dtype)
+        let mut eg_rej = EGraph::new();
+        let rx = eg_rej.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(tm(&[1, 4, 8], "torch.float16", false)),
+        );
+        let r_gamma = eg_rej.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("rg".into())]),
+            Some(ClassMeta {
+                const_bounds: Some((1.0, 1.0, false)),
+                ..tensor_meta(&[8], "torch.float16", true)
+            }),
+        );
+        let r_beta_big = eg_rej.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("rb".into())]),
+            Some(ClassMeta {
+                const_bounds: Some((500.0, 1.0, false)),
+                ..tensor_meta(&[8], "torch.float16", true)
+            }),
+        );
+        let r_w_big = eg_rej.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("rw".into())]),
+            Some(ClassMeta {
+                const_bounds: Some((200.0, 1.0, false)),
+                ..tensor_meta(&[6, 8], "torch.float16", true)
+            }),
+        );
+        let r_b = eg_rej.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("rlb".into())]),
+            Some(tm(&[6], "torch.float16", true)),
+        );
+        let r_ln = eg_rej.add(
+            ENode::new(
+                "layer_norm",
+                vec![rx, r_gamma, r_beta_big],
+                vec![int_tuple(&[8]), Attr::float(1e-5)],
+            ),
+            Some(tm(&[1, 4, 8], "torch.float16", false)),
+        );
+        let _r_lin = eg_rej.add(
+            ENode::new("linear", vec![r_ln, r_w_big, r_b], vec![]),
+            Some(tm(&[1, 4, 6], "torch.float16", false)),
+        );
+        let r_g_dyn = eg_rej.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("rgd".into())]),
+            Some(tm(&[8], "torch.float16", false)),
+        );
+        let r_rms_dyn = eg_rej.add(
+            ENode::new(
+                "rms_norm",
+                vec![rx, r_g_dyn],
+                vec![int_tuple(&[8]), Attr::float(1e-6)],
+            ),
+            Some(tm(&[1, 4, 8], "torch.float16", false)),
+        );
+        let _r_lin_dyn = eg_rej.add(
+            ENode::new("linear", vec![r_rms_dyn, r_w_big], vec![]),
+            Some(tm(&[1, 4, 6], "torch.float16", false)),
+        );
+        assert!(saturate(
+            &mut eg_rej,
+            &[
+                "layernorm_affine_absorption_linear".to_string(),
+                "rmsnorm_affine_absorption_linear".to_string(),
+            ],
+            1,
+            200,
+        )
+        .is_empty());
     }
 }

@@ -40,6 +40,10 @@ from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.extract import CostVec5, Island, ParetoCandidate, build_island, extract_pareto_k
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, resolve_attr
+from markat.ponnx.materializer import (
+    EXTERNAL_DATA_THRESHOLD_BYTES,
+    estimate_proto_bytes,
+)
 from markat.ponnx.schema import (
     PONNX_DOMAIN,
     PONNX_OPSET_VERSION,
@@ -84,7 +88,20 @@ _TORCH_TO_ONNX_DTYPE: dict[torch.dtype, int] = {
 _LAYOUT_COPY_OPS: frozenset[str] = frozenset({"transpose", "permute", "reshape", "contiguous", "clone"})
 _ZERO_LAUNCH_OPS: frozenset[str] = frozenset({"leaf", "scalar", "w_ref"})
 _SYMBOLIC_WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
-    {"w_ref", "w_cat", "w_scale", "w_bias_shift", "w_fold_bn", "w_svd_u", "w_svd_v", "w_block_diag", "w_reshape"}
+    {
+        "w_ref",
+        "w_cat",
+        "w_scale",
+        "w_bias_shift",
+        "w_fold_bn",
+        "w_svd_u",
+        "w_svd_v",
+        "w_block_diag",
+        "w_reshape",
+        "w_transpose",
+        "w_matmul",
+        "w_neg",
+    }
 )
 
 
@@ -113,6 +130,8 @@ class _LiftedSite:
     baseline_enodes: dict[int, ENode]
     act_inputs: tuple[fx.Node, ...]
     weight_names: list[str]
+    opaque_fx_nodes: dict[str, fx.Node] = field(default_factory=dict)
+    modules: Mapping[str, nn.Module] = field(default_factory=dict)
 
 
 @dataclass
@@ -391,6 +410,32 @@ def _is_metadata_annotated_fx(model: Any) -> bool:
     return has_placeholder and has_annotated_call
 
 
+def _aten_op_name(target: Any) -> str | None:
+    """Return the base op name when *target* is an ``aten`` op overload, else ``None``."""
+    if getattr(target, "namespace", None) == "aten":
+        name = getattr(target, "_opname", None)
+        return str(name) if name else None
+    if str(getattr(target, "_qualified_op_name", "")).startswith("aten::"):
+        name = getattr(target, "__name__", None)
+        return str(name) if name else None
+    packet = getattr(target, "overloadpacket", None)
+    if packet is not None and str(getattr(packet, "_qualified_op_name", "")).startswith("aten::"):
+        name = getattr(packet, "__name__", None)
+        return str(name) if name else None
+    return None
+
+
+def _as_int_pair(val: Any, default: int = 0) -> tuple[int, int]:
+    if isinstance(val, (tuple, list)):
+        if len(val) >= 2:
+            return int(val[0]), int(val[1])
+        if len(val) == 1:
+            return int(val[0]), int(val[0])
+    if isinstance(val, int) and not isinstance(val, bool):
+        return int(val), int(val)
+    return default, default
+
+
 def _lift_site_to_egraph(
     gm: fx.GraphModule,
     site: ChoiceSiteSpec,
@@ -400,6 +445,7 @@ def _lift_site_to_egraph(
 ) -> _LiftedSite:
     eg = make_egraph()
     baseline_enodes: dict[int, ENode] = {}
+    opaque_fx_nodes: dict[str, fx.Node] = {}
     node_set = set(site.nodes)
     if modules is None:
         modules = dict(gm.named_modules())
@@ -464,6 +510,8 @@ def _lift_site_to_egraph(
         (nn.ReLU, "relu"),
         (nn.GELU, "gelu"),
         (nn.SiLU, "silu"),
+        (nn.Hardswish, "hardswish"),
+        (nn.Hardsigmoid, "hardsigmoid"),
         (nn.Sigmoid, "sigmoid"),
         (nn.Tanh, "tanh"),
     )
@@ -488,6 +536,8 @@ def _lift_site_to_egraph(
         torch.relu: "relu",
         F.gelu: "gelu",
         F.silu: "silu",
+        F.hardswish: "hardswish",
+        F.hardsigmoid: "hardsigmoid",
         torch.sigmoid: "sigmoid",
         F.sigmoid: "sigmoid",
         torch.tanh: "tanh",
@@ -500,6 +550,32 @@ def _lift_site_to_egraph(
         operator.neg: "neg",
         torch.neg: "neg",
     }
+    aten_binary_ops: dict[str, str] = {
+        "matmul": "matmul",
+        "mm": "matmul",
+        "bmm": "matmul",
+        "add": "add",
+        "sub": "sub",
+        "mul": "mul",
+        "div": "div",
+        "pow": "pow",
+    }
+    aten_unary_ops: dict[str, str] = {
+        "relu": "relu",
+        "gelu": "gelu",
+        "silu": "silu",
+        "hardswish": "hardswish",
+        "hardsigmoid": "hardsigmoid",
+        "sigmoid": "sigmoid",
+        "tanh": "tanh",
+        "erf": "erf",
+        "sqrt": "sqrt",
+        "rsqrt": "rsqrt",
+        "exp": "exp",
+        "log": "log",
+        "neg": "neg",
+    }
+    tuple_norm_nodes: set[fx.Node] = set()
 
     for node in site.nodes:
         shape, dtype = _node_shape_dtype(node)
@@ -578,7 +654,9 @@ def _lift_site_to_egraph(
                         int(mod.dilation[1]),
                     )
                     cid = _add_enode(eg, ENode("conv_transpose2d", tuple(ct_args), ct_attrs), out_meta, baseline_enodes)
-            elif type(mod) in (nn.BatchNorm1d, nn.BatchNorm2d):
+            elif type(mod) in (nn.BatchNorm1d, nn.BatchNorm2d) or (
+                isinstance(mod, nn.BatchNorm2d) and hasattr(mod, "act")
+            ):
                 x_cid = _lift_arg(node.args[0])
                 rm_name = f"{node.target}.running_mean"
                 rv_name = f"{node.target}.running_var"
@@ -603,7 +681,34 @@ def _lift_site_to_egraph(
                         True,
                         True,
                     )
-                    cid = _add_enode(eg, ENode("batch_norm", tuple(bn_args), bn_attrs), out_meta, baseline_enodes)
+                    bn_cid = _add_enode(eg, ENode("batch_norm", tuple(bn_args), bn_attrs), out_meta, baseline_enodes)
+                    act_mod = getattr(mod, "act", None)
+                    drop_mod = getattr(mod, "drop", None)
+                    if act_mod is None or isinstance(act_mod, nn.Identity):
+                        if drop_mod is None or isinstance(drop_mod, nn.Identity):
+                            cid = bn_cid
+                    elif drop_mod is None or isinstance(drop_mod, nn.Identity):
+                        for cls_type, op_name in unary_module_ops:
+                            if isinstance(act_mod, cls_type):
+                                cid = _add_enode(eg, ENode(op_name, (bn_cid,)), out_meta, baseline_enodes)
+                                break
+            elif type(mod) is nn.GroupNorm:
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    gn_args = [x_cid]
+                    w_name = f"{node.target}.weight"
+                    b_name = f"{node.target}.bias"
+                    if mod.weight is not None and w_name in base_weights:
+                        gn_args.append(_record_weight(w_name, base_weights[w_name]))
+                    if mod.bias is not None and b_name in base_weights:
+                        gn_args.append(_record_weight(b_name, base_weights[b_name]))
+                    gn_attrs = (int(mod.num_groups), float(mod.eps))
+                    cid = _add_enode(eg, ENode("group_norm", tuple(gn_args), gn_attrs), out_meta, baseline_enodes)
+            elif isinstance(mod, (nn.Identity, nn.Dropout)):
+                x_cid = _lift_arg(node.args[0]) if node.args else None
+                if x_cid is not None:
+                    fx_to_cid[node] = x_cid
+                    continue
             elif type(mod) is nn.LayerNorm and not _is_nchw_layernorm(mod, node.args[0] if node.args else None):
                 x_cid = _lift_arg(node.args[0])
                 if x_cid is not None:
@@ -670,7 +775,204 @@ def _lift_site_to_egraph(
 
         elif node.op == "call_function":
             target = node.target
-            if target in binary_func_ops:
+            aname = _aten_op_name(target)
+            if aname == "_assert_tensor_metadata":
+                continue
+            if (
+                target is operator.getitem
+                and len(node.args) == 2
+                and node.args[1] == 0
+                and isinstance(node.args[0], fx.Node)
+                and node.args[0] in tuple_norm_nodes
+                and node.args[0] in fx_to_cid
+            ):
+                fx_to_cid[node] = fx_to_cid[node.args[0]]
+                continue
+            if aname == "dropout":
+                is_train = bool(node.args[2]) if len(node.args) >= 3 else bool(node.kwargs.get("train", False))
+                p_val = float(node.args[1]) if len(node.args) >= 2 and isinstance(node.args[1], (int, float)) else 0.0
+                if not is_train or p_val == 0.0:
+                    x_cid = _lift_arg(node.args[0]) if node.args else None
+                    if x_cid is not None:
+                        fx_to_cid[node] = x_cid
+                        continue
+            if aname in aten_binary_ops and len(node.args) >= 2:
+                cid = _lift_binary(aten_binary_ops[aname], node.args[0], node.args[1], out_meta)
+            elif aname in aten_unary_ops and node.args:
+                cid = _lift_unary(aten_unary_ops[aname], node.args[0], out_meta)
+            elif aname == "linear" and len(node.args) >= 2:
+                x_cid = _lift_arg(node.args[0])
+                w_cid = _lift_arg(node.args[1])
+                if x_cid is not None and w_cid is not None:
+                    b_cid = _lift_arg(node.args[2]) if len(node.args) >= 3 and node.args[2] is not None else None
+                    lin_args = (x_cid, w_cid, b_cid) if b_cid is not None else (x_cid, w_cid)
+                    cid = _add_enode(eg, ENode("linear", lin_args), out_meta, baseline_enodes)
+            elif aname == "addmm" and len(node.args) >= 3:
+                beta = node.kwargs.get("beta", 1)
+                alpha = node.kwargs.get("alpha", 1)
+                if beta == 1 and alpha == 1:
+                    b_cid = _lift_arg(node.args[0])
+                    x_cid = _lift_arg(node.args[1])
+                    w_cid = _lift_arg(node.args[2])
+                    if b_cid is not None and x_cid is not None and w_cid is not None:
+                        mm_cid = _add_enode(eg, ENode("matmul", (x_cid, w_cid)), out_meta, baseline_enodes)
+                        cid = _add_enode(eg, ENode("add", (mm_cid, b_cid)), out_meta, baseline_enodes)
+            elif aname == "conv2d" and len(node.args) >= 2:
+                x_cid = _lift_arg(node.args[0])
+                w_cid = _lift_arg(node.args[1])
+                if x_cid is not None and w_cid is not None:
+                    c_args = [x_cid, w_cid]
+                    if len(node.args) >= 3 and node.args[2] is not None:
+                        b_cid = _lift_arg(node.args[2])
+                        if b_cid is not None:
+                            c_args.append(b_cid)
+                    sh, sw = _as_int_pair(node.args[3] if len(node.args) >= 4 else 1, 1)
+                    ph, pw = _as_int_pair(node.args[4] if len(node.args) >= 5 else 0, 0)
+                    dh, dw = _as_int_pair(node.args[5] if len(node.args) >= 6 else 1, 1)
+                    grp = int(node.args[6]) if len(node.args) >= 7 else 1
+                    cid = _add_enode(eg, ENode("conv2d", tuple(c_args), (sh, sw, ph, pw, dh, dw, grp)), out_meta, baseline_enodes)
+            elif aname == "conv1d" and len(node.args) >= 2:
+                x_cid = _lift_arg(node.args[0])
+                w_cid = _lift_arg(node.args[1])
+                if x_cid is not None and w_cid is not None:
+                    c_args = [x_cid, w_cid]
+                    if len(node.args) >= 3 and node.args[2] is not None:
+                        b_cid = _lift_arg(node.args[2])
+                        if b_cid is not None:
+                            c_args.append(b_cid)
+                    st = _as_int_pair(node.args[3] if len(node.args) >= 4 else 1, 1)[0]
+                    pad = _as_int_pair(node.args[4] if len(node.args) >= 5 else 0, 0)[0]
+                    dil = _as_int_pair(node.args[5] if len(node.args) >= 6 else 1, 1)[0]
+                    grp = int(node.args[6]) if len(node.args) >= 7 else 1
+                    cid = _add_enode(eg, ENode("conv1d", tuple(c_args), (st, pad, dil, grp)), out_meta, baseline_enodes)
+            elif aname in ("layer_norm", "native_layer_norm") and len(node.args) >= 2:
+                x_cid = _lift_arg(node.args[0])
+                ns_arg = node.args[1]
+                if x_cid is not None and isinstance(ns_arg, (tuple, list)) and all(isinstance(d, int) for d in ns_arg):
+                    ln_args = [x_cid]
+                    if len(node.args) >= 3 and node.args[2] is not None:
+                        w_cid = _lift_arg(node.args[2])
+                        if w_cid is not None:
+                            ln_args.append(w_cid)
+                    if len(node.args) >= 4 and node.args[3] is not None:
+                        b_cid = _lift_arg(node.args[3])
+                        if b_cid is not None:
+                            ln_args.append(b_cid)
+                    eps_idx = 4 if len(node.args) >= 5 else -1
+                    eps_val = float(node.args[eps_idx]) if eps_idx >= 0 and isinstance(node.args[eps_idx], (int, float)) else 1e-5
+                    cid = _add_enode(
+                        eg,
+                        ENode("layer_norm", tuple(ln_args), (tuple(int(d) for d in ns_arg), eps_val, True)),
+                        out_meta,
+                        baseline_enodes,
+                    )
+                    if aname == "native_layer_norm":
+                        tuple_norm_nodes.add(node)
+            elif aname == "rms_norm" and len(node.args) >= 2:
+                x_cid = _lift_arg(node.args[0])
+                ns_arg = node.args[1]
+                if x_cid is not None and isinstance(ns_arg, (tuple, list)) and all(isinstance(d, int) for d in ns_arg):
+                    rms_args = [x_cid]
+                    if len(node.args) >= 3 and node.args[2] is not None:
+                        w_cid = _lift_arg(node.args[2])
+                        if w_cid is not None:
+                            rms_args.append(w_cid)
+                    eps_val = float(node.args[3]) if len(node.args) >= 4 and isinstance(node.args[3], (int, float)) else 1e-6
+                    cid = _add_enode(
+                        eg,
+                        ENode("rms_norm", tuple(rms_args), (tuple(int(d) for d in ns_arg), eps_val)),
+                        out_meta,
+                        baseline_enodes,
+                    )
+            elif aname == "scaled_dot_product_attention" and len(node.args) >= 3:
+                q_cid = _lift_arg(node.args[0])
+                k_cid = _lift_arg(node.args[1])
+                v_cid = _lift_arg(node.args[2])
+                if q_cid is not None and k_cid is not None and v_cid is not None:
+                    mask_arg = node.args[3] if len(node.args) >= 4 else node.kwargs.get("attn_mask")
+                    is_causal = bool(node.args[5]) if len(node.args) >= 6 else bool(node.kwargs.get("is_causal", False))
+                    scale_val = node.args[6] if len(node.args) >= 7 else node.kwargs.get("scale", None)
+                    sdpa_args_a: tuple[int, ...] = (q_cid, k_cid, v_cid)
+                    if mask_arg is not None:
+                        m_cid = _lift_arg(mask_arg)
+                        if m_cid is not None:
+                            sdpa_args_a = (q_cid, k_cid, v_cid, m_cid)
+                    sdpa_attrs_a = (is_causal, float(scale_val) if isinstance(scale_val, (int, float)) else None)
+                    cid = _add_enode(eg, ENode("sdpa", sdpa_args_a, sdpa_attrs_a), out_meta, baseline_enodes)
+            elif aname == "transpose" and len(node.args) == 3 and isinstance(node.args[1], int) and isinstance(node.args[2], int):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(eg, ENode("transpose", (x_cid,), (int(node.args[1]), int(node.args[2]))), out_meta, baseline_enodes)
+            elif aname == "t" and len(node.args) == 1:
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(eg, ENode("transpose", (x_cid,), (0, 1)), out_meta, baseline_enodes)
+            elif aname == "permute" and len(node.args) == 2 and isinstance(node.args[1], (tuple, list)) and all(isinstance(d, int) for d in node.args[1]):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(eg, ENode("permute", (x_cid,), (tuple(int(d) for d in node.args[1]),)), out_meta, baseline_enodes)
+            elif aname in ("view", "reshape") and len(node.args) == 2 and isinstance(node.args[1], (tuple, list)) and all(isinstance(d, int) and not isinstance(d, bool) for d in node.args[1]):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(eg, ENode("reshape", (x_cid,), (tuple(int(d) for d in node.args[1]),)), out_meta, baseline_enodes)
+            elif aname in ("contiguous", "clone", "detach") and len(node.args) >= 1:
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(eg, ENode(aname, (x_cid,)), out_meta, baseline_enodes)
+            elif aname == "squeeze" and len(node.args) == 2 and isinstance(node.args[1], int):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(eg, ENode("squeeze", (x_cid,), (int(node.args[1]),)), out_meta, baseline_enodes)
+            elif aname == "unsqueeze" and len(node.args) == 2 and isinstance(node.args[1], int):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(eg, ENode("unsqueeze", (x_cid,), (int(node.args[1]),)), out_meta, baseline_enodes)
+            elif aname == "cat" and len(node.args) >= 1 and isinstance(node.args[0], (list, tuple)):
+                tensors_arg = node.args[0]
+                dim_arg = node.args[1] if len(node.args) >= 2 else 0
+                if isinstance(dim_arg, int):
+                    ndim = len(shape) if shape is not None else 0
+                    norm_dim = dim_arg + ndim if dim_arg < 0 and ndim > 0 else dim_arg
+                    item_cids = [_lift_arg(t) for t in tensors_arg]
+                    if all(c is not None for c in item_cids) and len(item_cids) >= 2:
+                        cur = item_cids[0]
+                        assert cur is not None
+                        for nxt in item_cids[1:]:
+                            assert nxt is not None
+                            cur = _add_enode(eg, ENode("cat", (cur, nxt), (int(norm_dim),)), out_meta, baseline_enodes)
+                        cid = cur
+            elif aname == "slice" and len(node.args) >= 4:
+                x_cid = _lift_arg(node.args[0])
+                dim_s, start_s, end_s = node.args[1], node.args[2], node.args[3]
+                step_s = node.args[4] if len(node.args) >= 5 else 1
+                if (
+                    x_cid is not None
+                    and isinstance(dim_s, int)
+                    and isinstance(start_s, int)
+                    and isinstance(end_s, int)
+                    and step_s == 1
+                ):
+                    src_shape, _ = _node_shape_dtype(node.args[0]) if isinstance(node.args[0], fx.Node) else (None, None)
+                    if src_shape is not None and len(src_shape) > 0:
+                        nd = len(src_shape)
+                        d_norm = dim_s + nd if dim_s < 0 else dim_s
+                        if 0 <= d_norm < nd and isinstance(src_shape[d_norm], int):
+                            dim_len = int(src_shape[d_norm])
+                            s_norm = start_s + dim_len if start_s < 0 else start_s
+                            e_norm = end_s + dim_len if end_s < 0 else end_s
+                            s_norm = max(0, min(s_norm, dim_len))
+                            e_norm = max(s_norm, min(e_norm, dim_len))
+                            cid = _add_enode(
+                                eg,
+                                ENode("slice", (x_cid,), (d_norm, s_norm, e_norm, False)),
+                                out_meta,
+                                baseline_enodes,
+                            )
+            elif aname == "expand" and len(node.args) >= 2 and isinstance(node.args[1], (tuple, list)) and all(isinstance(d, int) and not isinstance(d, bool) for d in node.args[1]):
+                x_cid = _lift_arg(node.args[0])
+                if x_cid is not None:
+                    cid = _add_enode(eg, ENode("expand", (x_cid,), (tuple(int(d) for d in node.args[1]),)), out_meta, baseline_enodes)
+            elif target in binary_func_ops:
                 cid = _lift_binary(binary_func_ops[target], node.args[0], node.args[1], out_meta)
             elif target in unary_func_ops:
                 cid = _lift_unary(unary_func_ops[target], node.args[0], out_meta)
@@ -744,6 +1046,7 @@ def _lift_site_to_egraph(
             child_cids = tuple(
                 c for c in (_lift_arg(a) for a in node.all_input_nodes) if c is not None
             )
+            opaque_fx_nodes[node.name] = node
             cid = _add_enode(eg, ENode("opaque_fx", child_cids, (node.name,)), out_meta, baseline_enodes)
 
         fx_to_cid[node] = cid
@@ -751,7 +1054,7 @@ def _lift_site_to_egraph(
     sink_cids: list[int] = []
     for out_name in site.output_names:
         for node in site.nodes:
-            if node.name == out_name:
+            if node.name == out_name and node in fx_to_cid:
                 sink_cids.append(eg.find(fx_to_cid[node]))
                 break
 
@@ -761,6 +1064,8 @@ def _lift_site_to_egraph(
         baseline_enodes=baseline_enodes,
         act_inputs=act_inputs,
         weight_names=weight_names,
+        opaque_fx_nodes=opaque_fx_nodes,
+        modules=modules,
     )
 
 
@@ -1482,12 +1787,19 @@ def _is_pure_weight_expr(
     enode = island.nodes[n_idx].enode
     if enode.op == "w_ref":
         return True
+    if enode.op == "w_bias_shift" and len(island.nodes[n_idx].refs) == 2:
+        r0, r1 = island.nodes[n_idx].refs
+        n0 = selection[r0]
+        if n0 is not None and island.nodes[n0].enode.op == "scalar" and float(island.nodes[n0].enode.attrs[0]) == 0.0:
+            return _is_pure_weight_expr(r1, selection, island)
     if enode.op in _SYMBOLIC_WEIGHT_RECIPE_OPS:
         return all(_is_pure_weight_expr(ch, selection, island) for ch in island.nodes[n_idx].refs)
     if enode.op == "cat" and island.nodes[n_idx].refs:
         return all(_is_pure_weight_expr(ch, selection, island) for ch in island.nodes[n_idx].refs)
     if enode.op in ("add", "sub", "mul", "div") and len(island.nodes[n_idx].refs) == 2:
         return all(_is_pure_weight_expr(ch, selection, island) for ch in island.nodes[n_idx].refs)
+    if enode.op == "neg" and len(island.nodes[n_idx].refs) == 1:
+        return _is_pure_weight_expr(island.nodes[n_idx].refs[0], selection, island)
     return False
 
 
@@ -1501,6 +1813,8 @@ def _materialize_candidate_fx(
     recipe_table: dict[str, WeightRecipe],
     group_key: str,
     cand_idx: int,
+    opaque_fx_nodes: Mapping[str, fx.Node] | None = None,
+    modules: Mapping[str, nn.Module] | None = None,
 ) -> tuple[fx.GraphModule, list[str], list[torch.Tensor], list[torch.Tensor]]:
     """Materialize a non-baseline :class:`ParetoCandidate` into a stateless FX GraphModule."""
     sub_graph = fx.Graph()
@@ -1540,12 +1854,17 @@ def _materialize_candidate_fx(
         enode = island.nodes[n_idx].enode
         if enode.op == "w_ref":
             return str(enode.attrs[0])
+        refs_r = island.nodes[n_idx].refs
+        if enode.op == "w_bias_shift" and len(refs_r) == 2:
+            n0 = cand.selection[refs_r[0]]
+            if n0 is not None and island.nodes[n0].enode.op == "scalar" and float(island.nodes[n0].enode.attrs[0]) == 0.0:
+                return _emit_weight_recipe(refs_r[1])
         child_names = tuple(_emit_weight_recipe(ch) for ch in island.nodes[n_idx].refs)
         op_name = (
             "w_cat"
             if enode.op == "cat"
             else f"w_{enode.op}"
-            if enode.op in ("add", "sub", "mul", "div")
+            if enode.op in ("add", "sub", "mul", "div", "neg")
             else enode.op
         )
         params: dict[str, Any] = {}
@@ -1553,6 +1872,8 @@ def _materialize_candidate_fx(
             params["axis"] = int(enode.attrs[0])
         elif op_name == "w_reshape" and enode.attrs:
             params["shape"] = [int(d) for d in enode.attrs[0]]
+        elif op_name == "w_transpose" and enode.attrs:
+            params["perm"] = [int(d) for d in enode.attrs[0]]
         elif op_name in ("w_svd_u", "w_svd_v") and enode.attrs:
             params["rank"] = int(enode.attrs[0])
         elif op_name == "w_fold_bn" and enode.attrs:
@@ -1616,6 +1937,10 @@ def _materialize_candidate_fx(
             res = sub_graph.call_function(F.gelu, (_emit(refs[0]),))
         elif op == "silu":
             res = sub_graph.call_function(F.silu, (_emit(refs[0]),))
+        elif op == "hardswish":
+            res = sub_graph.call_function(F.hardswish, (_emit(refs[0]),))
+        elif op == "hardsigmoid":
+            res = sub_graph.call_function(F.hardsigmoid, (_emit(refs[0]),))
         elif op == "sigmoid":
             res = sub_graph.call_function(torch.sigmoid, (_emit(refs[0]),))
         elif op == "tanh":
@@ -1683,6 +2008,12 @@ def _materialize_candidate_fx(
             w_v = _emit(refs[1]) if len(refs) >= 2 else None
             norm_shape, eps = tuple(int(d) for d in enode.attrs[0]), float(enode.attrs[1])
             res = sub_graph.call_function(F.rms_norm, (x_v, norm_shape, w_v, eps))
+        elif op == "group_norm":
+            x_v = _emit(refs[0])
+            num_groups, eps = int(enode.attrs[0]), float(enode.attrs[1])
+            w_v = _emit(refs[1]) if len(refs) >= 2 else None
+            b_v = _emit(refs[2]) if len(refs) >= 3 else None
+            res = sub_graph.call_function(F.group_norm, (x_v, num_groups, w_v, b_v, eps))
         elif op == "sdpa":
             q_v, k_v, v_v = _emit(refs[0]), _emit(refs[1]), _emit(refs[2])
             m_v = _emit(refs[3]) if len(refs) >= 4 else None
@@ -1695,6 +2026,49 @@ def _materialize_candidate_fx(
                 res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v), kw)
             else:
                 res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v, m_v), kw)
+        elif op == "decomposed_attn":
+            q_v, k_v, v_v = _emit(refs[0]), _emit(refs[1]), _emit(refs[2])
+            m_v = _emit(refs[3]) if len(refs) >= 4 else None
+            is_causal = bool(enode.attrs[0]) if enode.attrs else False
+            scale_val = enode.attrs[1] if len(enode.attrs) >= 2 else None
+            q_meta = eg.classes[island.class_ids[refs[0]]].meta
+            k_meta = eg.classes[island.class_ids[refs[1]]].meta
+            q_shape = q_meta.shape
+            kt_v = sub_graph.call_function(torch.transpose, (k_v, -2, -1))
+            scores_v = sub_graph.call_function(torch.matmul, (q_v, kt_v))
+            if scale_val is not None:
+                eff_scale = float(scale_val)
+            else:
+                if q_shape is None or not isinstance(q_shape[-1], int) or q_shape[-1] <= 0:
+                    raise ValueError(f"Cannot infer head_dim scale for decomposed_attn in candidate {cand_idx}")
+                eff_scale = 1.0 / (float(q_shape[-1]) ** 0.5)
+            scores_v = sub_graph.call_function(operator.mul, (scores_v, eff_scale))
+            if is_causal:
+                k_shape = k_meta.shape
+                if (
+                    q_shape is None
+                    or k_shape is None
+                    or not isinstance(q_shape[-2], int)
+                    or not isinstance(k_shape[-2], int)
+                ):
+                    raise ValueError(f"Cannot infer causal mask shape for decomposed_attn in candidate {cand_idx}")
+                mask_dtype = q_meta.dtype if isinstance(q_meta.dtype, torch.dtype) else torch.float32
+                neg_inf = sub_graph.call_function(
+                    torch.full,
+                    ((int(q_shape[-2]), int(k_shape[-2])), float("-inf")),
+                    {"dtype": mask_dtype},
+                )
+                causal_mask = sub_graph.call_function(torch.triu, (neg_inf,), {"diagonal": 1})
+                scores_v = sub_graph.call_function(operator.add, (scores_v, causal_mask))
+            if m_v is not None:
+                m_meta = eg.classes[island.class_ids[refs[3]]].meta
+                if m_meta.dtype is torch.bool:
+                    inv_m = sub_graph.call_function(torch.logical_not, (m_v,))
+                    scores_v = sub_graph.call_method("masked_fill", (scores_v, inv_m, float("-inf")))
+                else:
+                    scores_v = sub_graph.call_function(operator.add, (scores_v, m_v))
+            probs_v = sub_graph.call_function(F.softmax, (scores_v,), {"dim": -1})
+            res = sub_graph.call_function(torch.matmul, (probs_v, v_v))
         elif op == "transpose":
             d0, d1 = int(enode.attrs[0]), int(enode.attrs[1])
             res = sub_graph.call_function(torch.transpose, (_emit(refs[0]), d0, d1))
@@ -1704,6 +2078,42 @@ def _materialize_candidate_fx(
         elif op == "reshape":
             shape_tuple = tuple(int(d) for d in enode.attrs[0])
             res = sub_graph.call_function(torch.reshape, (_emit(refs[0]), shape_tuple))
+        elif op == "squeeze":
+            res = sub_graph.call_function(torch.squeeze, (_emit(refs[0]), int(enode.attrs[0])))
+        elif op == "unsqueeze":
+            res = sub_graph.call_function(torch.unsqueeze, (_emit(refs[0]), int(enode.attrs[0])))
+        elif op == "expand":
+            shape_tuple = tuple(int(d) for d in enode.attrs[0])
+            res = sub_graph.call_method("expand", (_emit(refs[0]), shape_tuple))
+        elif op == "layout":
+            from markat.egraph.pass_runner import _layout_steps
+            from markat.egraph.slots import Layout
+
+            layout = Layout.from_attrs(enode.attrs)
+            if layout is None:
+                raise ValueError(f"Malformed layout e-node in candidate {cand_idx}")
+            cur_val = _emit(refs[0])
+            for step in _layout_steps(layout):
+                if step[0] == "reshape":
+                    dims = step[1]
+                    if not all(isinstance(d, int) and not isinstance(d, bool) for d in dims):
+                        raise ValueError(f"Symbolic layout reshape dims {dims!r} unsupported in candidate {cand_idx}")
+                    cur_val = sub_graph.call_function(torch.reshape, (cur_val, tuple(int(d) for d in dims)))
+                elif step[0] == "permute":
+                    cur_val = sub_graph.call_function(torch.permute, (cur_val, tuple(int(d) for d in step[1])))
+            res = cur_val
+        elif op == "opaque_fx":
+            fx_name = str(enode.attrs[0]) if enode.attrs else ""
+            orig_node = opaque_fx_nodes.get(fx_name) if opaque_fx_nodes else None
+            if orig_node is None or orig_node.op == "call_module":
+                raise ValueError(f"Unsupported e-node op 'opaque_fx' ({fx_name!r}) in candidate materialization")
+            input_nodes = list(orig_node.all_input_nodes)
+            if len(input_nodes) != len(refs):
+                raise ValueError(
+                    f"Input arity mismatch replaying opaque_fx {fx_name!r}: expected {len(input_nodes)}, got {len(refs)}"
+                )
+            arg_remap = {in_n: _emit(ch_cid) for in_n, ch_cid in zip(input_nodes, refs)}
+            res = sub_graph.node_copy(orig_node, lambda a: arg_remap.get(a, a))
         elif op == "cat":
             axis = int(enode.attrs[0]) if enode.attrs else 0
             res = sub_graph.call_function(torch.cat, (tuple(_emit(ch) for ch in refs), axis))
@@ -1987,6 +2397,17 @@ def _expand_output_edge_names(site: ChoiceSiteSpec) -> tuple[str, ...]:
     return _expand_node_edge_names(out_nodes)
 
 
+_UNMATERIALIZABLE_PONNX_RULES: frozenset[str] = frozenset(
+    {
+        "rms_norm_to_decomposed_rms",
+        "rope_to_decomposed_rope",
+        "batched_sin_to_sinusoidal_pe_loop",
+        "sdpa_to_block_sparse_attn",
+        "linear_block_diag_to_block_linear",
+    }
+)
+
+
 def _ponnx_rule_names() -> list[str]:
     """Return deduplicated native e-graph rule suites for ``.ponnx`` export."""
     seen: set[str] = set()
@@ -1999,7 +2420,7 @@ def _ponnx_rule_names() -> list[str]:
         *multistream_zipper_rule_names(),
         *sdpa_head_rule_names(),
     ):
-        if name not in seen:
+        if name not in seen and name not in _UNMATERIALIZABLE_PONNX_RULES:
             seen.add(name)
             rules.append(name)
     return rules
@@ -2186,15 +2607,17 @@ def _collect_onnx_internal_activation_ranges(
     captured_inputs: Mapping[str, list[np.ndarray]],
     base_weights: Mapping[str, torch.Tensor],
     opset_version: int,
+    recipe_table: Mapping[str, WeightRecipe] | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Measure exact ``(min, max)`` ranges for internal eligible-op activations inside ``base_graph``."""
     graph_input_names = {inp.name for inp in base_graph.input}
+    known_weights = set(base_weights) | (set(recipe_table) if recipe_table else set())
     targets: list[str] = []
     seen_targets: set[str] = set()
     for node in base_graph.node:
         if node.op_type in _INT8_QDQ_ELIGIBLE_OPS and len(node.input) >= 2 and node.input[0]:
             a_name = node.input[0]
-            if a_name not in graph_input_names and a_name not in base_weights and a_name not in seen_targets:
+            if a_name not in graph_input_names and a_name not in known_weights and a_name not in seen_targets:
                 seen_targets.add(a_name)
                 targets.append(a_name)
     if not targets:
@@ -2213,9 +2636,29 @@ def _collect_onnx_internal_activation_ranges(
     probe_graph.CopyFrom(base_graph)
     existing_inits = {init.name for init in probe_graph.initializer}
     used_inputs = {name for node in probe_graph.node for name in node.input if name}
+    recipe_eval = None
+    recipe_memo: dict[str, torch.Tensor] = {}
+    recipe_ids: dict[str, int] = {}
     for w_name in sorted(used_inputs):
-        if w_name in base_weights and w_name not in existing_inits:
+        if w_name in existing_inits:
+            continue
+        if w_name in base_weights:
             probe_graph.initializer.append(_tensor_to_proto(w_name, base_weights[w_name]))
+        elif recipe_table and w_name in recipe_table:
+            from markat.egraph.lazy_weights import WeightRecipeEvaluator
+            from markat.ponnx.materializer import _evaluate_recipe_entry
+            from markat.ponnx.schema import WeightRecipeTable
+
+            if recipe_eval is None:
+                recipe_eval = WeightRecipeEvaluator(base_weights)
+            t = _evaluate_recipe_entry(
+                w_name,
+                WeightRecipeTable(recipes=dict(recipe_table)),
+                recipe_eval,
+                recipe_memo,
+                recipe_ids,
+            )
+            probe_graph.initializer.append(_tensor_to_proto(w_name, t))
 
     existing_outs = {out.name for out in probe_graph.output}
     for t_name in targets:
@@ -2611,6 +3054,75 @@ def _build_whole_site_int8_static_qdq_candidate(
     )
 
 
+def _collect_fp16_norm_fp32_subgraph(
+    nodes: Sequence[NodeProto],
+) -> tuple[set[int], set[str]]:
+    """Identify RMSNorm variance-reduction subgraphs that must stay FP32 inside FP16 sites.
+
+    Matches ``Pow(x, 2) -> ReduceMean -> [Add(eps)] -> Sqrt -> [Reciprocal]`` (and
+    the ``Mul`` pairing ``x`` with ``Reciprocal`` when present). On LLMs such as
+    SmolLM2-135M (residual peaks > 25,000), squaring ``x`` in IEEE FP16 overflows
+    65,504 to ``Inf``. Returning ``(fp32_node_indices, fp32_const_outputs)`` lets
+    ``_build_whole_site_precision_candidate`` fence only those ops in FP32 while
+    keeping all ``MatMul``/``Conv``/``SDPA`` compute in FP16.
+    """
+    consumers: dict[str, list[int]] = {}
+    producer_idx: dict[str, int] = {}
+    for idx, node in enumerate(nodes):
+        for out in node.output:
+            if out:
+                producer_idx[out] = idx
+        for inp in node.input:
+            if inp:
+                consumers.setdefault(inp, []).append(idx)
+
+    fp32_indices: set[int] = set()
+    for idx, node in enumerate(nodes):
+        if node.op_type != "Pow" or not node.output:
+            continue
+        rm_hits = [ci for ci in consumers.get(node.output[0], ()) if nodes[ci].op_type == "ReduceMean"]
+        if not rm_hits:
+            continue
+        chain: list[int] = [idx]
+        matched_norm = False
+        for rm_idx in rm_hits:
+            chain.append(rm_idx)
+            rm_out = nodes[rm_idx].output[0] if nodes[rm_idx].output else ""
+            next_nodes = consumers.get(rm_out, ())
+            for nxt in next_nodes:
+                if nodes[nxt].op_type == "Sqrt":
+                    chain.append(nxt)
+                    matched_norm = True
+                    sq_out = nodes[nxt].output[0] if nodes[nxt].output else ""
+                    for r_idx in consumers.get(sq_out, ()):
+                        if nodes[r_idx].op_type == "Reciprocal":
+                            chain.append(r_idx)
+                elif nodes[nxt].op_type == "Add" and nodes[nxt].output:
+                    add_out = nodes[nxt].output[0]
+                    sq_hits = [
+                        si for si in consumers.get(add_out, ()) if nodes[si].op_type == "Sqrt"
+                    ]
+                    if sq_hits:
+                        chain.append(nxt)
+                        matched_norm = True
+                        for si in sq_hits:
+                            chain.append(si)
+                            sq_out = nodes[si].output[0] if nodes[si].output else ""
+                            for r_idx in consumers.get(sq_out, ()):
+                                if nodes[r_idx].op_type == "Reciprocal":
+                                    chain.append(r_idx)
+        if matched_norm:
+            fp32_indices.update(chain)
+
+    fp32_consts: set[str] = set()
+    for idx in fp32_indices:
+        for inp in nodes[idx].input:
+            pi = producer_idx.get(inp)
+            if pi is not None and nodes[pi].op_type == "Constant":
+                fp32_consts.add(inp)
+    return fp32_indices, fp32_consts
+
+
 def _build_whole_site_precision_candidate(
     src_graph: GraphProto,
     *,
@@ -2829,7 +3341,8 @@ def _build_whole_site_precision_candidate(
                 site_recipes[r_name] = recipe
                 remap[inp] = r_name
 
-    # Collect tensor names that must remain FLOAT32 (e.g., Resize roi/scales inputs).
+    # Collect tensor names that must remain FLOAT32 (e.g., Resize roi/scales inputs
+    # and RMSNorm variance-reduction constants under FP16).
     keep_fp32_names: set[str] = set()
     for orig in src_graph.node:
         if orig.op_type == "Resize":
@@ -2837,14 +3350,23 @@ def _build_whole_site_precision_candidate(
                 if idx_in < len(orig.input) and orig.input[idx_in]:
                     keep_fp32_names.add(orig.input[idx_in])
 
+    fp32_norm_node_idxs: set[int] = set()
+    if precision == "fp16":
+        fp32_norm_node_idxs, fp32_norm_consts = _collect_fp16_norm_fp32_subgraph(src_graph.node)
+        keep_fp32_names.update(fp32_norm_consts)
+
     # Also rewrite Constant nodes with FLOAT tensor payloads.
     out_set = set(float_outputs)
     body_nodes: list[NodeProto] = []
     fp32_const_cast_outputs: dict[str, str] = {}
+    fp32_norm_outputs: set[str] = set()
+    fp16_to_fp32_cache: dict[str, str] = {}
+    fp32_to_fp16_cache: dict[str, str] = {}
     for n_idx, orig in enumerate(src_graph.node):
         cloned = NodeProto()
         cloned.CopyFrom(orig)
         cloned.name = f"{site_id}_c{cand_idx}_{orig.name or f'op_{n_idx}'}_{precision}"
+        is_fp32_norm = n_idx in fp32_norm_node_idxs
         if cloned.op_type == "Cast":
             for attr in cloned.attribute:
                 if attr.name == "to" and attr.i == TensorProto.FLOAT:
@@ -2869,28 +3391,74 @@ def _build_whole_site_precision_candidate(
                 )
             elif value_attr.t.data_type == TensorProto.FLOAT:
                 value_attr.t.CopyFrom(_cast_fp32_tensor_proto(value_attr.t))
-        for i, inp in enumerate(cloned.input):
-            if inp in remap:
-                cloned.input[i] = remap[inp]
-            elif (
-                _is_float_operand(cloned.op_type, i)
-                and inp in keep_fp32_names
-                and const_elem_types.get(inp) == TensorProto.FLOAT
-            ):
-                cast_out = fp32_const_cast_outputs.get(inp)
-                if cast_out is None:
-                    cast_out = f"{site_id}_c{cand_idx}_{inp}_const_{precision}"
-                    fp32_const_cast_outputs[inp] = cast_out
+        if is_fp32_norm:
+            for i, inp in enumerate(cloned.input):
+                if not inp:
+                    continue
+                if inp in fp32_norm_outputs or inp in keep_fp32_names:
+                    continue
+                if _is_non_float_tensor(inp):
+                    continue
+                if inp in remap and inp not in weight_names_set and inp not in base_weights:
+                    # Original graph input is already FP32; bypass its entry cast.
+                    if input_elem_types.get(inp) == TensorProto.FLOAT:
+                        continue
+                src_name = remap.get(inp, inp)
+                up_out = fp16_to_fp32_cache.get(src_name)
+                if up_out is None:
+                    up_out = f"{site_id}_c{cand_idx}_{src_name}_norm_fp32"
+                    fp16_to_fp32_cache[src_name] = up_out
                     body_nodes.append(
                         helper.make_node(
                             "Cast",
-                            inputs=[inp],
-                            outputs=[cast_out],
-                            name=f"{site_id}_c{cand_idx}_{inp}_const_cast_fp32_to_{precision}",
-                            to=target_onnx_dtype,
+                            inputs=[src_name],
+                            outputs=[up_out],
+                            name=f"{site_id}_c{cand_idx}_{src_name}_norm_upcast_fp32",
+                            to=TensorProto.FLOAT,
                         )
                     )
-                cloned.input[i] = cast_out
+                cloned.input[i] = up_out
+            for out in cloned.output:
+                if out:
+                    fp32_norm_outputs.add(out)
+        else:
+            for i, inp in enumerate(cloned.input):
+                if inp in fp32_norm_outputs:
+                    dn_out = fp32_to_fp16_cache.get(inp)
+                    if dn_out is None:
+                        dn_out = f"{site_id}_c{cand_idx}_{inp}_norm_{precision}"
+                        fp32_to_fp16_cache[inp] = dn_out
+                        body_nodes.append(
+                            helper.make_node(
+                                "Cast",
+                                inputs=[inp],
+                                outputs=[dn_out],
+                                name=f"{site_id}_c{cand_idx}_{inp}_norm_downcast_{precision}",
+                                to=target_onnx_dtype,
+                            )
+                        )
+                    cloned.input[i] = dn_out
+                elif inp in remap:
+                    cloned.input[i] = remap[inp]
+                elif (
+                    _is_float_operand(cloned.op_type, i)
+                    and inp in keep_fp32_names
+                    and const_elem_types.get(inp) == TensorProto.FLOAT
+                ):
+                    cast_out = fp32_const_cast_outputs.get(inp)
+                    if cast_out is None:
+                        cast_out = f"{site_id}_c{cand_idx}_{inp}_const_{precision}"
+                        fp32_const_cast_outputs[inp] = cast_out
+                        body_nodes.append(
+                            helper.make_node(
+                                "Cast",
+                                inputs=[inp],
+                                outputs=[cast_out],
+                                name=f"{site_id}_c{cand_idx}_{inp}_const_cast_fp32_to_{precision}",
+                                to=target_onnx_dtype,
+                            )
+                        )
+                    cloned.input[i] = cast_out
         for i, out in enumerate(cloned.output):
             if out in out_set:
                 fp_out = f"{site_id}_c{cand_idx}_{out}_{precision}_out"
@@ -3236,7 +3804,18 @@ def export_ponnx(
         ]
 
         site_recipes: dict[str, WeightRecipe] = {}
-        if site.site_id in search_results:
+        struct_graphs: list[tuple[GraphProto, list[float], set[str]]] = []
+        base_out_types = [o.type.tensor_type.elem_type for o in base_graph.output]
+        if max_k > 1 and enable_precision_choices and resolved_prec_list:
+            n_prec = len(resolved_prec_list)
+            if max_k - 1 >= 2 * n_prec + 1:
+                struct_cap = max_k - 1 - 2 * n_prec
+            else:
+                struct_cap = max(0, max_k - 1 - n_prec)
+        else:
+            struct_cap = max(0, max_k - 1)
+
+        if struct_cap > 0 and site.site_id in search_results:
             island, pareto = search_results[site.site_id]
             if island is not None and island.nodes and island.roots:
                 if pareto:
@@ -3260,6 +3839,8 @@ def export_ponnx(
                         )
                     ]
                 for c_idx, cand in enumerate(alt_candidates, start=1):
+                    if len(struct_graphs) >= struct_cap:
+                        break
                     try:
                         cand_recipes: dict[str, WeightRecipe] = {}
                         cand_gm, cand_w_names, cand_act_ex, cand_w_ex = _materialize_candidate_fx(
@@ -3272,6 +3853,8 @@ def export_ponnx(
                             cand_recipes,
                             site.site_id,
                             c_idx,
+                            opaque_fx_nodes=lifted.opaque_fx_nodes,
+                            modules=lifted.modules,
                         )
                         cand_graph = _export_subgraph_to_onnx(
                             cand_gm,
@@ -3282,12 +3865,17 @@ def export_ponnx(
                             profile.opset_version,
                             f"{site.site_id}_c{c_idx}",
                         )
+                        cand_out_types = [o.type.tensor_type.elem_type for o in cand_graph.output]
+                        if cand_out_types != base_out_types:
+                            continue
                         site_recipes.update(cand_recipes)
                         recipe_table.update(cand_recipes)
                         candidates_graphs.append(cand_graph)
+                        cv_list = [float(x) for x in cand.cost_vec]
+                        struct_graphs.append((cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())))
                         meta_entry: dict[str, Any] = {
                             "is_baseline": False,
-                            "cost_vec": [float(x) for x in cand.cost_vec],
+                            "cost_vec": cv_list,
                             "exact": bool(cand.exact),
                             "expansions": int(cand.expansions),
                         }
@@ -3302,56 +3890,72 @@ def export_ponnx(
                         candidate_meta.append(meta_entry)
                     except (ValueError, RuntimeError):
                         continue
+        elif site.site_id in search_results:
+            island, pareto = search_results[site.site_id]
+            if island is not None and island.nodes and island.roots and pareto:
+                candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
 
         if max_k > 1 and enable_precision_choices and resolved_prec_list:
-            best_struct = candidates_graphs[-1]
-            base_cv = list(candidate_meta[-1]["cost_vec"])
-            struct_weights = set(base_w_names) | set(site_recipes.keys())
-            site_act_ranges = act_ranges
-            if use_static_qdq:
-                internal_ranges = _collect_onnx_internal_activation_ranges(
-                    best_struct,
-                    act_input_names,
-                    captured_site_inputs,
-                    base_weights,
-                    profile.opset_version,
-                )
-                if internal_ranges:
-                    site_act_ranges = {**(act_ranges or {}), **internal_ranges}
-            for prec in resolved_prec_list:
+            # Always emit precision candidates on base_graph first so structural
+            # alternatives can never starve FP16/BF16/INT8; if slots remain and
+            # a structural candidate exists, also emit precision on that variant.
+            prec_sources: list[tuple[str, GraphProto, list[float], set[str]]] = [
+                ("baseline", base_graph, list(candidate_meta[0]["cost_vec"]), set(base_w_names)),
+            ]
+            if struct_graphs:
+                s_graph, s_cv, s_weights = struct_graphs[0]
+                prec_sources.append(("structural", s_graph, list(s_cv), s_weights))
+
+            for src_label, src_graph, src_cv, src_weights in prec_sources:
                 if len(candidates_graphs) >= max_k:
                     break
-                c_idx = len(candidates_graphs)
-                prec_graph = _build_whole_site_precision_candidate(
-                    best_struct,
-                    precision=prec,
-                    base_weights=base_weights,
-                    recipe_table=recipe_table,
-                    site_recipes=site_recipes,
-                    site_id=site.site_id,
-                    cand_idx=c_idx,
-                    act_input_names=act_input_names,
-                    weight_names_set=struct_weights,
-                    act_ranges=site_act_ranges,
-                    qdq_symmetry=profile.qdq_symmetry,
-                )
-                if prec_graph is not None:
-                    if prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq"):
-                        # INT8 weights cut weight memory traffic to ~0.25x FP32.
-                        prec_cv = [base_cv[0], base_cv[1] * 0.25, base_cv[2], base_cv[3], base_cv[4] * 0.25]
-                    else:
-                        # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
-                        prec_cv = [base_cv[0] * 0.5, base_cv[1] * 0.5, base_cv[2], base_cv[3], base_cv[4] * 0.5]
-                    candidates_graphs.append(prec_graph)
-                    candidate_meta.append(
-                        {
-                            "is_baseline": False,
-                            "precision": prec,
-                            "cost_vec": prec_cv,
-                            "exact": True,
-                            "expansions": 0,
-                        }
+                site_act_ranges = act_ranges
+                if use_static_qdq:
+                    internal_ranges = _collect_onnx_internal_activation_ranges(
+                        src_graph,
+                        act_input_names,
+                        captured_site_inputs,
+                        base_weights,
+                        profile.opset_version,
+                        recipe_table=recipe_table,
                     )
+                    if internal_ranges:
+                        site_act_ranges = {**(act_ranges or {}), **internal_ranges}
+                for prec in resolved_prec_list:
+                    if len(candidates_graphs) >= max_k:
+                        break
+                    c_idx = len(candidates_graphs)
+                    prec_graph = _build_whole_site_precision_candidate(
+                        src_graph,
+                        precision=prec,
+                        base_weights=base_weights,
+                        recipe_table=recipe_table,
+                        site_recipes=site_recipes,
+                        site_id=site.site_id,
+                        cand_idx=c_idx,
+                        act_input_names=act_input_names,
+                        weight_names_set=src_weights,
+                        act_ranges=site_act_ranges,
+                        qdq_symmetry=profile.qdq_symmetry,
+                    )
+                    if prec_graph is not None:
+                        if prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq"):
+                            # INT8 weights cut weight memory traffic to ~0.25x FP32.
+                            prec_cv = [src_cv[0], src_cv[1] * 0.25, src_cv[2], src_cv[3], src_cv[4] * 0.25]
+                        else:
+                            # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
+                            prec_cv = [src_cv[0] * 0.5, src_cv[1] * 0.5, src_cv[2], src_cv[3], src_cv[4] * 0.5]
+                        candidates_graphs.append(prec_graph)
+                        candidate_meta.append(
+                            {
+                                "is_baseline": False,
+                                "precision": prec,
+                                "precision_source": src_label,
+                                "cost_vec": prec_cv,
+                                "exact": True,
+                                "expansions": 0,
+                            }
+                        )
 
         if len(candidates_graphs) == 1 or base_w_names == lifted.weight_names:
             group_cache[cache_key] = (
@@ -3469,10 +4073,15 @@ def export_ponnx(
     if output_path is not None:
         out_path_obj = Path(output_path)
         out_path_obj.parent.mkdir(parents=True, exist_ok=True)
+        if ext_path_obj is None and estimate_proto_bytes(model_proto) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+            ext_path_obj = out_path_obj.with_name(f"{out_path_obj.name}.data")
+            _write_external_data(base_initializers, ext_path_obj)
+            del model_proto.graph.initializer[:]
+            model_proto.graph.initializer.extend(base_initializers)
         onnx.save_model(model_proto, str(out_path_obj))
         proto_bytes = out_path_obj.stat().st_size
     else:
-        proto_bytes = len(model_proto.SerializeToString())
+        proto_bytes = estimate_proto_bytes(model_proto)
 
     ext_bytes = ext_path_obj.stat().st_size if ext_path_obj is not None and ext_path_obj.is_file() else 0
     val_base_dir = ext_path_obj.parent if ext_path_obj is not None else (out_path_obj.parent if out_path_obj is not None else None)

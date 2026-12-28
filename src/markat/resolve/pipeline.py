@@ -17,8 +17,10 @@ from onnx.external_data_helper import load_external_data_for_model
 
 from markat.benchmark.oracle import OrtEpOracle, RuntimeOracle, create_oracle
 from markat.ponnx.materializer import (
+    EXTERNAL_DATA_THRESHOLD_BYTES,
     MaterializationReport,
     PonnXLockfile,
+    estimate_proto_bytes,
     materialize_onnx,
 )
 from markat.ponnx.schema import validate_ponnx
@@ -225,7 +227,19 @@ def resolve_ponnx(
     out_path = Path(output_path) if output_path is not None else None
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        onnx.save(stage2_result.winning_model, str(out_path))
+        if estimate_proto_bytes(stage2_result.winning_model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+            clone = ModelProto()
+            clone.CopyFrom(stage2_result.winning_model)
+            onnx.save_model(
+                clone,
+                str(out_path),
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location=f"{out_path.name}.data",
+                size_threshold=1024,
+            )
+        else:
+            onnx.save(stage2_result.winning_model, str(out_path))
 
     resolved_lock_path = Path(lock_path) if lock_path is not None else None
     if resolved_lock_path is not None:

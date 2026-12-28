@@ -23,6 +23,8 @@ pub const SYMBOLIC_WEIGHT_OPS: &[&str] = &[
     "w_svd_v",
     "w_block_diag",
     "w_reshape",
+    "w_transpose",
+    "w_matmul",
 ];
 
 /// Return `true` when `op` is a symbolic lazy weight operator.

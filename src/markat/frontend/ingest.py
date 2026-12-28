@@ -354,6 +354,41 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
                 changed = True
     new_graph.lint()
 
+    # Copy any surviving get_attr targets that live on ep_gm as plain Python
+    # attributes (not parameters/buffers/ep.constants; emitted by torch 2.13+
+    # for constant specs such as Llama masking metadata).
+    for node in new_graph.nodes:
+        if node.op != "get_attr":
+            continue
+        parts = str(node.target).split(".")
+        curr_root: Any = root
+        missing_on_root = False
+        for p in parts:
+            if not hasattr(curr_root, p):
+                missing_on_root = True
+                break
+            curr_root = getattr(curr_root, p)
+        if not missing_on_root:
+            continue
+        curr_ep: Any = ep_gm
+        found_on_ep = True
+        for p in parts:
+            if not hasattr(curr_ep, p):
+                found_on_ep = False
+                break
+            curr_ep = getattr(curr_ep, p)
+        if not found_on_ep:
+            continue
+        curr_dst: Any = root
+        for p in parts[:-1]:
+            if not hasattr(curr_dst, p):
+                setattr(curr_dst, p, nn.Module())
+            curr_dst = getattr(curr_dst, p)
+        if isinstance(curr_ep, torch.Tensor):
+            curr_dst.register_buffer(parts[-1], curr_ep.detach(), persistent=False)
+        else:
+            setattr(curr_dst, parts[-1], curr_ep)
+
     gm = fx.GraphModule(root, new_graph)
     gm.eval()
     return gm
