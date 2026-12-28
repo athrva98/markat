@@ -225,6 +225,12 @@ class QuantizationConfig:
     #: is strictly smaller than the measured bundle SQNR gap (monotonic,
     #: bounded to never skip FP32/terminal rungs).
     adaptive_guardrail_ladder: bool = True
+    #: MKT-1372: opt-in upfront energy-additive ``+10 * log10(G)`` dB rung-0
+    #: per-subgraph target floor uplift across ``G`` error-carrying hoisted
+    #: graphs. Defaults to ``False`` to preserve MKT-1378/1394 baseline
+    #: guardrail behavior and avoid unguarded regression on ill-conditioned
+    #: matched rollouts.
+    energy_additive_budget_split: bool = False
 
 
 @dataclass

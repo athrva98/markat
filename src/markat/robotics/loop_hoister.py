@@ -71,6 +71,24 @@ def _rollout_time_grid(
     return (0.0, 1.0 if num_steps > 0 else 0.0, magnitude)
 
 
+@dataclass(frozen=True)
+class BundleBudgetSplitDiagnostics:
+    """MKT-1372 upfront budget-split pricing and rung-0 pre-guardrail sums."""
+
+    error_graph_count: int
+    configured_floor_db: float
+    budget_split_delta_db: float
+    scene_effective_floor_db: float | None
+    step_effective_floor_db: float | None
+    scene_estimated_error_sum: float = 0.0
+    step_estimated_error_sum: float = 0.0
+    total_estimated_error_sum: float = 0.0
+    scene_fidelity_sqnr_db: float | None = None
+    step_fidelity_sqnr_db: float | None = None
+    energy_additive_sqnr_db: float | None = None
+    pre_guardrail_rollout_sqnr_db: float | None = None
+
+
 @dataclass
 class LoopHoistReport:
     """Telemetry for splitting a K-step Diffusion / Flow-Matching policy into Scene + Step graphs."""
@@ -116,6 +134,10 @@ class LoopHoistReport:
     #: numerics verification off, or a non-Euler varying signature), in
     #: which case planning is exactly the historical single-pass path.
     bundle_rollout_guardrail_events: tuple[RewriteEvent, ...] = ()
+    #: MKT-1372: upfront energy-additive budget-split pricing and rung-0
+    #: pre-guardrail error/SQNR sums recorded before any guardrail escalation.
+    #: ``None`` when quantization is disabled.
+    bundle_budget_split: BundleBudgetSplitDiagnostics | None = None
 
     @property
     def rollout_flop_reduction_ratio(self) -> float:
@@ -156,6 +178,36 @@ class LoopHoistReport:
                 f"Hoist Deepcopies:            {self.deepcopy_count} "
                 f"({self.deepcopy_elements} tensor elements), "
                 f"fidelity rollout forwards={self.fidelity_rollout_forwards}"
+            )
+        if self.bundle_budget_split is not None:
+            diag = self.bundle_budget_split
+            scene_floor = (
+                f"{diag.scene_effective_floor_db:.2f}"
+                if diag.scene_effective_floor_db is not None
+                else "none"
+            )
+            step_floor = (
+                f"{diag.step_effective_floor_db:.2f}"
+                if diag.step_effective_floor_db is not None
+                else "none"
+            )
+            lines.append(
+                f"Budget Split (MKT-1372):     G={diag.error_graph_count}, "
+                f"delta=+{diag.budget_split_delta_db:.2f} dB, "
+                f"floor={diag.configured_floor_db:.2f} dB "
+                f"(scene={scene_floor} dB, step={step_floor} dB)"
+            )
+            extra: list[str] = []
+            if diag.energy_additive_sqnr_db is not None:
+                extra.append(f"energy-add={diag.energy_additive_sqnr_db:.2f} dB")
+            if diag.pre_guardrail_rollout_sqnr_db is not None:
+                extra.append(f"rollout={diag.pre_guardrail_rollout_sqnr_db:.2f} dB")
+            suffix = f" ({', '.join(extra)})" if extra else ""
+            lines.append(
+                f"Pre-Guardrail Sums:          "
+                f"scene_err={diag.scene_estimated_error_sum:.6g}, "
+                f"step_err={diag.step_estimated_error_sum:.6g}, "
+                f"total_err={diag.total_estimated_error_sum:.6g}{suffix}"
             )
         if self.bundle_rollout_guardrail_events:
             lines.append(
@@ -2000,6 +2052,124 @@ _BUNDLE_ROLLOUT_GUARDRAIL_LADDER: tuple[tuple[float | None, float | None], ...] 
 )
 
 
+def _energy_additive_floor_delta_db(graph_count: int) -> float:
+    """Per-subgraph SQNR floor uplift ``+10 * log10(G)`` dB (MKT-1372).
+
+    Splitting an energy-additive distortion budget evenly across ``G``
+    error-carrying graphs scales each graph's allowed noise energy by
+    ``1 / G``, raising its target SQNR floor by ``10 * log10(G)`` dB
+    (0.0 dB for ``G == 1``).
+    """
+    if isinstance(graph_count, bool) or graph_count <= 0:
+        raise ValueError(
+            f"graph_count must be a positive integer for energy-additive "
+            f"budget split, got {graph_count!r}"
+        )
+    if graph_count == 1:
+        return 0.0
+    return 10.0 * math.log10(graph_count)
+
+
+def _energy_additive_effective_floor_db(
+    floor_db: float | None, graph_count: int
+) -> float | None:
+    """Return ``floor_db + 10 * log10(G)`` for finite floors (MKT-1372).
+
+    Validates ``graph_count`` first, then preserves ``None`` and non-finite
+    floors (``inf``, ``-inf``, ``nan``) unchanged.
+    """
+    delta_db = _energy_additive_floor_delta_db(graph_count)
+    if floor_db is None or not math.isfinite(floor_db):
+        return floor_db
+    return floor_db + delta_db
+
+
+def _bundle_budget_split_config(
+    base: SimplificationConfig, graph_count: int
+) -> SimplificationConfig:
+    """Config copy with rung-0 energy-additive floor uplift (MKT-1372).
+
+    Validates ``graph_count`` via :func:`_energy_additive_floor_delta_db`.
+    Returns ``base`` itself when quantization is disabled, ``graph_count == 1``
+    (0 dB shift), or ``min_sqnr_db`` is non-finite. Otherwise delegates to
+    :func:`_bundle_rung_config` so the caller's config is never mutated.
+    """
+    delta_db = _energy_additive_floor_delta_db(graph_count)
+    if (
+        not base.quantization.enabled
+        or delta_db == 0.0
+        or not math.isfinite(base.quantization.min_sqnr_db)
+    ):
+        return base
+    return _bundle_rung_config(base, delta_db)
+
+
+def _energy_additive_combined_sqnr_db(
+    sqnr_values: Sequence[float | None],
+) -> float | None:
+    """Combine per-graph SQNR values (dB) assuming additive noise energy."""
+    present = [s for s in sqnr_values if s is not None]
+    if not present:
+        return None
+    if any(math.isnan(s) for s in present):
+        return float("nan")
+    if any(s == float("-inf") for s in present):
+        return float("-inf")
+    finite = [s for s in present if math.isfinite(s)]
+    if not finite:
+        return float("inf")
+    min_s = min(finite)
+    # Factor out the dominant noise term so exponents are <= 0 (no overflow/underflow).
+    scaled_sum = sum(10.0 ** ((min_s - s) / 10.0) for s in finite)
+    return min_s - 10.0 * math.log10(scaled_sum)
+
+
+def _build_pre_guardrail_diagnostics(
+    *,
+    error_graph_count: int,
+    configured_floor_db: float,
+    budget_split_delta_db: float,
+    scene_cfg: SimplificationConfig,
+    step_cfg: SimplificationConfig,
+    scene_rep: SimplificationReport,
+    step_rep: SimplificationReport,
+    pre_guardrail_rollout_fid: FidelityMetrics | None,
+) -> BundleBudgetSplitDiagnostics:
+    """Capture rung-0 budget-split pricing and pre-guardrail error/SQNR sums."""
+    scene_err = sum(d.estimated_error for d in scene_rep.quantization_map.values())
+    step_err = sum(d.estimated_error for d in step_rep.quantization_map.values())
+    scene_sqnr = scene_rep.fidelity.sqnr_db if scene_rep.fidelity is not None else None
+    step_sqnr = step_rep.fidelity.sqnr_db if step_rep.fidelity is not None else None
+    return BundleBudgetSplitDiagnostics(
+        error_graph_count=error_graph_count,
+        configured_floor_db=configured_floor_db,
+        budget_split_delta_db=budget_split_delta_db,
+        scene_effective_floor_db=(
+            scene_cfg.quantization.min_sqnr_db
+            if scene_cfg.quantization.enabled
+            else None
+        ),
+        step_effective_floor_db=(
+            step_cfg.quantization.min_sqnr_db
+            if step_cfg.quantization.enabled
+            else None
+        ),
+        scene_estimated_error_sum=scene_err,
+        step_estimated_error_sum=step_err,
+        total_estimated_error_sum=scene_err + step_err,
+        scene_fidelity_sqnr_db=scene_sqnr,
+        step_fidelity_sqnr_db=step_sqnr,
+        energy_additive_sqnr_db=_energy_additive_combined_sqnr_db(
+            (scene_sqnr, step_sqnr)
+        ),
+        pre_guardrail_rollout_sqnr_db=(
+            pre_guardrail_rollout_fid.sqnr_db
+            if pre_guardrail_rollout_fid is not None
+            else None
+        ),
+    )
+
+
 def _bundle_rung_config(
     base: SimplificationConfig, delta_db: float | None
 ) -> SimplificationConfig:
@@ -2465,6 +2635,20 @@ def hoist_loop_invariant_conditioning(
         _BUNDLE_ROLLOUT_GUARDRAIL_LADDER if guardrail_applicable else ((0.0, 0.0),)
     )
 
+    rung_base_cfg = (
+        _bundle_budget_split_config(cfg, bundle_error_graphs)
+        if cfg.quantization.enabled
+        and cfg.quantization.energy_additive_budget_split
+        and bundle_error_graphs >= 1
+        else cfg
+    )
+    budget_split_delta_db = (
+        _energy_additive_floor_delta_db(bundle_error_graphs)
+        if rung_base_cfg is not cfg
+        else 0.0
+    )
+    budget_split_diag: BundleBudgetSplitDiagnostics | None = None
+
     rollout_fid: FidelityMetrics | None = None
     fidelity_rollout_forwards = 0
     guardrail_events: list[RewriteEvent] = []
@@ -2479,8 +2663,14 @@ def hoist_loop_invariant_conditioning(
     rung_idx = 0
     while rung_idx < len(ladder):
         scene_delta, step_delta = ladder[rung_idx]
-        scene_cfg = _bundle_rung_config(cfg, scene_delta)
-        step_cfg = _bundle_rung_config(cfg, step_delta)
+        scene_cfg = _bundle_rung_config(rung_base_cfg, scene_delta)
+        step_cfg = _bundle_rung_config(rung_base_cfg, step_delta)
+        effective_scene_delta = (
+            None if scene_delta is None else scene_delta + budget_split_delta_db
+        )
+        effective_step_delta = (
+            None if step_delta is None else step_delta + budget_split_delta_db
+        )
         (
             opt_scene_gm,
             opt_step_gm,
@@ -2508,7 +2698,20 @@ def hoist_loop_invariant_conditioning(
             # Each evaluated rung executes one scene encode plus one
             # denoise-step forward per step.
             fidelity_rollout_forwards += 1 + num_steps
+        if rung_idx == 0 and cfg.quantization.enabled:
+            budget_split_diag = _build_pre_guardrail_diagnostics(
+                error_graph_count=bundle_error_graphs,
+                configured_floor_db=guardrail_floor_db,
+                budget_split_delta_db=budget_split_delta_db,
+                scene_cfg=scene_cfg,
+                step_cfg=step_cfg,
+                scene_rep=scene_rep,
+                step_rep=step_rep,
+                pre_guardrail_rollout_fid=rollout_fid,
+            )
+        if cfg.verify_numerics and len(varying_indices_list) == 2:
             if guardrail_applicable:
+                assert rollout_fid is not None
                 passed = rollout_fid.sqnr_db >= guardrail_floor_db
                 guardrail_events.append(
                     RewriteEvent(
@@ -2516,8 +2719,8 @@ def hoist_loop_invariant_conditioning(
                         rule_name="matched_rollout_rung_evaluation",
                         description=(
                             f"Matched rollout rung {rung_idx} "
-                            f"(scene {_rung_label(scene_delta)}, "
-                            f"step {_rung_label(step_delta)}): "
+                            f"(scene {_rung_label(effective_scene_delta)}, "
+                            f"step {_rung_label(effective_step_delta)}): "
                             f"SQNR={rollout_fid.sqnr_db:.2f} dB, "
                             f"rel-L2={rollout_fid.relative_l2_error:.4f} "
                             f"vs floor {guardrail_floor_db:.2f} dB -> "
@@ -2565,5 +2768,6 @@ def hoist_loop_invariant_conditioning(
         deepcopy_elements=deepcopy_counter["deepcopy_elements"],
         fidelity_rollout_forwards=fidelity_rollout_forwards,
         bundle_rollout_guardrail_events=tuple(guardrail_events),
+        bundle_budget_split=budget_split_diag,
     )
     return rollout_mod, hoist_report
