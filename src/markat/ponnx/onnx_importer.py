@@ -260,6 +260,7 @@ def import_onnx_to_ponnx(
     *,
     precision_choices: Sequence[str] = ("fp16",),
     output_path: str | Path | None = None,
+    base_dir: str | Path | None = None,
     validate: bool = True,
     max_chunk_nodes: int | None = 64,
 ) -> tuple[ModelProto, ValidationReport | None]:
@@ -271,16 +272,22 @@ def import_onnx_to_ponnx(
     candidates apply each requested precision mode (e.g. ``"fp16"``,
     ``"bf16"``, ``"int8_qdq"``).
     """
-    base_dir: Path | None = None
+    resolved_base_dir: Path | None = Path(base_dir) if base_dir is not None else None
     if isinstance(onnx_model, (str, Path)):
         src_path = Path(onnx_model)
-        base_dir = src_path.parent
+        if resolved_base_dir is None:
+            resolved_base_dir = src_path.parent
         src = onnx.load(str(src_path), load_external_data=False)
     elif isinstance(onnx_model, ModelProto):
         src = ModelProto()
         src.CopyFrom(onnx_model)
     else:
         raise TypeError(f"Expected onnx.ModelProto or path, got {type(onnx_model).__name__}")
+
+    if model_has_external_tensors(src) and resolved_base_dir is None:
+        raise ValueError(
+            "Model contains external tensor data; pass 'base_dir' or a file path to import_onnx_to_ponnx"
+        )
 
     _lower_trivial_custom_ops(src.graph)
     try:
@@ -294,9 +301,16 @@ def import_onnx_to_ponnx(
 
     src_graph = src.graph
     init_by_name: dict[str, TensorProto] = {init.name: init for init in src_graph.initializer if init.name}
+    sparse_init_names: set[str] = set()
+    for si in src_graph.sparse_initializer:
+        if si.values.name:
+            sparse_init_names.add(si.values.name)
+            init_by_name.setdefault(si.values.name, si.values)
     base_weights: dict[str, torch.Tensor] = {}
     for name, tp in init_by_name.items():
-        t = _tensor_proto_to_torch(tp, base_dir=base_dir)
+        if name in sparse_init_names:
+            continue
+        t = _tensor_proto_to_torch(tp, base_dir=resolved_base_dir)
         if t is not None:
             base_weights[name] = t
 
@@ -406,7 +420,7 @@ def import_onnx_to_ponnx(
         ponnx_model.metadata_props.extend(src.metadata_props)
     attach_weight_recipes(ponnx_model, WeightRecipeTable(recipes=recipe_table, version=PONNX_VERSION))
 
-    val_base_dir = base_dir
+    val_base_dir = resolved_base_dir
     if output_path is not None:
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -414,7 +428,7 @@ def import_onnx_to_ponnx(
             model_has_external_tensors(ponnx_model)
             or estimate_proto_bytes(ponnx_model) >= EXTERNAL_DATA_THRESHOLD_BYTES
         ):
-            write_model_external_streaming(ponnx_model, out_p, source_dir=base_dir)
+            write_model_external_streaming(ponnx_model, out_p, source_dir=resolved_base_dir)
             ponnx_model = onnx.load(str(out_p), load_external_data=False)
         else:
             onnx.save_model(ponnx_model, str(out_p))

@@ -128,7 +128,52 @@ def _value_info_summary(vi: ValueInfoProto) -> dict[str, Any]:
     }
 
 
-def _node_canonical_summary(node: onnx.NodeProto) -> dict[str, Any]:
+def _tensor_canonical_summary(
+    tensor: TensorProto,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "data_type": int(tensor.data_type),
+        "dims": [int(d) for d in tensor.dims],
+    }
+    if tensor.name:
+        summary["name"] = tensor.name
+    if tensor.data_location == TensorProto.EXTERNAL:
+        summary["data_location"] = "EXTERNAL"
+        if base_dir is not None:
+            hasher = hashlib.sha256()
+            hashed = stream_external_tensor_to_hash(hasher, tensor, base_dir)
+            if not hashed:
+                ext_loc = next((e.value for e in tensor.external_data if e.key == "location"), "")
+                raise FileNotFoundError(
+                    f"Missing external data sidecar {ext_loc!r} for tensor {tensor.name!r} under {base_dir}"
+                )
+            summary["content_digest"] = hasher.hexdigest()
+            return summary
+        summary["external_data"] = sorted((e.key, e.value) for e in tensor.external_data)
+        return summary
+    summary["digest"] = hashlib.sha256(tensor.SerializeToString()).hexdigest()
+    return summary
+
+
+def _sparse_tensor_canonical_summary(
+    sp: Any,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    return {
+        "dims": [int(d) for d in sp.dims],
+        "values": _tensor_canonical_summary(sp.values, base_dir=base_dir),
+        "indices": _tensor_canonical_summary(sp.indices, base_dir=base_dir),
+    }
+
+
+def _node_canonical_summary(
+    node: onnx.NodeProto,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
     attrs: list[dict[str, Any]] = []
     for attr in sorted(node.attribute, key=lambda a: a.name):
         entry: dict[str, Any] = {"name": attr.name, "type": int(attr.type)}
@@ -145,15 +190,19 @@ def _node_canonical_summary(node: onnx.NodeProto) -> dict[str, Any]:
         elif attr.type == AttributeProto.STRINGS:
             entry["val"] = [x.decode("utf-8", errors="replace") for x in attr.strings]
         elif attr.type == AttributeProto.TENSOR:
-            entry["val"] = {
-                "data_type": int(attr.t.data_type),
-                "dims": [int(d) for d in attr.t.dims],
-                "digest": hashlib.sha256(attr.t.SerializeToString()).hexdigest(),
-            }
+            entry["val"] = _tensor_canonical_summary(attr.t, base_dir=base_dir)
+        elif attr.type == AttributeProto.TENSORS:
+            entry["val"] = [_tensor_canonical_summary(t, base_dir=base_dir) for t in attr.tensors]
+        elif attr.type == AttributeProto.SPARSE_TENSOR:
+            entry["val"] = _sparse_tensor_canonical_summary(attr.sparse_tensor, base_dir=base_dir)
+        elif attr.type == AttributeProto.SPARSE_TENSORS:
+            entry["val"] = [
+                _sparse_tensor_canonical_summary(sp, base_dir=base_dir) for sp in attr.sparse_tensors
+            ]
         elif attr.type == AttributeProto.GRAPH:
-            entry["val"] = _graph_canonical_summary(attr.g)
+            entry["val"] = _graph_canonical_summary(attr.g, base_dir=base_dir)
         elif attr.type == AttributeProto.GRAPHS:
-            entry["val"] = [_graph_canonical_summary(g) for g in attr.graphs]
+            entry["val"] = [_graph_canonical_summary(g, base_dir=base_dir) for g in attr.graphs]
         attrs.append(entry)
     return {
         "op_type": node.op_type,
@@ -169,25 +218,8 @@ def _initializer_canonical_summary(
     *,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    summary: dict[str, Any] = {
-        "name": init.name,
-        "data_type": int(init.data_type),
-        "dims": [int(d) for d in init.dims],
-    }
-    if init.data_location == TensorProto.EXTERNAL:
-        summary["data_location"] = "EXTERNAL"
-        if base_dir is not None:
-            hasher = hashlib.sha256()
-            try:
-                hashed = stream_external_tensor_to_hash(hasher, init, base_dir)
-            except (ValueError, OSError):
-                hashed = False
-            if hashed:
-                summary["content_digest"] = hasher.hexdigest()
-                return summary
-        summary["external_data"] = sorted((e.key, e.value) for e in init.external_data)
-        return summary
-    summary["digest"] = hashlib.sha256(init.SerializeToString()).hexdigest()
+    summary = _tensor_canonical_summary(init, base_dir=base_dir)
+    summary["name"] = init.name
     return summary
 
 
@@ -203,8 +235,12 @@ def _graph_canonical_summary(
             _initializer_canonical_summary(init, base_dir=base_dir)
             for init in sorted(graph.initializer, key=lambda t: t.name)
         ],
+        "sparse_initializers": [
+            _sparse_tensor_canonical_summary(si, base_dir=base_dir)
+            for si in sorted(graph.sparse_initializer, key=lambda s: s.values.name)
+        ],
         "nodes": [
-            _node_canonical_summary(n)
+            _node_canonical_summary(n, base_dir=base_dir)
             for n in graph.node
             if not (n.domain == PONNX_DOMAIN and n.op_type == CHOICE_SITE_OP)
         ],
@@ -286,9 +322,27 @@ def _compute_structural_hash(
         else {}
     )
 
+    function_summaries = [
+        {
+            "name": fn.name,
+            "domain": fn.domain,
+            "since_version": int(getattr(fn, "since_version", 0)),
+            "inputs": list(fn.input),
+            "outputs": list(fn.output),
+            "attributes": list(fn.attribute),
+            "opset_import": sorted((imp.domain, int(imp.version)) for imp in fn.opset_import),
+            "nodes": [_node_canonical_summary(n, base_dir=base_dir) for n in fn.node],
+        }
+        for fn in sorted(
+            model.functions,
+            key=lambda f: (f.domain, f.name, int(getattr(f, "since_version", 0))),
+        )
+    ]
+
     payload = {
         "ponnx_version": ponnx_version,
         "outer_graph": _graph_canonical_summary(model.graph, base_dir=base_dir),
+        "functions": function_summaries,
         "choice_site_count": len(sites),
         "choice_groups": {gid: group_counts[gid] for gid in sorted(group_counts)},
         "choice_group_tying": {gid: group_tying[gid] for gid in sorted(group_tying)},
@@ -394,86 +448,156 @@ def _run_ort_cpu(
 
 
 def _compute_output_fidelity(
-    ref_outputs: list[np.ndarray],
-    cand_outputs: list[np.ndarray],
+    ref_outputs: list[np.ndarray] | tuple[np.ndarray, ...],
+    cand_outputs: list[np.ndarray] | tuple[np.ndarray, ...],
 ) -> tuple[FidelityMetrics, str]:
+    bad_metrics = FidelityMetrics(
+        max_abs_error=float("inf"),
+        cosine_similarity=0.0,
+        sqnr_db=float("-inf"),
+    )
     if len(ref_outputs) != len(cand_outputs):
         return (
-            FidelityMetrics(
-                max_abs_error=float("inf"),
-                cosine_similarity=0.0,
-                sqnr_db=float("-inf"),
-            ),
+            bad_metrics,
             f"output count mismatch: expected {len(ref_outputs)}, got {len(cand_outputs)}",
         )
-    float_refs: list[torch.Tensor] = []
-    float_cands: list[torch.Tensor] = []
-    for idx, (ref_arr, cand_arr) in enumerate(zip(ref_outputs, cand_outputs)):
+    float_refs: list[np.ndarray] = []
+    float_cands: list[np.ndarray] = []
+    for idx, (ref_raw, cand_raw) in enumerate(zip(ref_outputs, cand_outputs)):
+        ref_arr = np.asarray(ref_raw)
+        cand_arr = np.asarray(cand_raw)
         if ref_arr.shape != cand_arr.shape:
             return (
-                FidelityMetrics(
-                    max_abs_error=float("inf"),
-                    cosine_similarity=0.0,
-                    sqnr_db=float("-inf"),
-                ),
+                bad_metrics,
                 f"output[{idx}] shape mismatch: expected {ref_arr.shape}, got {cand_arr.shape}",
             )
-        if np.issubdtype(ref_arr.dtype, np.integer) or ref_arr.dtype == np.bool_ or np.issubdtype(cand_arr.dtype, np.integer) or cand_arr.dtype == np.bool_:
-            if not np.array_equal(ref_arr, cand_arr):
-                diff_arr = np.abs(ref_arr.astype(np.float64) - cand_arr.astype(np.float64))
-                max_diff = float(np.max(diff_arr)) if diff_arr.size else float("inf")
+        ref_is_int_bool = np.issubdtype(ref_arr.dtype, np.integer) or ref_arr.dtype == np.bool_
+        cand_is_int_bool = np.issubdtype(cand_arr.dtype, np.integer) or cand_arr.dtype == np.bool_
+        if ref_is_int_bool or cand_is_int_bool:
+            if ref_arr.dtype != cand_arr.dtype:
+                return (
+                    bad_metrics,
+                    f"output[{idx}] dtype mismatch on integer/bool tensor: expected {ref_arr.dtype}, got {cand_arr.dtype}",
+                )
+            mismatch = ref_arr != cand_arr
+            if bool(np.any(mismatch)):
+                if ref_arr.dtype == np.bool_:
+                    max_diff = 1.0
+                else:
+                    r_mis = ref_arr[mismatch].tolist()
+                    c_mis = cand_arr[mismatch].tolist()
+                    max_diff = float(max(abs(int(a) - int(b)) for a, b in zip(r_mis, c_mis)))
                 return (
                     FidelityMetrics(
                         max_abs_error=max_diff,
                         cosine_similarity=0.0,
                         sqnr_db=float("-inf"),
                     ),
-                    f"output[{idx}] exact mismatch on integer/bool tensor",
+                    f"output[{idx}] Exact mismatch on integer/bool tensor",
                 )
             continue
+        if not (
+            np.issubdtype(ref_arr.dtype, np.floating)
+            and np.issubdtype(cand_arr.dtype, np.floating)
+        ):
+            return (
+                bad_metrics,
+                f"output[{idx}] unsupported output dtype pair: {ref_arr.dtype} vs {cand_arr.dtype}",
+            )
         if not np.isfinite(ref_arr).all() or not np.isfinite(cand_arr).all():
             return (
-                FidelityMetrics(
-                    max_abs_error=float("inf"),
-                    cosine_similarity=0.0,
-                    sqnr_db=float("-inf"),
-                ),
-                f"output[{idx}] contains non-finite values (NaN/Inf)",
+                bad_metrics,
+                f"output[{idx}] contains Non-finite values (NaN/Inf)",
             )
-        float_refs.append(torch.from_numpy(np.ascontiguousarray(ref_arr, dtype=np.float64)).reshape(-1))
-        float_cands.append(torch.from_numpy(np.ascontiguousarray(cand_arr, dtype=np.float64)).reshape(-1))
+        float_refs.append(np.ascontiguousarray(ref_arr, dtype=np.float64).reshape(-1))
+        float_cands.append(np.ascontiguousarray(cand_arr, dtype=np.float64).reshape(-1))
 
     if not float_refs:
-        return FidelityMetrics(max_abs_error=0.0, cosine_similarity=1.0, sqnr_db=120.0), ""
+        return (
+            FidelityMetrics(
+                max_abs_error=0.0,
+                mean_abs_error=0.0,
+                relative_l2_error=0.0,
+                cosine_similarity=1.0,
+                sqnr_db=120.0,
+            ),
+            "",
+        )
 
-    ref_f64 = torch.cat(float_refs)
-    cand_f64 = torch.cat(float_cands)
-    diff_f64 = ref_f64 - cand_f64
-    max_abs = float(diff_f64.abs().max().item()) if diff_f64.numel() > 0 else 0.0
-    mean_abs = float(diff_f64.abs().mean().item()) if diff_f64.numel() > 0 else 0.0
-    ref_norm = float(torch.linalg.vector_norm(ref_f64).item())
-    diff_norm = float(torch.linalg.vector_norm(diff_f64).item())
-    cand_norm = float(torch.linalg.vector_norm(cand_f64).item())
-    rel_l2 = diff_norm / max(ref_norm, 1e-12)
-    if math.isnan(rel_l2):
-        rel_l2 = float("inf")
-    if diff_norm <= 1e-12:
+    ref_f64 = np.concatenate(float_refs)
+    cand_f64 = np.concatenate(float_cands)
+    if ref_f64.size == 0:
+        return (
+            FidelityMetrics(
+                max_abs_error=0.0,
+                mean_abs_error=0.0,
+                relative_l2_error=0.0,
+                cosine_similarity=1.0,
+                sqnr_db=120.0,
+            ),
+            "",
+        )
+    scale = float(max(np.max(np.abs(ref_f64)), np.max(np.abs(cand_f64))))
+    if not math.isfinite(scale):
+        return bad_metrics, "non-finite scale in fidelity calculation"
+    if scale == 0.0:
+        return (
+            FidelityMetrics(
+                max_abs_error=0.0,
+                mean_abs_error=0.0,
+                relative_l2_error=0.0,
+                cosine_similarity=1.0,
+                sqnr_db=120.0,
+            ),
+            "",
+        )
+
+    r_s = ref_f64 / scale
+    c_s = cand_f64 / scale
+    d_s = r_s - c_s
+    max_abs = float(np.max(np.abs(d_s))) * scale
+    mean_abs = float(np.mean(np.abs(d_s))) * scale
+    ref_norm_s = float(np.linalg.norm(r_s))
+    cand_norm_s = float(np.linalg.norm(c_s))
+    diff_norm_s = float(np.linalg.norm(d_s))
+    if not (
+        math.isfinite(ref_norm_s)
+        and math.isfinite(cand_norm_s)
+        and math.isfinite(diff_norm_s)
+    ):
+        return bad_metrics, "non-finite norm in fidelity calculation"
+
+    if diff_norm_s == 0.0:
+        rel_l2 = 0.0
         sqnr_db = 120.0
-    elif ref_norm <= 1e-12:
+    elif ref_norm_s == 0.0:
+        rel_l2 = float("inf")
         sqnr_db = 0.0
+    elif diff_norm_s <= 1e-12 * ref_norm_s:
+        rel_l2 = diff_norm_s / ref_norm_s
+        sqnr_db = 120.0
     else:
-        ratio = ref_norm / diff_norm
-        if ratio == 0.0 or not math.isfinite(ratio):
-            sqnr_db = float("-inf")
-            rel_l2 = float("inf")
-        else:
-            sqnr_db = 20.0 * math.log10(ratio)
-    if ref_norm > 1e-12 and cand_norm > 1e-12:
-        cos = float(torch.dot(ref_f64, cand_f64).item() / (ref_norm * cand_norm))
-    else:
-        cos = 1.0 if diff_norm <= 1e-12 else 0.0
-    if math.isnan(cos):
+        rel_l2 = diff_norm_s / ref_norm_s
+        ratio = ref_norm_s / diff_norm_s
+        if ratio <= 0.0 or not math.isfinite(ratio):
+            return bad_metrics, "non-finite SQNR ratio in fidelity calculation"
+        sqnr_db = 20.0 * math.log10(ratio)
+
+    if ref_norm_s == 0.0 and cand_norm_s == 0.0:
+        cos = 1.0
+    elif ref_norm_s == 0.0 or cand_norm_s == 0.0:
         cos = 0.0
+    else:
+        cos_raw = float(np.dot(r_s, c_s)) / (ref_norm_s * cand_norm_s)
+        if not math.isfinite(cos_raw):
+            return bad_metrics, "non-finite cosine similarity in fidelity calculation"
+        cos = max(-1.0, min(1.0, cos_raw))
+
+    if not math.isfinite(sqnr_db):
+        return bad_metrics, "non-finite SQNR in fidelity calculation"
+    if not math.isfinite(cos):
+        return bad_metrics, "non-finite cosine similarity in fidelity calculation"
+
     return (
         FidelityMetrics(
             max_abs_error=max_abs,
@@ -497,7 +621,9 @@ def _check_determinism(
         candidate = check_determinism_against.strip().lower()
         is_hex_digest = len(candidate) == 64 and all(ch in "0123456789abcdef" for ch in candidate)
         det_path = Path(check_determinism_against)
-        if not det_path.exists():
+        if det_path.is_dir():
+            return False, f"determinism reference path is a directory, expected file: {check_determinism_against}"
+        if not det_path.is_file():
             if is_hex_digest:
                 if expected_hash == candidate:
                     return True, ""
@@ -505,7 +631,9 @@ def _check_determinism(
             return False, f"determinism reference file not found: {check_determinism_against}"
         det_base_dir = det_path.parent
     elif isinstance(check_determinism_against, Path):
-        if not check_determinism_against.exists():
+        if check_determinism_against.is_dir():
+            return False, f"determinism reference path is a directory, expected file: {check_determinism_against}"
+        if not check_determinism_against.is_file():
             return False, f"determinism reference file not found: {check_determinism_against}"
         det_base_dir = check_determinism_against.parent
 

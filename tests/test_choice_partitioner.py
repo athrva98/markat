@@ -849,10 +849,11 @@ def test_sequence_wrapper_and_getitem_boundaries() -> None:
     assert _site_containing(tsites, "cat").site_id != _site_containing(tsites, "getitem").site_id
 
 
-def test_choice_site_preserves_sequence_element_specs_and_fallbacks() -> None:
+def test_sequence_element_specs_and_fallbacks() -> None:
     """Happy path, single-element, empty, mixed, non-tensor, and bool-dim fallback specs."""
     import operator
     from types import SimpleNamespace
+    from markat.egraph.choice_partitioner import _sequence_element_specs
 
     # Multi-element sequence with val metadata crossing into getitem consumer site
     g = fx.Graph()
@@ -872,41 +873,41 @@ def test_choice_site_preserves_sequence_element_specs_and_fallbacks() -> None:
     prod_site = _site_containing(sites, "unbind")
     cons_site = _site_containing(sites, "getitem")
     assert prod_site.site_id != cons_site.site_id
+    assert not hasattr(prod_site, "output_sequence_specs")
+    assert not hasattr(cons_site, "input_sequence_specs")
     expected = (
         ((4, 2), torch.float32),
         ((4, 3), torch.float32),
         ((4, 2), torch.float32),
     )
-    assert dict(prod_site.output_sequence_specs)["unbind"] == expected
-    assert dict(cons_site.input_sequence_specs)["unbind"] == expected
+    assert _sequence_element_specs(u) == expected
 
     # Boundary placeholder sequence specs: single-element, mixed, empty, non-tensor, tensor_meta fallback
-    def _specs_for(meta_dict: dict) -> tuple:
+    def _specs_for(meta_dict: dict) -> tuple | None:
         gp = fx.Graph()
         p = gp.placeholder("seq")
         p.meta.update(meta_dict)
         st = gp.call_function(torch.stack, args=(p,))
         gp.output(st)
-        sp = partition_choice_sites(fx.GraphModule(nn.Module(), gp))
-        return sp[0].input_sequence_specs
+        return _sequence_element_specs(p)
 
     # Single-element list
     assert _specs_for({"val": [torch.empty(2, 4, dtype=torch.float16)]}) == (
-        ("seq", (((2, 4), torch.float16),)),
+        ((2, 4), torch.float16),
     )
     # Mixed sequence preserves None slots for non-tensor items
     assert _specs_for({"val": [torch.empty(2, 4), None, 42, torch.empty(2, 4, dtype=torch.int64)]}) == (
-        ("seq", (((2, 4), torch.float32), None, None, ((2, 4), torch.int64))),
+        ((2, 4), torch.float32), None, None, ((2, 4), torch.int64)
     )
     # Empty list/tuple yields no sequence specs
-    assert _specs_for({"val": []}) == ()
-    assert _specs_for({"val": ()}) == ()
+    assert _specs_for({"val": []}) is None
+    assert _specs_for({"val": ()}) is None
     # Non-tensor sequence yields no sequence specs
-    assert _specs_for({"val": [1, 2, 3]}) == ()
+    assert _specs_for({"val": [1, 2, 3]}) is None
     # Empty val falls through to tensor_meta; symbolic dims are tagged and bool dims rejected
     tm_sym = [SimpleNamespace(shape=(2, "B", 4), dtype=torch.float32)]
     assert _specs_for({"val": [], "tensor_meta": tm_sym}) == (
-        ("seq", (((2, ("sym", "B"), 4), torch.float32),)),
+        ((2, ("sym", "B"), 4), torch.float32),
     )
     tm_bool = [SimpleNamespace(shape=(2, True, 4), dtype=torch.float32)]
     with pytest.raises(ValueError, match="Boolean dimension"):

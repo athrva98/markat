@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import tempfile
@@ -69,21 +70,39 @@ def estimate_proto_bytes(model: ModelProto) -> int:
             + sum(len(s) for s in t.string_data)
         )
 
-    def _graph_bytes(g: GraphProto) -> int:
-        total = sum(_tensor_bytes(init) for init in g.initializer)
-        for node in g.node:
-            for attr in node.attribute:
-                if attr.HasField("t"):
-                    total += _tensor_bytes(attr.t)
-                for sub_t in attr.tensors:
-                    total += _tensor_bytes(sub_t)
-                if attr.HasField("g"):
-                    total += _graph_bytes(attr.g)
-                for sub_g in attr.graphs:
-                    total += _graph_bytes(sub_g)
+    def _sparse_bytes(sp: Any) -> int:
+        return _tensor_bytes(sp.values) + _tensor_bytes(sp.indices)
+
+    def _node_bytes(node: Any) -> int:
+        total = 0
+        for attr in node.attribute:
+            if attr.type == AttributeProto.TENSOR or attr.HasField("t"):
+                total += _tensor_bytes(attr.t)
+            for sub_t in attr.tensors:
+                total += _tensor_bytes(sub_t)
+            if attr.type == AttributeProto.SPARSE_TENSOR or attr.HasField("sparse_tensor"):
+                total += _sparse_bytes(attr.sparse_tensor)
+            for sp in attr.sparse_tensors:
+                total += _sparse_bytes(sp)
+            if attr.type == AttributeProto.GRAPH or attr.HasField("g"):
+                total += _graph_bytes(attr.g)
+            for sub_g in attr.graphs:
+                total += _graph_bytes(sub_g)
         return total
 
-    return _graph_bytes(model.graph)
+    def _graph_bytes(g: GraphProto) -> int:
+        total = sum(_tensor_bytes(init) for init in g.initializer)
+        for si in g.sparse_initializer:
+            total += _sparse_bytes(si)
+        for node in g.node:
+            total += _node_bytes(node)
+        return total
+
+    total = _graph_bytes(model.graph)
+    for fn in model.functions:
+        for node in fn.node:
+            total += _node_bytes(node)
+    return total
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -912,9 +931,25 @@ def _make_cast_value_tensor(
             )
         return numpy_helper.from_array(cast_t.numpy(), name="")
     ext_store = weight_store if src_tensor.data_location == TensorProto.EXTERNAL else None
+    hasher = hashlib.sha256()
+    hasher.update(f"{prec_tag}:{int(target_dtype)}:{int(src_tensor.data_type)}:".encode("utf-8"))
+    hasher.update(json.dumps([int(d) for d in src_tensor.dims]).encode("utf-8"))
+    if src_tensor.data_location == TensorProto.EXTERNAL:
+        ext_items = sorted((e.key, e.value) for e in src_tensor.external_data)
+        hasher.update(b":ext:")
+        hasher.update(json.dumps(ext_items, separators=(",", ":")).encode("utf-8"))
+    else:
+        hasher.update(b":inline:")
+        if src_tensor.raw_data:
+            hasher.update(bytes(src_tensor.raw_data))
+        else:
+            hasher.update(np.ascontiguousarray(numpy_helper.to_array(src_tensor)).tobytes())
+    cast_name = f"__const_cast_{prec_tag}_{hasher.hexdigest()[:16]}"
+    if weight_store is not None and weight_store.has(cast_name):
+        return weight_store.get_proto(cast_name)
     return _make_cast_initializer(
         src_tensor,
-        f"__const_cast_{uuid.uuid4().hex}",
+        cast_name,
         prec_tag,
         target_dtype,
         base_dir=base_dir,
@@ -1651,12 +1686,12 @@ def materialize_onnx(
         ponnx_path = Path(ponnx)
         model = onnx.load(str(ponnx_path), load_external_data=False)
         resolved_dir: Path | None = Path(base_dir) if base_dir is not None else ponnx_path.parent
-        ext_check_graph = model.graph
+        ext_check_model: ModelProto = model
     else:
         model = _shallow_copy_ponnx_without_nodes(ponnx)
         src_graph = ponnx.graph
         resolved_dir = Path(base_dir) if base_dir is not None else None
-        ext_check_graph = ponnx.graph
+        ext_check_model = ponnx
 
     if not validate_input:
         ponnx_version = _read_ponnx_version(model)
@@ -1664,16 +1699,15 @@ def materialize_onnx(
     if keep_external_data and external_data is False:
         raise ValueError("keep_external_data=True conflicts with external_data=False")
 
-    has_ext = model_has_external_tensors(ext_check_graph)
+    has_ext = model_has_external_tensors(ext_check_model)
     if has_ext:
         if resolved_dir is None:
             raise ValueError(
                 "Model contains external tensor data; pass 'base_dir' or a file path to materialize_onnx"
             )
-        validate_external_locations(
-            src_graph if src_graph is not None else model,
-            resolved_dir,
-        )
+        validate_external_locations(model, resolved_dir)
+        if src_graph is not None:
+            validate_external_locations(src_graph, resolved_dir)
         if not keep_external_data:
             if src_graph is not None:
                 # External tensors may live inside selected candidate subgraphs;
@@ -1724,15 +1758,26 @@ def materialize_onnx(
         model.ir_version = 10
 
     source_dirs_map: dict[str, Path] = {}
-    if derived_weight_store is not None and derived_weight_store.derived_path is not None:
-        if resolved_dir is not None:
-            for loc in collect_external_locations(model.graph):
-                if loc == derived_weight_store.derived_location:
-                    source_dirs_map[loc] = derived_weight_store.derived_path.parent
-                else:
-                    source_dirs_map[loc] = resolved_dir
-        elif derived_weight_store.derived_location is not None:
-            source_dirs_map[derived_weight_store.derived_location] = derived_weight_store.derived_path.parent
+    if derived_weight_store is not None:
+        derived_loc = (
+            derived_weight_store.derived_location
+            if derived_weight_store.derived_path is not None
+            else None
+        )
+        derived_parent = (
+            derived_weight_store.derived_path.parent
+            if derived_weight_store.derived_path is not None
+            else None
+        )
+        for loc in collect_external_locations(model):
+            if derived_loc is not None and derived_parent is not None and loc == derived_loc:
+                source_dirs_map[loc] = derived_parent
+            elif loc in derived_weight_store._base_dirs:
+                source_dirs_map[loc] = derived_weight_store._base_dirs[loc]
+            elif resolved_dir is not None:
+                source_dirs_map[loc] = resolved_dir
+        if derived_loc is not None and derived_parent is not None and derived_loc not in source_dirs_map:
+            source_dirs_map[derived_loc] = derived_parent
 
     used_external_data = False
     saved_output_path: str | None = None
@@ -1742,7 +1787,7 @@ def materialize_onnx(
         saved_output_path = str(out_p)
         byte_size = estimate_proto_bytes(model)
         if keep_external_data and external_data is not True:
-            model_ext = model_has_external_tensors(model.graph)
+            model_ext = model_has_external_tensors(model)
             if model_ext and (
                 (resolved_dir is not None and out_p.parent.resolve() != resolved_dir.resolve())
                 or any(d.resolve() != out_p.parent.resolve() for d in source_dirs_map.values())
@@ -1755,7 +1800,7 @@ def materialize_onnx(
                 )
             else:
                 onnx.save_model(model, str(out_p))
-            used_external_data = model_has_external_tensors(model.graph)
+            used_external_data = model_has_external_tensors(model)
             if check_model:
                 onnx.checker.check_model(str(out_p))
         else:
@@ -1791,7 +1836,7 @@ def materialize_onnx(
                 if check_model:
                     onnx.checker.check_model(model)
     elif check_model:
-        if keep_external_data and model_has_external_tensors(model.graph):
+        if keep_external_data and model_has_external_tensors(model):
             used_external_data = True
             if (
                 resolved_dir is not None

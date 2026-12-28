@@ -34,6 +34,7 @@ from markat.ponnx.materializer import (
     estimate_proto_bytes,
 )
 from markat.ponnx.schema import validate_ponnx
+from markat.ponnx.verifier import _compute_output_fidelity
 from markat.report import SimplificationReport
 from markat.resolve.pipeline import resolve_ponnx
 from markat.simplifier import MarkatSimplifier
@@ -205,25 +206,21 @@ def _flatten_tensors(output: Any) -> list[torch.Tensor]:
 
 
 def _compute_sqnr_db(ref: np.ndarray, cand: np.ndarray) -> float:
-    ref_f = ref.astype(np.float64).reshape(-1)
-    cand_f = cand.astype(np.float64).reshape(-1)
-    noise_power = float(np.sum((ref_f - cand_f) ** 2))
-    signal_power = float(np.sum(ref_f**2))
-    if noise_power == 0.0:
-        return float("inf")
-    if signal_power == 0.0:
+    metrics, err = _compute_output_fidelity([ref], [cand])
+    if err:
         return float("-inf")
-    return 10.0 * math.log10(signal_power / noise_power)
+    if metrics.max_abs_error == 0.0:
+        return float("inf")
+    if metrics.relative_l2_error == float("inf"):
+        return float("-inf")
+    return metrics.sqnr_db
 
 
 def _compute_cosine(ref: np.ndarray, cand: np.ndarray) -> float:
-    ref_f = ref.astype(np.float64).reshape(-1)
-    cand_f = cand.astype(np.float64).reshape(-1)
-    ref_norm = float(np.linalg.norm(ref_f))
-    cand_norm = float(np.linalg.norm(cand_f))
-    if ref_norm <= 1e-12 or cand_norm <= 1e-12:
-        return 1.0 if float(np.linalg.norm(ref_f - cand_f)) <= 1e-12 else 0.0
-    return float(np.dot(ref_f, cand_f) / (ref_norm * cand_norm))
+    metrics, err = _compute_output_fidelity([ref], [cand])
+    if err:
+        return 0.0
+    return metrics.cosine_similarity
 
 
 def _evaluate_ort_parity(
@@ -277,48 +274,21 @@ def _evaluate_ort_parity(
     for pt_t, ort_arr in zip(pt_tensors, ort_outs):
         ref_arr = pt_t.detach().cpu().numpy()
         cand_arr = np.asarray(ort_arr)
-        if ref_arr.shape != cand_arr.shape:
+        cur_metrics, fid_err = _compute_output_fidelity([ref_arr], [cand_arr])
+        if fid_err:
             return (
                 False,
-                float("inf"),
+                max(max_abs_diff, cur_metrics.max_abs_error),
                 float("-inf"),
                 0.0,
-                f"Shape mismatch: ORT={cand_arr.shape} vs PyTorch={ref_arr.shape}",
+                fid_err,
             )
-        if (
-            np.issubdtype(ref_arr.dtype, np.integer)
-            or ref_arr.dtype == np.bool_
-            or np.issubdtype(cand_arr.dtype, np.integer)
-            or cand_arr.dtype == np.bool_
-        ):
-            if not np.array_equal(ref_arr, cand_arr):
-                diff_arr = np.abs(ref_arr.astype(np.float64) - cand_arr.astype(np.float64))
-                max_diff = float(np.max(diff_arr)) if diff_arr.size else float("inf")
-                return (
-                    False,
-                    max(max_abs_diff, max_diff),
-                    float("-inf"),
-                    0.0,
-                    f"Exact mismatch on integer/bool tensor: max_abs_diff={max_diff:.6g}",
-                )
+        ref_is_int_bool = np.issubdtype(ref_arr.dtype, np.integer) or ref_arr.dtype == np.bool_
+        if ref_is_int_bool:
             continue
-        if not np.isfinite(ref_arr).all() or not np.isfinite(cand_arr).all():
-            return (
-                False,
-                float("inf"),
-                float("-inf"),
-                0.0,
-                "Non-finite output detected (NaN/Inf)",
-            )
-        ref_f64 = np.ascontiguousarray(ref_arr, dtype=np.float64)
-        cand_f64 = np.ascontiguousarray(cand_arr, dtype=np.float64)
-        diff_f64 = np.abs(ref_f64 - cand_f64)
-        cur_max_abs = float(np.max(diff_f64)) if diff_f64.size else 0.0
-        cur_sqnr = _compute_sqnr_db(ref_f64, cand_f64)
-        cur_cos = _compute_cosine(ref_f64, cand_f64)
-        max_abs_diff = max(max_abs_diff, cur_max_abs)
-        worst_sqnr = min(worst_sqnr, cur_sqnr)
-        worst_cos = min(worst_cos, cur_cos)
+        max_abs_diff = max(max_abs_diff, cur_metrics.max_abs_error)
+        worst_sqnr = min(worst_sqnr, cur_metrics.sqnr_db)
+        worst_cos = min(worst_cos, cur_metrics.cosine_similarity)
         if not np.allclose(cand_arr, ref_arr, rtol=rtol, atol=atol):
             return (
                 False,

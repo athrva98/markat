@@ -6718,6 +6718,8 @@ def _coalesce_contiguous_narrows_to_split(gm: fx.GraphModule) -> int:
         if all(isinstance(v, torch.Tensor) for v in split_vals):
             split_node.meta["val"] = split_vals
         src_dtype = src.meta.get("markat_dtype")
+        if src_dtype is None:
+            src_dtype = getattr(src.meta.get("tensor_meta"), "dtype", None)
         if src_dtype is not None:
             split_node.meta["markat_dtype"] = src_dtype
         split_shapes: list[tuple[Any, ...]] = []

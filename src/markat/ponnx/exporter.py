@@ -2702,6 +2702,19 @@ def _hash_tensor_content(tensor: torch.Tensor) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _buffer_content_sig(b: torch.Tensor) -> Any:
+    shape = tuple(int(d) for d in b.shape)
+    dtype = str(b.dtype)
+    if b.is_meta:
+        return ("meta", shape, dtype)
+    try:
+        if b.numel() > 0 and b.untyped_storage().nbytes() == 0:
+            return ("meta", shape, dtype)
+        return _hash_tensor_content(b)
+    except RuntimeError:
+        return ("meta", shape, dtype)
+
+
 def _module_config_sig(
     mod: nn.Module,
     node_ids: Mapping[fx.Node, int],
@@ -2732,7 +2745,7 @@ def _module_config_sig(
         )
         buf_sigs = tuple(
             sorted(
-                (bname, tuple(int(d) for d in b.shape), str(b.dtype), _hash_tensor_content(b))
+                (bname, tuple(int(d) for d in b.shape), str(b.dtype), _buffer_content_sig(b))
                 for bname, b in mod.named_buffers(recurse=False)
             )
         )
@@ -4592,6 +4605,16 @@ def _build_whole_site_precision_candidate(
             if orig.input and orig.input[0] in known_elem_types and orig.output[0]:
                 known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
             known_elem_types[orig.output[1]] = TensorProto.INT64
+        elif op == "MaxPool":
+            if orig.output and orig.output[0] and orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+            if len(orig.output) > 1 and orig.output[1]:
+                known_elem_types[orig.output[1]] = TensorProto.INT64
+        elif op == "Dropout":
+            if orig.output and orig.output[0] and orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+            if len(orig.output) > 1 and orig.output[1]:
+                known_elem_types[orig.output[1]] = TensorProto.BOOL
         elif op == "Unique":
             if orig.output and orig.output[0] and orig.input and orig.input[0] in known_elem_types:
                 known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
@@ -4610,13 +4633,23 @@ def _build_whole_site_precision_candidate(
                     dt_attr = int(attr.i)
                     break
             known_elem_types[orig.output[0]] = dt_attr
-        elif op in ("RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike") and orig.output and orig.output[0]:
+        elif op in ("RandomNormal", "RandomUniform") and orig.output and orig.output[0]:
             dt_attr = TensorProto.FLOAT
             for attr in orig.attribute:
                 if attr.name == "dtype":
                     dt_attr = int(attr.i)
                     break
             known_elem_types[orig.output[0]] = dt_attr
+        elif op in ("RandomNormalLike", "RandomUniformLike") and orig.output and orig.output[0]:
+            dt_attr = None
+            for attr in orig.attribute:
+                if attr.name == "dtype":
+                    dt_attr = int(attr.i)
+                    break
+            if dt_attr is not None:
+                known_elem_types[orig.output[0]] = dt_attr
+            elif orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
         elif op == "EyeLike" and orig.output and orig.output[0]:
             dt_attr = None
             for attr in orig.attribute:
@@ -4735,6 +4768,19 @@ def _build_whole_site_precision_candidate(
                 and value_attr.t.data_location != TensorProto.EXTERNAL
             ):
                 value_attr.t.CopyFrom(_cast_fp32_tensor_proto(value_attr.t))
+        if (
+            cloned.op_type == "Range"
+            and not is_fp32_norm
+            and any(
+                inp in fp32_norm_outputs
+                or inp in preserved_fp32_cast_outputs
+                or inp in keep_fp32_names
+                for inp in orig.input
+                if inp
+            )
+            and not any(_is_non_float_tensor(inp) for inp in orig.input if inp)
+        ):
+            is_fp32_norm = True
         if is_fp32_norm:
             for i, inp in enumerate(cloned.input):
                 if not inp:
@@ -4985,6 +5031,13 @@ def export_ponnx(
     node whose ``candidates[0]`` is the baseline subgraph and whose
     ``candidates[1..K-1]`` are Pareto-undominated alternatives referencing shared
     base weights and ``markat.weight_recipes``.
+
+    When ``probe_ep=True``, export-time filtering checks the 4 precision
+    families (``fp16``, ``bf16``, ``int8_dynamic``, and ``int8_qdq`` mapped from
+    ``supports_int8_static_qdq``). Finer capability flags such as
+    ``supports_conv_fp16``, ``supports_int8_per_channel``, and
+    ``supports_int8_asymmetric_qdq`` are enforced during
+    ``resolve_ponnx(..., probe_ep=True)``.
     """
     if max_k < 1:
         raise ValueError(f"max_k must be >= 1, got {max_k}")
@@ -5582,7 +5635,7 @@ def export_ponnx(
             else HardwareFingerprint.detect(ep_name=profile.name)
         )
         warm_start_priors = timing_cache.warm_start_priors(
-            model_proto, hw_fp, base_weights=base_weights
+            model_proto, hw_fp, provider_options=(), base_weights=base_weights
         )
 
     report = ExportPonnXReport(
@@ -5591,7 +5644,7 @@ def export_ponnx(
         choice_group_count=len(distinct_groups),
         total_candidates=total_candidates,
         weight_recipe_count=len(table.recipes),
-        base_weight_count=len(base_weights),
+        base_weight_count=len(all_outer_weights),
         base_weight_bytes=base_weight_bytes,
         model_size_bytes=proto_bytes + ext_bytes,
         external_data_path=ext_path_obj,

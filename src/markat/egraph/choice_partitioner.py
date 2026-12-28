@@ -177,8 +177,6 @@ class ChoiceSiteSpec:
     input_names: tuple[str, ...]
     output_names: tuple[str, ...]
     template_signature: str | None = None
-    input_sequence_specs: tuple[tuple[str, tuple[SequenceElementSpec, ...]], ...] = ()
-    output_sequence_specs: tuple[tuple[str, tuple[SequenceElementSpec, ...]], ...] = ()
 
 
 @dataclass
@@ -1215,17 +1213,6 @@ def partition_choice_sites(
         site_digest = hashlib.sha256(site_payload.encode("utf-8")).hexdigest()
         site_id = f"site_{idx:04d}_{site_digest[:12]}"
 
-        input_seq_specs: list[tuple[str, tuple[SequenceElementSpec, ...]]] = []
-        for n in boundary_inputs:
-            seq_spec = _sequence_element_specs(n)
-            if seq_spec is not None:
-                input_seq_specs.append((n.name, seq_spec))
-        output_seq_specs: list[tuple[str, tuple[SequenceElementSpec, ...]]] = []
-        for n in boundary_outputs:
-            seq_spec = _sequence_element_specs(n)
-            if seq_spec is not None:
-                output_seq_specs.append((n.name, seq_spec))
-
         specs.append(
             ChoiceSiteSpec(
                 site_id=site_id,
@@ -1234,8 +1221,6 @@ def partition_choice_sites(
                 input_names=input_names,
                 output_names=output_names,
                 template_signature=bucket.template_signature,
-                input_sequence_specs=tuple(input_seq_specs),
-                output_sequence_specs=tuple(output_seq_specs),
             )
         )
 

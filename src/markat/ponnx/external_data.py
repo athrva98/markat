@@ -17,7 +17,16 @@ import uuid
 import warnings
 
 import numpy as np
-from onnx import AttributeProto, GraphProto, ModelProto, TensorProto, numpy_helper
+from onnx import (
+    AttributeProto,
+    FunctionProto,
+    GraphProto,
+    ModelProto,
+    NodeProto,
+    SparseTensorProto,
+    TensorProto,
+    numpy_helper,
+)
 import torch
 
 from markat.egraph.core import ENode
@@ -30,6 +39,9 @@ DISK_BACKED_WEIGHT_THRESHOLD_BYTES = 128 * 1024 * 1024
 
 #: Chunk size used when streaming external-data copies or SHA-256 digests.
 _STREAM_CHUNK_BYTES = 4 * 1024 * 1024
+
+#: Minimum inline tensor attribute payload (bytes) spilled to external storage.
+_INLINE_SPILL_MIN_BYTES = 1024
 
 _TORCH_TO_ONNX_DTYPE: dict[torch.dtype, int] = {
     torch.float32: TensorProto.FLOAT,
@@ -258,6 +270,13 @@ def _inline_tensor_payload_bytes(t: TensorProto) -> int:
         + len(t.double_data) * 8
         + len(t.uint64_data) * 8
         + sum(len(s) for s in t.string_data)
+    )
+
+
+def _should_spill_inline_tensor(t: TensorProto) -> bool:
+    return (
+        t.data_location == TensorProto.EXTERNAL
+        or _inline_tensor_payload_bytes(t) >= _INLINE_SPILL_MIN_BYTES
     )
 
 
@@ -551,33 +570,19 @@ def write_model_external_streaming(
         offset += length
         return desc
 
-    _INLINE_SPILL_MIN_BYTES = 1024
-
     def _rewrite_sparse(sp: Any, out_f: Any) -> None:
-        if (
-            sp.values.data_location == TensorProto.EXTERNAL
-            or _inline_tensor_payload_bytes(sp.values) >= _INLINE_SPILL_MIN_BYTES
-        ):
+        if _should_spill_inline_tensor(sp.values):
             sp.values.CopyFrom(_stream_tensor(sp.values, out_f))
-        if (
-            sp.indices.data_location == TensorProto.EXTERNAL
-            or _inline_tensor_payload_bytes(sp.indices) >= _INLINE_SPILL_MIN_BYTES
-        ):
+        if _should_spill_inline_tensor(sp.indices):
             sp.indices.CopyFrom(_stream_tensor(sp.indices, out_f))
 
     def _rewrite_node(node: Any, out_f: Any) -> None:
         for attr in node.attribute:
-            if attr.type == AttributeProto.TENSOR and (
-                attr.t.data_location == TensorProto.EXTERNAL
-                or _inline_tensor_payload_bytes(attr.t) >= _INLINE_SPILL_MIN_BYTES
-            ):
+            if attr.type == AttributeProto.TENSOR and _should_spill_inline_tensor(attr.t):
                 attr.t.CopyFrom(_stream_tensor(attr.t, out_f))
             elif attr.type == AttributeProto.TENSORS:
                 for idx, sub_t in enumerate(attr.tensors):
-                    if (
-                        sub_t.data_location == TensorProto.EXTERNAL
-                        or _inline_tensor_payload_bytes(sub_t) >= _INLINE_SPILL_MIN_BYTES
-                    ):
+                    if _should_spill_inline_tensor(sub_t):
                         attr.tensors[idx].CopyFrom(_stream_tensor(sub_t, out_f))
             elif attr.type == AttributeProto.SPARSE_TENSOR:
                 _rewrite_sparse(attr.sparse_tensor, out_f)
@@ -919,15 +924,18 @@ class DiskBackedWorkspace:
                 dst = _resolve_external_path(self.work_dir, loc)
                 if dst.is_file():
                     continue
-                if self._source_dir is not None and self.work_dir != self._source_dir:
-                    src = _resolve_external_path(self._source_dir, loc)
-                    if not src.is_file():
-                        raise FileNotFoundError(
-                            f"Missing external data sidecar for spill: {src}"
-                        )
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(src, dst)
-                    self._owned_files.append(dst)
+                if self._source_dir is None or self.work_dir == self._source_dir:
+                    raise FileNotFoundError(
+                        f"Missing external data sidecar {loc!r} in workspace {self.work_dir}"
+                    )
+                src = _resolve_external_path(self._source_dir, loc)
+                if not src.is_file():
+                    raise FileNotFoundError(
+                        f"Missing external data sidecar for spill: {src}"
+                    )
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                self._owned_files.append(dst)
             return model
 
         base_data = self._next_path("base", ".ponnx.data")
@@ -949,47 +957,149 @@ class DiskBackedWorkspace:
             offset += length
             return desc
 
-        def _spill_sparse(sp: Any, handle: Any) -> None:
-            if _inline_tensor_payload_bytes(sp.values) > 0:
-                sp.values.CopyFrom(_spill_tensor(sp.values, handle))
-            if _inline_tensor_payload_bytes(sp.indices) > 0:
-                sp.indices.CopyFrom(_spill_tensor(sp.indices, handle))
+        def _copy_sparse_spilled(
+            src_sp: SparseTensorProto,
+            dst_sp: SparseTensorProto,
+            handle: Any,
+            *,
+            always_spill_nonempty: bool = False,
+        ) -> None:
+            dst_sp.dims.extend(src_sp.dims)
+            if (
+                _should_spill_inline_tensor(src_sp.values)
+                or (always_spill_nonempty and _inline_tensor_payload_bytes(src_sp.values) > 0)
+            ):
+                dst_sp.values.CopyFrom(_spill_tensor(src_sp.values, handle))
+            else:
+                dst_sp.values.CopyFrom(src_sp.values)
+            if (
+                _should_spill_inline_tensor(src_sp.indices)
+                or (always_spill_nonempty and _inline_tensor_payload_bytes(src_sp.indices) > 0)
+            ):
+                dst_sp.indices.CopyFrom(_spill_tensor(src_sp.indices, handle))
+            else:
+                dst_sp.indices.CopyFrom(src_sp.indices)
 
-        def _spill_node(node: Any, handle: Any) -> None:
-            for attr in node.attribute:
-                if attr.type == AttributeProto.TENSOR and _inline_tensor_payload_bytes(attr.t) >= 1024:
-                    attr.t.CopyFrom(_spill_tensor(attr.t, handle))
+        def _copy_attr_meta(src_attr: AttributeProto, dst_attr: AttributeProto) -> None:
+            if src_attr.name:
+                dst_attr.name = src_attr.name
+            dst_attr.type = src_attr.type
+            if src_attr.doc_string:
+                dst_attr.doc_string = src_attr.doc_string
+            if src_attr.ref_attr_name:
+                dst_attr.ref_attr_name = src_attr.ref_attr_name
+
+        def _copy_node_spilled(src_node: NodeProto, dst_node: NodeProto, handle: Any) -> None:
+            dst_node.input.extend(src_node.input)
+            dst_node.output.extend(src_node.output)
+            if src_node.name:
+                dst_node.name = src_node.name
+            if src_node.op_type:
+                dst_node.op_type = src_node.op_type
+            if src_node.domain:
+                dst_node.domain = src_node.domain
+            if src_node.doc_string:
+                dst_node.doc_string = src_node.doc_string
+            if hasattr(src_node, "overload") and src_node.overload:
+                dst_node.overload = src_node.overload
+            if hasattr(src_node, "metadata_props") and src_node.metadata_props:
+                dst_node.metadata_props.extend(src_node.metadata_props)
+            for attr in src_node.attribute:
+                if attr.type == AttributeProto.TENSOR:
+                    dst_attr = dst_node.attribute.add()
+                    _copy_attr_meta(attr, dst_attr)
+                    if _should_spill_inline_tensor(attr.t):
+                        dst_attr.t.CopyFrom(_spill_tensor(attr.t, handle))
+                    else:
+                        dst_attr.t.CopyFrom(attr.t)
                 elif attr.type == AttributeProto.TENSORS:
-                    for idx, sub_t in enumerate(attr.tensors):
-                        if _inline_tensor_payload_bytes(sub_t) >= 1024:
-                            attr.tensors[idx].CopyFrom(_spill_tensor(sub_t, handle))
+                    dst_attr = dst_node.attribute.add()
+                    _copy_attr_meta(attr, dst_attr)
+                    for sub_t in attr.tensors:
+                        if _should_spill_inline_tensor(sub_t):
+                            dst_attr.tensors.add().CopyFrom(_spill_tensor(sub_t, handle))
+                        else:
+                            dst_attr.tensors.add().CopyFrom(sub_t)
                 elif attr.type == AttributeProto.SPARSE_TENSOR:
-                    _spill_sparse(attr.sparse_tensor, handle)
+                    dst_attr = dst_node.attribute.add()
+                    _copy_attr_meta(attr, dst_attr)
+                    _copy_sparse_spilled(attr.sparse_tensor, dst_attr.sparse_tensor, handle)
                 elif attr.type == AttributeProto.SPARSE_TENSORS:
+                    dst_attr = dst_node.attribute.add()
+                    _copy_attr_meta(attr, dst_attr)
                     for sp in attr.sparse_tensors:
-                        _spill_sparse(sp, handle)
+                        _copy_sparse_spilled(sp, dst_attr.sparse_tensors.add(), handle)
                 elif attr.type == AttributeProto.GRAPH:
-                    _spill_graph(attr.g, handle)
+                    dst_attr = dst_node.attribute.add()
+                    _copy_attr_meta(attr, dst_attr)
+                    _copy_graph_spilled(attr.g, dst_attr.g, handle)
                 elif attr.type == AttributeProto.GRAPHS:
+                    dst_attr = dst_node.attribute.add()
+                    _copy_attr_meta(attr, dst_attr)
                     for sub_g in attr.graphs:
-                        _spill_graph(sub_g, handle)
+                        _copy_graph_spilled(sub_g, dst_attr.graphs.add(), handle)
+                else:
+                    dst_node.attribute.add().CopyFrom(attr)
 
-        def _spill_graph(g: GraphProto, handle: Any) -> None:
-            new_inits = [_spill_tensor(init, handle) for init in g.initializer]
-            del g.initializer[:]
-            g.initializer.extend(new_inits)
-            for si in g.sparse_initializer:
-                _spill_sparse(si, handle)
-            for node in g.node:
-                _spill_node(node, handle)
+        def _copy_graph_spilled(src_g: GraphProto, dst_g: GraphProto, handle: Any) -> None:
+            if src_g.name:
+                dst_g.name = src_g.name
+            if src_g.doc_string:
+                dst_g.doc_string = src_g.doc_string
+            dst_g.input.extend(src_g.input)
+            dst_g.output.extend(src_g.output)
+            dst_g.value_info.extend(src_g.value_info)
+            dst_g.quantization_annotation.extend(src_g.quantization_annotation)
+            for init in src_g.initializer:
+                dst_g.initializer.add().CopyFrom(_spill_tensor(init, handle))
+            for si in src_g.sparse_initializer:
+                _copy_sparse_spilled(
+                    si, dst_g.sparse_initializer.add(), handle, always_spill_nonempty=True
+                )
+            for src_node in src_g.node:
+                _copy_node_spilled(src_node, dst_g.node.add(), handle)
+
+        def _copy_function_spilled(src_fn: FunctionProto, dst_fn: FunctionProto, handle: Any) -> None:
+            if src_fn.name:
+                dst_fn.name = src_fn.name
+            if src_fn.domain:
+                dst_fn.domain = src_fn.domain
+            if src_fn.doc_string:
+                dst_fn.doc_string = src_fn.doc_string
+            if hasattr(src_fn, "since_version") and src_fn.since_version:
+                dst_fn.since_version = src_fn.since_version
+            dst_fn.input.extend(src_fn.input)
+            dst_fn.output.extend(src_fn.output)
+            dst_fn.attribute.extend(src_fn.attribute)
+            dst_fn.opset_import.extend(src_fn.opset_import)
+            if hasattr(src_fn, "attribute_proto") and src_fn.attribute_proto:
+                dst_fn.attribute_proto.extend(src_fn.attribute_proto)
+            if hasattr(src_fn, "value_info") and src_fn.value_info:
+                dst_fn.value_info.extend(src_fn.value_info)
+            if hasattr(src_fn, "metadata_props") and src_fn.metadata_props:
+                dst_fn.metadata_props.extend(src_fn.metadata_props)
+            if hasattr(src_fn, "overload") and src_fn.overload:
+                dst_fn.overload = src_fn.overload
+            for src_node in src_fn.node:
+                _copy_node_spilled(src_node, dst_fn.node.add(), handle)
 
         skeleton = ModelProto()
-        skeleton.CopyFrom(model)
+        for field_name in (
+            "ir_version",
+            "producer_name",
+            "producer_version",
+            "domain",
+            "model_version",
+            "doc_string",
+        ):
+            if model.HasField(field_name):
+                setattr(skeleton, field_name, getattr(model, field_name))
+        skeleton.opset_import.extend(model.opset_import)
+        skeleton.metadata_props.extend(model.metadata_props)
         with base_data.open("wb") as handle:
-            _spill_graph(skeleton.graph, handle)
-            for fn in skeleton.functions:
-                for node in fn.node:
-                    _spill_node(node, handle)
+            _copy_graph_spilled(model.graph, skeleton.graph, handle)
+            for src_fn in model.functions:
+                _copy_function_spilled(src_fn, skeleton.functions.add(), handle)
         return skeleton
 
     def allocate_candidate_path(self, label: str = "cand") -> Path:

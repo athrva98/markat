@@ -137,7 +137,7 @@ def test_corpus_passing_models_ponnx_end_to_end_parity(name: str) -> None:
 
 
 def test_corpus_and_real_models_gap_audit_deterministic_report() -> None:
-    """Gap audit deterministically classifies unsupported_ops, missed_rewrites, and parity gaps."""
+    """Gap audit deterministically classifies unsupported_ops and parity gaps."""
     specs: list[AuditModelSpec] = [
         _spec_from_corpus("mixer_concat_matmul_horizontal"),
         *(_spec_from_corpus(name) for name in _GAP_CORPUS_SAMPLE),

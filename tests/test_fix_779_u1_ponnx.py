@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+import math
 import warnings
 
 import numpy as np
@@ -36,6 +38,7 @@ from markat.ponnx.exporter import (
 from markat.ponnx.external_data import (
     DiskBackedWorkspace,
     ExternalWeightStore,
+    make_external_tensor_proto,
     model_has_external_tensors,
     model_total_weight_bytes,
     parse_external_data_info,
@@ -46,15 +49,19 @@ from markat.ponnx.materializer import (
     PonnXLockfile,
     _make_cast_initializer,
     _resolve_graph_choices,
+    estimate_proto_bytes,
     materialize_onnx,
 )
 from markat.ponnx.onnx_importer import import_onnx_to_ponnx
 from markat.ponnx.schema import (
     PONNX_DOMAIN,
     PONNX_OPSET_VERSION,
+    PONNX_VERSION,
+    PONNX_VERSION_PROP,
     WeightRecipe,
     WeightRecipeTable,
     make_choice_site_node,
+    validate_ponnx,
 )
 from markat.ponnx.verifier import _compute_output_fidelity, _compute_structural_hash, verify_ponnx
 
@@ -1052,3 +1059,562 @@ def test_r2_u3r2_f002_export_ponnx_probe_inactive_raises(monkeypatch: pytest.Mon
     with pytest.raises(RuntimeError, match="inactive"):
         export_ponnx(mod, (torch.randn(1, 4),), probe_ep=True, enable_precision_choices=True)
     assert len(seen_opsets) == 1 and seen_opsets[0] >= 1
+
+
+def test_r3_f001_f002_f016_spill_no_copyfrom_missing_ext_and_shared_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from markat.ponnx import external_data
+
+    # F-016: module-level _INLINE_SPILL_MIN_BYTES shared across streaming and spill.
+    assert external_data._INLINE_SPILL_MIN_BYTES == 1024
+    small_t = numpy_helper.from_array(np.ones(16, dtype=np.float32), "small")
+    large_t = numpy_helper.from_array(np.ones(512, dtype=np.float32), "large")
+    assert external_data._should_spill_inline_tensor(small_t) is False
+    assert external_data._should_spill_inline_tensor(large_t) is True
+
+    # F-001: spill_inline_model constructs skeleton without copying full ModelProto.
+    w_arr = np.arange(512, dtype=np.float32)
+    init = numpy_helper.from_array(w_arr, "w")
+    const_big = numpy_helper.from_array(np.ones(512, dtype=np.float32), "cb")
+    const_small = numpy_helper.from_array(np.ones(4, dtype=np.float32), "cs")
+    sp_vals = numpy_helper.from_array(np.ones(512, dtype=np.float32), "spv")
+    sp_idx = numpy_helper.from_array(np.arange(512, dtype=np.int64), "spi")
+    sp = onnx.SparseTensorProto()
+    sp.values.CopyFrom(sp_vals)
+    sp.indices.CopyFrom(sp_idx)
+    sp.dims.extend([512])
+    fn = helper.make_function(
+        "custom.fn",
+        "AddBigConst",
+        ["a"],
+        ["b"],
+        [helper.make_node("Constant", [], ["k"], value=const_big), helper.make_node("Add", ["a", "k"], ["b"])],
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    m = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["cs_out"], value=const_small),
+                helper.make_node("Add", ["x", "w"], ["t0"]),
+                helper.make_node("Add", ["t0", "cs_out"], ["t1"]),
+                helper.make_node("AddBigConst", ["t1"], ["y"], domain="custom.fn"),
+            ],
+            "g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [512])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [512])],
+            initializer=[init],
+            sparse_initializer=[sp],
+        ),
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom.fn", 1)],
+        functions=[fn],
+    )
+    orig_copy_from = onnx.ModelProto.CopyFrom
+
+    def _forbid_model_copy(self: onnx.ModelProto, other: onnx.ModelProto) -> None:
+        raise AssertionError("ModelProto.CopyFrom must not be called in spill_inline_model")
+
+    monkeypatch.setattr(onnx.ModelProto, "CopyFrom", _forbid_model_copy)
+    try:
+        with DiskBackedWorkspace() as ws:
+            skel = ws.spill_inline_model(m)
+            assert skel.graph.initializer[0].data_location == TensorProto.EXTERNAL
+            assert skel.graph.sparse_initializer[0].values.data_location == TensorProto.EXTERNAL
+            assert skel.graph.node[0].attribute[0].t.data_location != TensorProto.EXTERNAL
+            assert skel.functions[0].node[0].attribute[0].t.data_location == TensorProto.EXTERNAL
+            # Verify data round-trips identically.
+            np.testing.assert_array_equal(
+                tensor_proto_to_torch(skel.graph.initializer[0], base_dir=ws.work_dir).numpy(),
+                w_arr,
+            )
+    finally:
+        monkeypatch.setattr(onnx.ModelProto, "CopyFrom", orig_copy_from)
+
+    # F-002: missing external sidecar with source_dir=None raises FileNotFoundError.
+    ext_tp = make_external_tensor_proto("ew", TensorProto.FLOAT, [4], "missing.data", 0, 16)
+    ext_m = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Add", ["x", "ew"], ["y"])],
+            "ext_g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+            initializer=[ext_tp],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    with DiskBackedWorkspace(base_dir=None) as ws:
+        with pytest.raises(FileNotFoundError, match="missing.data"):
+            ws.spill_inline_model(ext_m)
+
+
+def test_r3_f003_f004_f012_materializer_ext_sparse_functions_and_const_cast(tmp_path: Path) -> None:
+    from markat.ponnx.materializer import _make_cast_value_tensor
+
+    # F-004: estimate_proto_bytes counts sparse_initializer, SPARSE_TENSOR(S), and functions.
+    big = np.ones(256, dtype=np.float32)
+    idx = np.arange(256, dtype=np.int64)
+    sp = onnx.SparseTensorProto()
+    sp.values.CopyFrom(numpy_helper.from_array(big, "spv"))
+    sp.indices.CopyFrom(numpy_helper.from_array(idx, "spi"))
+    sp.dims.extend([256])
+    sp_attr = onnx.SparseTensorProto()
+    sp_attr.values.CopyFrom(numpy_helper.from_array(big, "spa_v"))
+    sp_attr.indices.CopyFrom(numpy_helper.from_array(idx, "spa_i"))
+    sp_attr.dims.extend([256])
+    fn_const = numpy_helper.from_array(big, "fn_c")
+    fn = helper.make_function(
+        "custom.fn",
+        "Fn",
+        ["x"],
+        ["y"],
+        [helper.make_node("Constant", [], ["k"], value=fn_const), helper.make_node("Add", ["x", "k"], ["y"])],
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    m_est = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Dummy",
+                    ["x"],
+                    ["t"],
+                    domain="custom.fn",
+                    sparse_value=sp_attr,
+                    sparse_list=[sp_attr],
+                ),
+                helper.make_node("Fn", ["t"], ["y"], domain="custom.fn"),
+            ],
+            "g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [256])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [256])],
+            sparse_initializer=[sp],
+        ),
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom.fn", 1)],
+        functions=[fn],
+    )
+    expected_bytes = 3 * (big.nbytes + idx.nbytes) + big.nbytes
+    assert estimate_proto_bytes(m_est) == expected_bytes
+
+    # F-003: materialize_onnx detects external tensors inside functions and uses _base_dirs.
+    fn_ext = make_external_tensor_proto("fn_ext", TensorProto.FLOAT, [4], "ext_fn.data", 0, 16)
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "ext_fn.data").write_bytes(np.ones(4, dtype=np.float32).tobytes())
+    (dir_b / "ext_init.data").write_bytes(np.full(4, 2.0, dtype=np.float32).tobytes())
+    fn_with_ext = helper.make_function(
+        "custom.ext",
+        "AddExt",
+        ["x"],
+        ["y"],
+        [helper.make_node("Constant", [], ["k"], value=fn_ext), helper.make_node("Add", ["x", "k"], ["y"])],
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    init_ext = make_external_tensor_proto("w_b", TensorProto.FLOAT, [4], "ext_init.data", 0, 16)
+    m_fn_ext = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Add", ["x", "w_b"], ["t0"]),
+                helper.make_node("AddExt", ["t0"], ["y"], domain="custom.ext"),
+            ],
+            "g_ext",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+            initializer=[init_ext],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom.ext", 1)],
+        functions=[fn_with_ext],
+    )
+    m_fn_ext.metadata_props.add(key=PONNX_VERSION_PROP, value=PONNX_VERSION)
+    with pytest.raises(ValueError, match="external tensor data"):
+        materialize_onnx(m_fn_ext, {}, validate_input=False, check_model=False)
+
+    # Multi-directory _base_dirs mapping streams both sidecars without error.
+    out_dir = tmp_path / "mat_out"
+    store = ExternalWeightStore(
+        m_fn_ext.graph,
+        base_dir=dir_a,
+        base_dirs={"ext_fn.data": dir_a, "ext_init.data": dir_b},
+        derived_path=tmp_path / "derived.data",
+    )
+    out_path = out_dir / "model.onnx"
+    mat_m, _ = materialize_onnx(
+        m_fn_ext,
+        {},
+        base_dir=dir_a,
+        validate_input=False,
+        check_model=False,
+        keep_external_data=True,
+        derived_weight_store=store,
+        output_path=out_path,
+    )
+    assert out_path.is_file()
+    assert (out_dir / "model.onnx.data").is_file()
+    assert model_has_external_tensors(mat_m) is True
+
+    # F-012: _make_cast_value_tensor produces deterministic name and deduplicates in weight_store.
+    src_const = numpy_helper.from_array(np.array([1.0, 2.0, 3.0], dtype=np.float32), "orig_a")
+    d1 = _make_cast_value_tensor(src_const, "fp16", TensorProto.FLOAT16)
+    d2 = _make_cast_value_tensor(src_const, "fp16", TensorProto.FLOAT16)
+    assert d1.name == d2.name
+    assert "__const_cast_fp16_" in d1.name
+    ext_const_bytes = np.array([1.0, 2.0, 3.0], dtype=np.float32).tobytes()
+    (tmp_path / "const_src.data").write_bytes(ext_const_bytes)
+    ext_const = make_external_tensor_proto(
+        "orig_ext", TensorProto.FLOAT, [3], "const_src.data", 0, len(ext_const_bytes)
+    )
+    ws_store = ExternalWeightStore(
+        helper.make_graph([], "empty", [], []),
+        base_dir=tmp_path,
+        derived_path=tmp_path / "const_dedup.data",
+    )
+    ed1 = _make_cast_value_tensor(
+        ext_const, "fp16", TensorProto.FLOAT16, base_dir=tmp_path, weight_store=ws_store
+    )
+    size_after_first = (tmp_path / "const_dedup.data").stat().st_size
+    assert size_after_first == 6  # 3 * float16 (2 bytes)
+    ed2 = _make_cast_value_tensor(
+        ext_const, "fp16", TensorProto.FLOAT16, base_dir=tmp_path, weight_store=ws_store
+    )
+    assert ed2.name == ed1.name
+    assert (tmp_path / "const_dedup.data").stat().st_size == size_after_first
+
+
+def test_r3_f005_schema_reuses_external_validation_and_scans_sparse_and_functions(
+    tmp_path: Path,
+) -> None:
+    # Reject Windows drive/backslash traversal even on non-Windows hosts.
+    win_tp = make_external_tensor_proto("w", TensorProto.FLOAT, [2], r"C:\secret\weights.data", 0, 8)
+    m_win = helper.make_model(
+        helper.make_graph([], "g", [], [], initializer=[win_tp]),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    m_win.metadata_props.add(key=PONNX_VERSION_PROP, value=PONNX_VERSION)
+    rep_win = validate_ponnx(m_win, raise_on_error=False, base_dir=tmp_path)
+    assert not rep_win.valid
+    assert any(i.code == "INVALID_EXTERNAL_DATA_PATH" for i in rep_win.issues)
+
+    # Scan sparse_initializer, SPARSE_TENSOR attr, and model.functions.
+    bad_sp = onnx.SparseTensorProto()
+    bad_sp.values.CopyFrom(
+        make_external_tensor_proto("sv", TensorProto.FLOAT, [2], "../escape.data", 0, 8)
+    )
+    bad_sp.indices.CopyFrom(numpy_helper.from_array(np.array([0, 1], dtype=np.int64), "si"))
+    bad_sp.dims.extend([2])
+    fn_bad_t = make_external_tensor_proto("ft", TensorProto.FLOAT, [2], "missing_fn.data", 0, 8)
+    fn_bad = helper.make_function(
+        "custom.f",
+        "BadFn",
+        ["x"],
+        ["y"],
+        [helper.make_node("Constant", [], ["k"], value=fn_bad_t), helper.make_node("Add", ["x", "k"], ["y"])],
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    m_bad = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("BadFn", ["x"], ["y"], domain="custom.f")],
+            "g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+            sparse_initializer=[bad_sp],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom.f", 1)],
+        functions=[fn_bad],
+    )
+    m_bad.metadata_props.add(key=PONNX_VERSION_PROP, value=PONNX_VERSION)
+    rep_bad = validate_ponnx(m_bad, raise_on_error=False, base_dir=tmp_path)
+    assert not rep_bad.valid
+    codes = {i.code for i in rep_bad.issues}
+    assert "INVALID_EXTERNAL_DATA_PATH" in codes
+    assert "MISSING_EXTERNAL_DATA_FILE" in codes
+
+
+def test_r3_f006_f017_verifier_hash_fail_closed_sparse_functions_and_dir_det(
+    tmp_path: Path,
+) -> None:
+    from markat.ponnx.verifier import _check_determinism
+
+    # F-006: path escape fails closed (never swallowed).
+    esc_tp = make_external_tensor_proto("w", TensorProto.FLOAT, [2], "../escape.data", 0, 8)
+    m_esc = helper.make_model(
+        helper.make_graph([], "g", [], [], initializer=[esc_tp]),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    with pytest.raises(ValueError, match="unsafe location"):
+        _compute_structural_hash(m_esc, base_dir=tmp_path)
+
+    # F-006: missing sidecar fails closed when base_dir is given.
+    miss_tp = make_external_tensor_proto("w", TensorProto.FLOAT, [2], "does_not_exist.data", 0, 8)
+    m_miss = helper.make_model(
+        helper.make_graph([], "g", [], [], initializer=[miss_tp]),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    with pytest.raises(FileNotFoundError, match="does_not_exist.data"):
+        _compute_structural_hash(m_miss, base_dir=tmp_path)
+
+    # F-006: structural hash distinguishes sparse_initializer, TENSOR/SPARSE_TENSOR attrs, and functions.
+    def _build_fn_model(fn_scale: float, sp_val: float) -> onnx.ModelProto:
+        sp = onnx.SparseTensorProto()
+        sp.values.CopyFrom(numpy_helper.from_array(np.array([sp_val, 0.0], dtype=np.float32), "sv"))
+        sp.indices.CopyFrom(numpy_helper.from_array(np.array([0, 1], dtype=np.int64), "si"))
+        sp.dims.extend([2])
+        fn = helper.make_function(
+            "custom.h",
+            "Scale",
+            ["x"],
+            ["y"],
+            [
+                helper.make_node("Constant", [], ["s"], value=numpy_helper.from_array(np.array([fn_scale], dtype=np.float32), "s")),
+                helper.make_node("Mul", ["x", "s"], ["y"]),
+            ],
+            opset_imports=[helper.make_opsetid("", 17)],
+        )
+        return helper.make_model(
+            helper.make_graph(
+                [helper.make_node("Scale", ["x"], ["y"], domain="custom.h")],
+                "g",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+                sparse_initializer=[sp],
+            ),
+            ir_version=10,
+            opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom.h", 1)],
+            functions=[fn],
+        )
+
+    h_base = _compute_structural_hash(_build_fn_model(2.0, 1.0))
+    h_fn_diff = _compute_structural_hash(_build_fn_model(3.0, 1.0))
+    h_sp_diff = _compute_structural_hash(_build_fn_model(2.0, 5.0))
+    assert h_base != h_fn_diff
+    assert h_base != h_sp_diff
+
+    # F-017: passing a directory to _check_determinism reports clear error.
+    ok_dir_str, err_dir_str = _check_determinism("a" * 64, str(tmp_path))
+    assert ok_dir_str is False and "directory" in err_dir_str.lower()
+    ok_dir_path, err_dir_path = _check_determinism("a" * 64, tmp_path)
+    assert ok_dir_path is False and "directory" in err_dir_path.lower()
+
+
+def test_r3_f007_f008_f009_shared_fidelity_helper_numerics() -> None:
+    # Exact int dtype match required (int32 vs int64 rejected even if values equal).
+    m_dt, err_dt = _compute_output_fidelity(
+        [np.array([1, 2], dtype=np.int32)],
+        [np.array([1, 2], dtype=np.int64)],
+    )
+    assert err_dt != "" and "dtype mismatch" in err_dt and m_dt.sqnr_db == float("-inf")
+
+    # Unsupported complex / string dtypes fail explicitly.
+    _, err_cplx = _compute_output_fidelity(
+        [np.array([1.0 + 2.0j], dtype=np.complex64)],
+        [np.array([1.0 + 2.0j], dtype=np.complex64)],
+    )
+    assert "unsupported output dtype" in err_cplx
+    _, err_str = _compute_output_fidelity(
+        [np.array(["abc"], dtype=object)],
+        [np.array(["abc"], dtype=object)],
+    )
+    assert "unsupported output dtype" in err_str
+
+    # Exact int64 max_diff above 2^53 (no float64 truncation).
+    a_i64 = np.array([2**60], dtype=np.int64)
+    b_i64 = np.array([2**60 + 3], dtype=np.int64)
+    m_i64, err_i64 = _compute_output_fidelity([a_i64], [b_i64])
+    assert err_i64 != "" and m_i64.max_abs_error == 3.0
+
+    # Scaling prevents 1e200 overflow in norms/cosine/SQNR.
+    ref_big = np.array([1e200, 2e200], dtype=np.float64)
+    cand_big = np.array([1e200, 2e200], dtype=np.float64)
+    m_big, err_big = _compute_output_fidelity([ref_big], [cand_big])
+    assert err_big == ""
+    assert m_big.sqnr_db == 120.0
+    assert math.isclose(m_big.cosine_similarity, 1.0, rel_tol=1e-12, abs_tol=1e-12)
+    assert m_big.relative_l2_error == 0.0
+
+    # Wiped 1e-13 -> 0.0 signal must NOT score 120 dB.
+    ref_tiny = np.array([1e-13], dtype=np.float64)
+    cand_zero = np.array([0.0], dtype=np.float64)
+    m_tiny, err_tiny = _compute_output_fidelity([ref_tiny], [cand_zero])
+    assert err_tiny == ""
+    assert m_tiny.sqnr_db < 1.0
+    assert m_tiny.cosine_similarity == 0.0
+    assert m_tiny.relative_l2_error == 1.0
+
+    # Cosine clamped to [-1.0, 1.0].
+    m_cos, err_cos = _compute_output_fidelity(
+        [np.array([1.0, 1.0, 1.0], dtype=np.float64)],
+        [np.array([1.0, 1.0, 1.0], dtype=np.float64)],
+    )
+    assert err_cos == "" and -1.0 <= m_cos.cosine_similarity <= 1.0
+
+
+def test_r3_f010_f011_f014_exporter_dtypes_range_meta_buffers_and_report(tmp_path: Path) -> None:
+    from markat.ponnx.exporter import _build_whole_site_precision_candidate, _module_config_sig
+
+    # F-010: MaxPool indices (INT64), Dropout mask (BOOL), RandomNormalLike inherits input dtype.
+    w_lin = np.eye(4, dtype=np.float32)
+    g = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w_lin"], ["x_mm"]),
+            helper.make_node("MaxPool", ["x_mm"], ["mp_y", "mp_idx"], kernel_shape=[2]),
+            helper.make_node("Dropout", ["mp_y"], ["dr_y", "dr_mask"]),
+            helper.make_node("RandomNormalLike", ["x_i64"], ["rnd_out"]),
+            helper.make_node("Cast", ["mp_idx"], ["idx_f"], to=TensorProto.FLOAT),
+            helper.make_node("Cast", ["dr_mask"], ["mask_f"], to=TensorProto.FLOAT),
+            helper.make_node("Cast", ["rnd_out"], ["rnd_f"], to=TensorProto.FLOAT),
+        ],
+        "dtypes_g",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 4]),
+            helper.make_tensor_value_info("x_i64", TensorProto.INT64, [2]),
+        ],
+        [
+            helper.make_tensor_value_info("idx_f", TensorProto.FLOAT, [1, 1, 2]),
+            helper.make_tensor_value_info("mask_f", TensorProto.FLOAT, [1, 1, 2]),
+            helper.make_tensor_value_info("rnd_f", TensorProto.FLOAT, [2]),
+        ],
+        initializer=[numpy_helper.from_array(w_lin, "w_lin")],
+    )
+    cand = _build_whole_site_precision_candidate(
+        g,
+        precision="fp16",
+        base_weights={"w_lin": torch.from_numpy(w_lin)},
+        recipe_table={},
+        site_recipes={},
+        site_id="s0",
+        cand_idx=1,
+        act_input_names=["x", "x_i64"],
+        weight_names_set={"w_lin"},
+    )
+    assert cand is not None
+    # All three Cast(to=FLOAT) originate from INT64/BOOL/INT64 and must remain FLOAT (not FP16).
+    for out_name in ("idx_f", "mask_f", "rnd_f"):
+        assert any(
+            n.op_type == "Cast" and next(a.i for a in n.attribute if a.name == "to") == TensorProto.FLOAT
+            for n in cand.node
+            if out_name in n.output[0]
+        ), f"Expected FP32 Cast preserved for {out_name}"
+
+    # F-011: Range(FP32, FP16, FP16) prevented — all Range inputs match FP32.
+    g_rng = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x_f", "w_lin"], ["x_f2"]),
+            helper.make_node("Constant", [], ["limit_c"], value=numpy_helper.from_array(np.array(4.0, dtype=np.float32), "limit_c")),
+            helper.make_node("Constant", [], ["delta_c"], value=numpy_helper.from_array(np.array(1.0, dtype=np.float32), "delta_c")),
+            helper.make_node("Cast", ["start_i64"], ["start_f"], to=TensorProto.FLOAT),
+            helper.make_node("Range", ["start_f", "limit_c", "delta_c"], ["rng_out"]),
+        ],
+        "rng_g",
+        [
+            helper.make_tensor_value_info("x_f", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("start_i64", TensorProto.INT64, []),
+        ],
+        [
+            helper.make_tensor_value_info("x_f2", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("rng_out", TensorProto.FLOAT, [4]),
+        ],
+        initializer=[numpy_helper.from_array(w_lin, "w_lin")],
+    )
+    cand_rng = _build_whole_site_precision_candidate(
+        g_rng,
+        precision="fp16",
+        base_weights={"w_lin": torch.from_numpy(w_lin)},
+        recipe_table={},
+        site_recipes={},
+        site_id="sr",
+        cand_idx=1,
+        act_input_names=["x_f", "start_i64"],
+        weight_names_set={"w_lin"},
+    )
+    assert cand_rng is not None
+    rng_node = next(n for n in cand_rng.node if n.op_type == "Range")
+    # Limit/delta constants were cast to FP16 then upcast to FP32 before Range.
+    for inp in rng_node.input[1:]:
+        assert "norm_fp32" in inp
+
+    # F-014: _module_config_sig handles meta buffers without crashing.
+    meta_mod = nn.Module()
+    meta_mod.register_buffer("buf", torch.empty(2, 3, device="meta"))
+    sig = _module_config_sig(meta_mod, {})
+    assert ("buf", (2, 3), "torch.float32", ("meta", (2, 3), "torch.float32")) in sig[3]
+
+    # U2R3-F-003 caller: exporter passes explicit provider_options=() to warm_start_priors.
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeCache:
+        def warm_start_priors(self, model_proto, hw_fp, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {"ok": True}
+
+    _, rep = export_ponnx(
+        nn.Linear(4, 4, bias=False).eval(),
+        (torch.randn(1, 4),),
+        timing_cache=_FakeCache(),
+    )
+    assert captured_kwargs["provider_options"] == ()
+    assert rep.warm_start_priors == {"ok": True}
+    # F-018: base_weight_count aligns with all_outer_weights.
+    assert rep.base_weight_count >= 1
+
+
+def test_r3_f013_onnx_importer_base_dir_and_sparse_initializer(tmp_path: Path) -> None:
+    ext_bytes = np.ones(4, dtype=np.float32).tobytes()
+    (tmp_path / "ext_imp.data").write_bytes(ext_bytes)
+    ext_tp = make_external_tensor_proto("w", TensorProto.FLOAT, [4], "ext_imp.data", 0, len(ext_bytes))
+    m_ext = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Add", ["x", "w"], ["y"])],
+            "imp_ext",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+            initializer=[ext_tp],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    with pytest.raises(ValueError, match="base_dir"):
+        import_onnx_to_ponnx(m_ext)
+
+    ponnx_m, rep = import_onnx_to_ponnx(m_ext, base_dir=tmp_path)
+    assert rep is not None and rep.valid
+    assert model_has_external_tensors(ponnx_m) is True
+
+    # sparse_initializer is recognized in init_by_name and not exposed as activation input.
+    sp = onnx.SparseTensorProto()
+    sp.values.CopyFrom(numpy_helper.from_array(np.array([1.0, 2.0], dtype=np.float32), "sp_w"))
+    sp.indices.CopyFrom(numpy_helper.from_array(np.array([0, 1], dtype=np.int64), "sp_i"))
+    sp.dims.extend([2])
+    m_sp = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Add", ["x", "sp_w"], ["y"])],
+            "imp_sp",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+            sparse_initializer=[sp],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    ponnx_sp, rep_sp = import_onnx_to_ponnx(m_sp, precision_choices=())
+    assert rep_sp is not None and rep_sp.valid
+    assert len(ponnx_sp.graph.sparse_initializer) == 1
+
+
+def test_r3_f019_coalesce_narrows_tensor_meta_dtype_fallback() -> None:
+    import torch.fx as fx
+    from markat.egraph.pass_runner import _coalesce_contiguous_narrows_to_split
+
+    g = fx.Graph()
+    x = g.placeholder("x")
+    x.meta["tensor_meta"] = SimpleNamespace(shape=(2, 8), dtype=torch.float16)
+    n0 = g.call_function(torch.narrow, args=(x, 1, 0, 4))
+    n1 = g.call_function(torch.narrow, args=(x, 1, 4, 4))
+    g.output((n0, n1))
+    gm = fx.GraphModule(nn.Module(), g)
+    assert _coalesce_contiguous_narrows_to_split(gm) == 1
+    split_node = next(n for n in gm.graph.nodes if n.target is torch.split)
+    assert split_node.meta["markat_dtype"] == torch.float16

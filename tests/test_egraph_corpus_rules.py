@@ -170,8 +170,8 @@ def test_unified_egraph_fires_detach_rmsnorm_and_horizontal_matmul() -> None:
         assert any("rmsnorm_affine_absorption" in r for r in rms_rules)
 
 
-def test_corpus_arch04_missed_rewrites_closed_with_ort_parity() -> None:
-    """arch04_dinov2_layerscale closes its missed_rewrites gap and passes ORT parity."""
+def test_corpus_arch04_layerscale_rewrite_passes_ort_parity() -> None:
+    """arch04_dinov2_layerscale applies its LayerScale rewrite and passes ORT parity."""
     entry = CORPUS["arch04_dinov2_layerscale"]
     torch.manual_seed(entry.seed)
     spec = AuditModelSpec(
