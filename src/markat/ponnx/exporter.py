@@ -1384,14 +1384,14 @@ def _extract_baseline_fx_subgraph(
                     elem_shape, elem_dtype = elem_spec
                     ph = sub_graph.placeholder(f"act_{idx}_{elem_idx}")
                     phs.append(ph)
-                    act_examples.append(torch.empty(elem_shape, dtype=elem_dtype))
+                    act_examples.append(torch.zeros(elem_shape, dtype=elem_dtype))
             env[act_node] = tuple(phs)
         else:
             shape, dtype = _node_shape_dtype(act_node)
             ph = sub_graph.placeholder(f"act_{idx}")
             env[act_node] = ph
             resolved_shape = tuple(int(d) if isinstance(d, int) else 1 for d in (shape or (1,)))
-            act_examples.append(torch.empty(resolved_shape, dtype=dtype or torch.float32))
+            act_examples.append(torch.zeros(resolved_shape, dtype=dtype or torch.float32))
 
     def _get_weight_ph(w_name: str) -> fx.Node:
         if w_name in weight_placeholders:
@@ -1401,7 +1401,10 @@ def _extract_baseline_fx_subgraph(
         ph = sub_graph.placeholder(f"w_{w_idx}")
         weight_placeholders[w_name] = ph
         t = base_weights[w_name]
-        weight_examples.append(torch.empty(tuple(t.shape), dtype=t.dtype))
+        if not t.is_floating_point() and not t.is_meta:
+            weight_examples.append(t.detach().cpu())
+        else:
+            weight_examples.append(torch.zeros(tuple(t.shape), dtype=t.dtype))
         return ph
 
     def _opt_weight_ph(w_name: str, attr_val: Any) -> fx.Node | None:
@@ -1826,7 +1829,7 @@ def _materialize_candidate_fx(
         ph = sub_graph.placeholder(f"act_{idx}")
         act_map[act_node.name] = ph
         resolved_shape = tuple(int(d) if isinstance(d, int) else 1 for d in (shape or (1,)))
-        act_examples.append(torch.empty(resolved_shape, dtype=dtype or torch.float32))
+        act_examples.append(torch.zeros(resolved_shape, dtype=dtype or torch.float32))
 
     weight_names: list[str] = []
     weight_placeholders: dict[str, fx.Node] = {}
@@ -1842,10 +1845,13 @@ def _materialize_candidate_fx(
         weight_placeholders[w_name] = ph
         if w_name in base_weights:
             t = base_weights[w_name]
-            weight_examples.append(torch.empty(tuple(t.shape), dtype=t.dtype))
+            if not t.is_floating_point() and not t.is_meta:
+                weight_examples.append(t.detach().cpu())
+            else:
+                weight_examples.append(torch.zeros(tuple(t.shape), dtype=t.dtype))
         else:
             resolved_shape = tuple(int(d) if isinstance(d, int) else 1 for d in (shape or (1,)))
-            weight_examples.append(torch.empty(resolved_shape, dtype=dtype or torch.float32))
+            weight_examples.append(torch.zeros(resolved_shape, dtype=dtype or torch.float32))
         return ph
 
     def _emit_weight_recipe(c_idx: int) -> str:

@@ -711,3 +711,25 @@ def test_smoothquant_skips_well_behaved_layers_and_supports_conv() -> None:
                     assert np.isfinite(got).all()
     assert found_conv_sq
     assert _compute_per_channel_abs_max([np.empty((0, 4))], 1) is None
+
+
+def test_integer_index_buffer_export_never_uses_uninitialized_memory() -> None:
+    """Regression test for Swin relative_position_index tracing with torch.empty."""
+
+    class _IndexLookupBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.table = nn.Parameter(torch.randn(16, 4))
+            self.register_buffer("index_buf", torch.arange(16, dtype=torch.long) % 16)
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            bias = self.table[self.index_buf].view(1, 16, 4)
+            return self.proj(x + bias)
+
+    torch.manual_seed(0)
+    mod = _IndexLookupBlock().eval()
+    x = torch.randn(1, 16, 4)
+    pm, rep = export_ponnx(mod, (x,), portable=True, calibration_data=[(x,)])
+    assert rep.choice_site_count >= 1
+    assert validate_ponnx(pm).valid
