@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import tempfile
@@ -53,6 +53,7 @@ class Stage2ResolutionResult:
     lockfile: PonnXLockfile
     rejected_for_parity: int = 0
     bisect_probes_used: int = 0
+    winning_site_overrides: dict[str, int] = field(default_factory=dict)
 
 
 def _run_ort_outputs(
@@ -342,6 +343,65 @@ def _inspect_ponnx_groups(
     return group_ids, num_candidates, node_to_site_map, inferred_pairs
 
 
+def _inspect_group_sites(graph: GraphProto) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Return ``(sites_by_group, site_to_group)`` preserving graph order."""
+    sites_by_group: dict[str, list[str]] = {}
+    site_to_group: dict[str, str] = {}
+    for node in graph.node:
+        if node.op_type == CHOICE_SITE_OP and node.domain == PONNX_DOMAIN:
+            group_id = next(
+                (attr.s.decode("utf-8") for attr in node.attribute if attr.name == "choice_group_id"),
+                "",
+            )
+            site_id = next(
+                (attr.s.decode("utf-8") for attr in node.attribute if attr.name == "site_id"),
+                "",
+            )
+            if group_id and site_id:
+                sites_by_group.setdefault(group_id, []).append(site_id)
+                site_to_group[site_id] = group_id
+    return sites_by_group, site_to_group
+
+
+def _canonical_site_overrides(
+    choices: Mapping[str, int],
+    site_overrides: Mapping[str, int] | None,
+    site_to_group: Mapping[str, str],
+) -> dict[str, int]:
+    """Return only site overrides that differ from their group's decision."""
+    if not site_overrides:
+        return {}
+    clean: dict[str, int] = {}
+    for sid, cand_idx in site_overrides.items():
+        gid = site_to_group.get(sid)
+        if gid is None:
+            continue
+        if int(cand_idx) != int(choices.get(gid, 0)):
+            clean[sid] = int(cand_idx)
+    return clean
+
+
+def _config_key(
+    group_ids: Sequence[str],
+    choices: Mapping[str, int],
+    site_overrides: Mapping[str, int] | None = None,
+) -> tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]]:
+    """Build a canonical hashable cache key for ``(choices, site_overrides)``."""
+    c_key = tuple((gid, int(choices[gid])) for gid in group_ids)
+    o_key = tuple(sorted((str(k), int(v)) for k, v in (site_overrides or {}).items()))
+    return (c_key, o_key)
+
+
+def _materialize_arg(
+    choices: Mapping[str, int],
+    site_overrides: Mapping[str, int] | None = None,
+) -> PonnXLockfile | Mapping[str, int]:
+    """Pass a lockfile when site overrides are present, or plain choices otherwise."""
+    if site_overrides:
+        return PonnXLockfile(choices=dict(choices), site_overrides=dict(site_overrides))
+    return choices
+
+
 def _canonical_pair(group_a: str, group_b: str) -> tuple[str, str]:
     return (group_a, group_b) if group_a <= group_b else (group_b, group_a)
 
@@ -546,6 +606,182 @@ def _find_parity_safe_fast_seed(
     return candidate, probes_used
 
 
+def _find_parity_safe_fast_seed_with_site_overrides(
+    seed: Mapping[str, int],
+    c_base: Mapping[str, int],
+    group_ids: Sequence[str],
+    sites_by_group: Mapping[str, Sequence[str]],
+    probe_parity: Callable[[dict[str, int], dict[str, int]], bool],
+    *,
+    max_probes: int,
+    probe_cache: dict[tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]], bool]
+    | None = None,
+) -> tuple[dict[str, int] | None, dict[str, int], int]:
+    """Isolate parity-breaking outlier groups and sites via binary-split bisection.
+
+    Precondition: *c_base* passes parity while *seed* fails parity. First runs
+    group-level binary splitting when multiple groups differ from *c_base*.
+    For any failing group containing ``>= 2`` ``ChoiceSite`` nodes (including
+    when only a single repeated-block group is active), drills down over the
+    group's individual ``site_id``s using binary splitting, keeping safe sites
+    at *seed* and reverting only failing sites via ``site_overrides``.
+
+    Strictly respects *max_probes*. Returns ``(choices_or_none, site_overrides, probes_used)``.
+    """
+    if max_probes <= 0:
+        return None, {}, 0
+    active_groups = [
+        gid for gid in group_ids if int(seed.get(gid, 0)) != int(c_base[gid])
+    ]
+    if not active_groups:
+        return None, {}, 0
+    if len(active_groups) == 1 and len(sites_by_group.get(active_groups[0], ())) < 2:
+        return None, {}, 0
+
+    cache: dict[tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]], bool] = (
+        probe_cache if probe_cache is not None else {}
+    )
+    base_choices = {gid: int(c_base[gid]) for gid in group_ids}
+    seed_choices = {gid: int(seed.get(gid, 0)) for gid in group_ids}
+    cache[_config_key(group_ids, base_choices)] = True
+    cache[_config_key(group_ids, seed_choices)] = False
+
+    probes_used = 0
+    budget_hit = False
+    safe_groups: set[str] = set()
+    safe_sites_by_group: dict[str, set[str]] = {}
+    failing_groups: list[str] = []
+
+    def _build_config(
+        groups_subset: set[str],
+        extra_site_group: str | None = None,
+        extra_safe_sites: set[str] | None = None,
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        cand_choices = {gid: int(c_base[gid]) for gid in group_ids}
+        cand_overrides: dict[str, int] = {}
+        for gid in groups_subset:
+            cand_choices[gid] = int(seed[gid])
+        for gid, kept_sites in safe_sites_by_group.items():
+            if not kept_sites:
+                continue
+            group_sites = sites_by_group.get(gid, ())
+            cand_choices[gid] = int(seed[gid])
+            for sid in group_sites:
+                if sid not in kept_sites:
+                    cand_overrides[sid] = int(c_base[gid])
+        if extra_site_group is not None and extra_safe_sites:
+            group_sites = sites_by_group.get(extra_site_group, ())
+            cand_choices[extra_site_group] = int(seed[extra_site_group])
+            for sid in group_sites:
+                if sid not in extra_safe_sites:
+                    cand_overrides[sid] = int(c_base[extra_site_group])
+        return cand_choices, cand_overrides
+
+    def _probe_config(
+        cand_choices: dict[str, int],
+        cand_overrides: dict[str, int],
+    ) -> bool | None:
+        nonlocal probes_used, budget_hit
+        key = _config_key(group_ids, cand_choices, cand_overrides)
+        if key in cache:
+            return cache[key]
+        if probes_used >= max_probes:
+            budget_hit = True
+            return None
+        probes_used += 1
+        ok = bool(probe_parity(cand_choices, cand_overrides))
+        cache[key] = ok
+        return ok
+
+    def _isolate_groups(suspects: list[str], known_fails: bool) -> None:
+        nonlocal budget_hit
+        if budget_hit or not suspects:
+            return
+        if not known_fails:
+            cand_c, cand_o = _build_config(safe_groups | set(suspects))
+            ok = _probe_config(cand_c, cand_o)
+            if ok is None:
+                return
+            if ok:
+                safe_groups.update(suspects)
+                return
+        if len(suspects) == 1:
+            failing_groups.append(suspects[0])
+            return
+        mid = len(suspects) // 2
+        left = suspects[:mid]
+        right = suspects[mid:]
+        cand_c, cand_o = _build_config(safe_groups | set(left))
+        ok_left = _probe_config(cand_c, cand_o)
+        if ok_left is None:
+            return
+        if ok_left:
+            safe_groups.update(left)
+            _isolate_groups(right, known_fails=True)
+        else:
+            _isolate_groups(left, known_fails=True)
+            _isolate_groups(right, known_fails=False)
+
+    if len(active_groups) == 1:
+        failing_groups.append(active_groups[0])
+    else:
+        _isolate_groups(active_groups, known_fails=True)
+
+    for gid in failing_groups:
+        if budget_hit or probes_used >= max_probes:
+            break
+        group_sites = list(sites_by_group.get(gid, ()))
+        if len(group_sites) < 2:
+            continue
+        local_safe: set[str] = set()
+
+        def _isolate_sites(
+            suspects: list[str],
+            known_fails: bool,
+            _gid: str = gid,
+            _local_safe: set[str] = local_safe,
+        ) -> None:
+            nonlocal budget_hit
+            if budget_hit or not suspects:
+                return
+            if not known_fails:
+                cand_c, cand_o = _build_config(
+                    safe_groups, _gid, _local_safe | set(suspects)
+                )
+                ok = _probe_config(cand_c, cand_o)
+                if ok is None:
+                    return
+                if ok:
+                    _local_safe.update(suspects)
+                    return
+            if len(suspects) == 1:
+                return
+            mid = len(suspects) // 2
+            left = suspects[:mid]
+            right = suspects[mid:]
+            cand_c, cand_o = _build_config(
+                safe_groups, _gid, _local_safe | set(left)
+            )
+            ok_left = _probe_config(cand_c, cand_o)
+            if ok_left is None:
+                return
+            if ok_left:
+                _local_safe.update(left)
+                _isolate_sites(right, known_fails=True)
+            else:
+                _isolate_sites(left, known_fails=True)
+                _isolate_sites(right, known_fails=False)
+
+        _isolate_sites(group_sites, known_fails=True)
+        if local_safe:
+            safe_sites_by_group[gid] = local_safe
+
+    if not safe_groups and not safe_sites_by_group:
+        return None, {}, probes_used
+    cand_choices, cand_overrides = _build_config(safe_groups)
+    return cand_choices, cand_overrides, probes_used
+
+
 def _is_strictly_faster(
     candidate: LatencyStats,
     incumbent: LatencyStats,
@@ -596,10 +832,12 @@ def _resolve_whole_graph_disk_backed(
     group_ids, num_candidates, node_to_site_map, inferred_pairs = _inspect_ponnx_groups(
         working_ponnx.graph
     )
+    sites_by_group, site_to_group = _inspect_group_sites(working_ponnx.graph)
 
     def _finalize(
         choices: Mapping[str, int],
         *,
+        site_overrides: Mapping[str, int] | None = None,
         baseline_stats: LatencyStats,
         winning_stats: LatencyStats,
         evaluations_used: int,
@@ -607,10 +845,12 @@ def _resolve_whole_graph_disk_backed(
         rejected_for_parity: int,
         bisect_probes_used: int = 0,
     ) -> Stage2ResolutionResult:
+        clean_overrides = _canonical_site_overrides(choices, site_overrides, site_to_group)
+        mat_arg = _materialize_arg(choices, clean_overrides)
         if output_path is not None:
             win_model, _ = materialize_onnx(
                 working_ponnx,
-                choices,
+                mat_arg,
                 base_dir=workspace.work_dir,
                 validate_input=False,
                 check_model=True,
@@ -631,7 +871,7 @@ def _resolve_whole_graph_disk_backed(
                 )
             win_model, _ = materialize_onnx(
                 working_ponnx,
-                choices,
+                mat_arg,
                 base_dir=workspace.work_dir,
                 validate_input=False,
                 check_model=True,
@@ -643,6 +883,7 @@ def _resolve_whole_graph_disk_backed(
             )
         lockfile = PonnXLockfile(
             choices=dict(choices),
+            site_overrides=clean_overrides,
             measured_latency_ms=winning_stats.p50_ms,
         )
         return Stage2ResolutionResult(
@@ -655,13 +896,18 @@ def _resolve_whole_graph_disk_backed(
             lockfile=lockfile,
             rejected_for_parity=rejected_for_parity,
             bisect_probes_used=bisect_probes_used,
+            winning_site_overrides=dict(clean_overrides),
         )
 
-    def _materialize_to_path(choices: Mapping[str, int], label: str) -> Path:
+    def _materialize_to_path(
+        choices: Mapping[str, int],
+        label: str,
+        site_overrides: Mapping[str, int] | None = None,
+    ) -> Path:
         cand_path = workspace.allocate_candidate_path(label)
         materialize_onnx(
             working_ponnx,
-            choices,
+            _materialize_arg(choices, site_overrides),
             base_dir=workspace.work_dir,
             validate_input=False,
             check_model=False,
@@ -700,11 +946,17 @@ def _resolve_whole_graph_disk_backed(
             )
         c_init[gid] = choice
 
-    eval_cache: dict[tuple[tuple[str, int], ...], LatencyStats] = {}
+    eval_cache: dict[
+        tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
+        LatencyStats,
+    ] = {}
     evaluations_used = 0
     rejected_for_parity = 0
     bisect_probes_used = 0
-    bisect_probe_cache: dict[tuple[tuple[str, int], ...], bool] = {}
+    bisect_probe_cache: dict[
+        tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
+        bool,
+    ] = {}
     parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
     oracle_providers = getattr(oracle, "providers", None)
     if oracle_providers is None:
@@ -719,8 +971,12 @@ def _resolve_whole_graph_disk_backed(
         group_ids, num_candidates, allowed_candidates_by_group
     )
 
-    def _check_parity_path(cand_path: Path, choices: Mapping[str, int]) -> bool:
-        if not parity_enabled or choices == c_base:
+    def _check_parity_path(
+        cand_path: Path,
+        choices: Mapping[str, int],
+        site_overrides: Mapping[str, int] | None = None,
+    ) -> bool:
+        if not parity_enabled or (choices == c_base and not site_overrides):
             return True
         cand_outputs = _run_ort_outputs(
             cand_path,
@@ -748,31 +1004,37 @@ def _resolve_whole_graph_disk_backed(
             min_cosine=min_cosine,
         )
 
-    def _passes_parity(cand_path: Path, choices: Mapping[str, int]) -> bool:
+    def _passes_parity(
+        cand_path: Path,
+        choices: Mapping[str, int],
+        site_overrides: Mapping[str, int] | None = None,
+    ) -> bool:
         nonlocal rejected_for_parity
-        ok = _check_parity_path(cand_path, choices)
+        ok = _check_parity_path(cand_path, choices, site_overrides)
         if not ok:
             rejected_for_parity += 1
         return ok
 
-    def _probe_parity_path(choices: dict[str, int]) -> bool:
-        probe_path = _materialize_to_path(choices, "s2_bisect")
+    def _probe_parity_path(choices: dict[str, int], site_overrides: dict[str, int]) -> bool:
+        probe_path = _materialize_to_path(choices, "s2_bisect", site_overrides)
         try:
-            return _check_parity_path(probe_path, choices)
+            return _check_parity_path(probe_path, choices, site_overrides)
         finally:
             workspace.remove_file(probe_path)
 
     def _evaluate_path(
         choices: Mapping[str, int],
         label: str,
+        site_overrides: Mapping[str, int] | None = None,
     ) -> tuple[Path | None, LatencyStats] | None:
         nonlocal evaluations_used
-        key = tuple((gid, choices[gid]) for gid in group_ids)
+        clean_overrides = _canonical_site_overrides(choices, site_overrides, site_to_group)
+        key = _config_key(group_ids, choices, clean_overrides)
         if key in eval_cache:
             return None, eval_cache[key]
         if evaluations_used >= max_evaluations:
             return None
-        cand_path = _materialize_to_path(choices, label)
+        cand_path = _materialize_to_path(choices, label, clean_overrides)
         stats = oracle.benchmark(cand_path, input_feed, enable_profiling=False)
         evaluations_used += 1
         eval_cache[key] = stats
@@ -784,28 +1046,34 @@ def _resolve_whole_graph_disk_backed(
         cand_stats: LatencyStats,
         best_stats_ref: LatencyStats,
         label: str,
+        site_overrides: Mapping[str, int] | None = None,
     ) -> bool:
         if not _is_strictly_faster(cand_stats, best_stats_ref, alpha):
             if cand_path is not None:
                 workspace.remove_file(cand_path)
             return False
-        check_path = cand_path if cand_path is not None else _materialize_to_path(choices, label)
+        check_path = (
+            cand_path
+            if cand_path is not None
+            else _materialize_to_path(choices, label, site_overrides)
+        )
         try:
-            return _passes_parity(check_path, choices)
+            return _passes_parity(check_path, choices, site_overrides)
         finally:
             workspace.remove_file(check_path)
 
     def _try_bisect_fast_seed(seed: Mapping[str, int]) -> None:
-        nonlocal best_choices, best_stats, bisect_probes_used
+        nonlocal best_choices, best_site_overrides, best_stats, bisect_probes_used
         if not parity_enabled or base_ref_outputs is None:
             return
         remaining = max_parity_bisect_probes - bisect_probes_used
         if remaining <= 0:
             return
-        cand, used = _find_parity_safe_fast_seed(
+        cand, cand_overrides, used = _find_parity_safe_fast_seed_with_site_overrides(
             seed,
             c_base,
             group_ids,
+            sites_by_group,
             _probe_parity_path,
             max_probes=remaining,
             probe_cache=bisect_probe_cache,
@@ -813,15 +1081,19 @@ def _resolve_whole_graph_disk_backed(
         bisect_probes_used += used
         if cand is None:
             return
-        cand_key = tuple((gid, cand[gid]) for gid in group_ids)
+        clean_overrides = _canonical_site_overrides(cand, cand_overrides, site_to_group)
+        cand_key = _config_key(group_ids, cand, clean_overrides)
         if cand_key in eval_cache:
             return
-        safe_eval = _evaluate_path(cand, "s2_bisect_win")
+        safe_eval = _evaluate_path(cand, "s2_bisect_win", clean_overrides)
         if safe_eval is None:
             return
         safe_path, safe_stats = safe_eval
-        if _accept_if_better(cand, safe_path, safe_stats, best_stats, "s2_bisect_p"):
+        if _accept_if_better(
+            cand, safe_path, safe_stats, best_stats, "s2_bisect_p", clean_overrides
+        ):
             best_choices = dict(cand)
+            best_site_overrides = clean_overrides
             best_stats = safe_stats
 
     base_eval = _evaluate_path(c_base, "s2_base")
@@ -841,12 +1113,14 @@ def _resolve_whole_graph_disk_backed(
 
     fell_back_from_init = False
     best_choices = dict(c_base)
+    best_site_overrides: dict[str, int] = {}
     best_stats = baseline_stats
     if c_init != c_base:
         init_eval = _evaluate_path(c_init, "s2_init")
         if init_eval is None:
             return _finalize(
                 c_base,
+                site_overrides={},
                 baseline_stats=baseline_stats,
                 winning_stats=baseline_stats,
                 evaluations_used=evaluations_used,
@@ -857,22 +1131,26 @@ def _resolve_whole_graph_disk_backed(
         init_path, init_stats = init_eval
         if _accept_if_better(c_init, init_path, init_stats, baseline_stats, "s2_init_p"):
             best_choices = dict(c_init)
+            best_site_overrides = {}
             best_stats = init_stats
         else:
             fell_back_from_init = True
             if _is_strictly_faster(init_stats, baseline_stats, alpha):
                 _try_bisect_fast_seed(c_init)
 
+    exclude_seeds_db: list[Mapping[str, int]] = [c_base, c_init]
     c_uniform_top: dict[str, int] = {
         gid: max(allowed_sets[gid]) if allowed_sets is not None else num_candidates[gid] - 1
         for gid in group_ids
     }
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
+        exclude_seeds_db.append(c_uniform_top)
         top_eval = _evaluate_path(c_uniform_top, "s2_top")
         if top_eval is not None:
             top_path, top_stats = top_eval
             if _accept_if_better(c_uniform_top, top_path, top_stats, best_stats, "s2_top_p"):
                 best_choices = dict(c_uniform_top)
+                best_site_overrides = {}
                 best_stats = top_stats
             elif _is_strictly_faster(top_stats, best_stats, alpha):
                 _try_bisect_fast_seed(c_uniform_top)
@@ -889,11 +1167,13 @@ def _resolve_whole_graph_disk_backed(
         and any(v != 0 for v in c_uniform_base_prec.values())
         and c_uniform_base_prec not in (c_base, c_init, c_uniform_top)
     ):
+        exclude_seeds_db.append(c_uniform_base_prec)
         bp_eval = _evaluate_path(c_uniform_base_prec, "s2_bprec")
         if bp_eval is not None:
             bp_path, bp_stats = bp_eval
             if _accept_if_better(c_uniform_base_prec, bp_path, bp_stats, best_stats, "s2_bprec_p"):
                 best_choices = dict(c_uniform_base_prec)
+                best_site_overrides = {}
                 best_stats = bp_stats
             elif _is_strictly_faster(bp_stats, best_stats, alpha):
                 _try_bisect_fast_seed(c_uniform_base_prec)
@@ -902,7 +1182,7 @@ def _resolve_whole_graph_disk_backed(
         group_ids,
         num_candidates,
         extra_seeds,
-        (c_base, c_init, c_uniform_top, c_uniform_base_prec),
+        exclude_seeds_db,
     ):
         seed_eval = _evaluate_path(norm_seed, "s2_xseed")
         if seed_eval is None:
@@ -910,6 +1190,7 @@ def _resolve_whole_graph_disk_backed(
         seed_path, seed_stats = seed_eval
         if _accept_if_better(norm_seed, seed_path, seed_stats, best_stats, "s2_xseed_p"):
             best_choices = dict(norm_seed)
+            best_site_overrides = {}
             best_stats = seed_stats
         elif _is_strictly_faster(seed_stats, best_stats, alpha):
             _try_bisect_fast_seed(norm_seed)
@@ -954,13 +1235,23 @@ def _resolve_whole_graph_disk_backed(
                     continue
                 trial = dict(best_choices)
                 trial[gid] = cand_idx
-                result = _evaluate_path(trial, f"s2_cd_{gid}_{cand_idx}")
+                trial_overrides = {
+                    sid: val
+                    for sid, val in best_site_overrides.items()
+                    if site_to_group.get(sid) != gid
+                }
+                result = _evaluate_path(trial, f"s2_cd_{gid}_{cand_idx}", trial_overrides)
                 if result is None:
                     budget_exhausted = True
                     break
                 trial_path, trial_stats = result
-                if _accept_if_better(trial, trial_path, trial_stats, best_stats, "s2_cd_p"):
+                if _accept_if_better(
+                    trial, trial_path, trial_stats, best_stats, "s2_cd_p", trial_overrides
+                ):
                     best_choices = trial
+                    best_site_overrides = _canonical_site_overrides(
+                        trial, trial_overrides, site_to_group
+                    )
                     best_stats = trial_stats
                     current_idx = cand_idx
                     improved = True
@@ -982,13 +1273,23 @@ def _resolve_whole_graph_disk_backed(
                     trial = dict(best_choices)
                     trial[group_a] = idx_a
                     trial[group_b] = idx_b
-                    result = _evaluate_path(trial, f"s2_ps_{group_a}_{group_b}")
+                    trial_overrides = {
+                        sid: val
+                        for sid, val in best_site_overrides.items()
+                        if site_to_group.get(sid) not in (group_a, group_b)
+                    }
+                    result = _evaluate_path(trial, f"s2_ps_{group_a}_{group_b}", trial_overrides)
                     if result is None:
                         budget_exhausted = True
                         break
                     trial_path, trial_stats = result
-                    if _accept_if_better(trial, trial_path, trial_stats, best_stats, "s2_ps_p"):
+                    if _accept_if_better(
+                        trial, trial_path, trial_stats, best_stats, "s2_ps_p", trial_overrides
+                    ):
                         best_choices = trial
+                        best_site_overrides = _canonical_site_overrides(
+                            trial, trial_overrides, site_to_group
+                        )
                         best_stats = trial_stats
                         cur_a = idx_a
                         cur_b = idx_b
@@ -1001,25 +1302,34 @@ def _resolve_whole_graph_disk_backed(
         if not improved:
             break
 
-    fell_back_to_baseline = fell_back_from_init and best_choices == c_base
-    if best_choices != c_base:
+    best_site_overrides = _canonical_site_overrides(
+        best_choices, best_site_overrides, site_to_group
+    )
+    fell_back_to_baseline = (
+        fell_back_from_init and best_choices == c_base and not best_site_overrides
+    )
+    if best_choices != c_base or best_site_overrides:
         floor_violated = (
             _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
             or not _is_strictly_faster(best_stats, baseline_stats, alpha)
         )
         if not floor_violated:
-            win_check_path = _materialize_to_path(best_choices, "s2_floor")
+            win_check_path = _materialize_to_path(best_choices, "s2_floor", best_site_overrides)
             try:
-                floor_violated = not _passes_parity(win_check_path, best_choices)
+                floor_violated = not _passes_parity(
+                    win_check_path, best_choices, best_site_overrides
+                )
             finally:
                 workspace.remove_file(win_check_path)
         if floor_violated:
             best_choices = dict(c_base)
+            best_site_overrides = {}
             best_stats = baseline_stats
             fell_back_to_baseline = True
 
     return _finalize(
         best_choices,
+        site_overrides=best_site_overrides,
         baseline_stats=baseline_stats,
         winning_stats=best_stats,
         evaluations_used=evaluations_used,
@@ -1154,6 +1464,7 @@ def resolve_whole_graph(
     group_ids, num_candidates, node_to_site_map, inferred_pairs = _inspect_ponnx_groups(
         working_ponnx.graph
     )
+    sites_by_group, site_to_group = _inspect_group_sites(working_ponnx.graph)
 
     if not group_ids:
         base_model, _ = materialize_onnx(
@@ -1187,11 +1498,17 @@ def resolve_whole_graph(
             )
         c_init[gid] = choice
 
-    eval_cache: dict[tuple[tuple[str, int], ...], LatencyStats] = {}
+    eval_cache: dict[
+        tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
+        LatencyStats,
+    ] = {}
     evaluations_used = 0
     rejected_for_parity = 0
     bisect_probes_used = 0
-    bisect_probe_cache: dict[tuple[tuple[str, int], ...], bool] = {}
+    bisect_probe_cache: dict[
+        tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
+        bool,
+    ] = {}
     parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
     oracle_providers = getattr(oracle, "providers", None)
     if oracle_providers is None:
@@ -1206,10 +1523,13 @@ def resolve_whole_graph(
         group_ids, num_candidates, allowed_candidates_by_group
     )
 
-    def _materialize(choices: Mapping[str, int]) -> ModelProto:
+    def _materialize(
+        choices: Mapping[str, int],
+        site_overrides: Mapping[str, int] | None = None,
+    ) -> ModelProto:
         model, _ = materialize_onnx(
             working_ponnx,
-            choices,
+            _materialize_arg(choices, site_overrides),
             validate_input=False,
             check_model=False,
             recipe_table=cached_recipe_table,
@@ -1217,8 +1537,12 @@ def resolve_whole_graph(
         )
         return model
 
-    def _check_parity_mem(model: ModelProto, choices: Mapping[str, int]) -> bool:
-        if not parity_enabled or choices == c_base:
+    def _check_parity_mem(
+        model: ModelProto,
+        choices: Mapping[str, int],
+        site_overrides: Mapping[str, int] | None = None,
+    ) -> bool:
+        if not parity_enabled or (choices == c_base and not site_overrides):
             return True
         cand_outputs = _run_ort_outputs(model, input_feed, providers=oracle_providers)
         if cand_outputs is None:
@@ -1241,42 +1565,51 @@ def resolve_whole_graph(
             min_cosine=min_cosine,
         )
 
-    def _passes_parity(model: ModelProto, choices: Mapping[str, int]) -> bool:
+    def _passes_parity(
+        model: ModelProto,
+        choices: Mapping[str, int],
+        site_overrides: Mapping[str, int] | None = None,
+    ) -> bool:
         nonlocal rejected_for_parity
-        ok = _check_parity_mem(model, choices)
+        ok = _check_parity_mem(model, choices, site_overrides)
         if not ok:
             rejected_for_parity += 1
         return ok
 
-    def _probe_parity_mem(choices: dict[str, int]) -> bool:
-        return _check_parity_mem(_materialize(choices), choices)
+    def _probe_parity_mem(choices: dict[str, int], site_overrides: dict[str, int]) -> bool:
+        return _check_parity_mem(_materialize(choices, site_overrides), choices, site_overrides)
 
     def _evaluate(
-        choices: Mapping[str, int], *, enable_profiling: bool = False
+        choices: Mapping[str, int],
+        *,
+        site_overrides: Mapping[str, int] | None = None,
+        enable_profiling: bool = False,
     ) -> tuple[ModelProto | None, LatencyStats] | None:
         nonlocal evaluations_used
-        key = tuple((gid, choices[gid]) for gid in group_ids)
+        clean_overrides = _canonical_site_overrides(choices, site_overrides, site_to_group)
+        key = _config_key(group_ids, choices, clean_overrides)
         if key in eval_cache:
             return None, eval_cache[key]
         if evaluations_used >= max_evaluations:
             return None
-        model = _materialize(choices)
+        model = _materialize(choices, clean_overrides)
         stats = oracle.benchmark(model, input_feed, enable_profiling=enable_profiling)
         evaluations_used += 1
         eval_cache[key] = stats
         return model, stats
 
     def _try_bisect_fast_seed(seed: Mapping[str, int]) -> None:
-        nonlocal best_choices, best_model, best_stats, bisect_probes_used
+        nonlocal best_choices, best_site_overrides, best_model, best_stats, bisect_probes_used
         if not parity_enabled or base_ref_outputs is None:
             return
         remaining = max_parity_bisect_probes - bisect_probes_used
         if remaining <= 0:
             return
-        cand, used = _find_parity_safe_fast_seed(
+        cand, cand_overrides, used = _find_parity_safe_fast_seed_with_site_overrides(
             seed,
             c_base,
             group_ids,
+            sites_by_group,
             _probe_parity_mem,
             max_probes=remaining,
             probe_cache=bisect_probe_cache,
@@ -1284,17 +1617,21 @@ def resolve_whole_graph(
         bisect_probes_used += used
         if cand is None:
             return
-        cand_key = tuple((gid, cand[gid]) for gid in group_ids)
+        clean_overrides = _canonical_site_overrides(cand, cand_overrides, site_to_group)
+        cand_key = _config_key(group_ids, cand, clean_overrides)
         if cand_key in eval_cache:
             return
-        safe_eval = _evaluate(cand)
+        safe_eval = _evaluate(cand, site_overrides=clean_overrides)
         if safe_eval is None:
             return
         safe_model, safe_stats = safe_eval
         if _is_strictly_faster(safe_stats, best_stats, alpha):
-            safe_model_mat = safe_model if safe_model is not None else _materialize(cand)
-            if _passes_parity(safe_model_mat, cand):
+            safe_model_mat = (
+                safe_model if safe_model is not None else _materialize(cand, clean_overrides)
+            )
+            if _passes_parity(safe_model_mat, cand, clean_overrides):
                 best_choices = dict(cand)
+                best_site_overrides = clean_overrides
                 best_model = safe_model_mat
                 best_stats = safe_stats
 
@@ -1306,6 +1643,7 @@ def resolve_whole_graph(
         base_ref_outputs = _run_ort_outputs(base_model, input_feed, providers=oracle_providers)
 
     fell_back_from_init = False
+    best_site_overrides: dict[str, int] = {}
     if c_init == c_base:
         best_choices = dict(c_base)
         best_model = base_model
@@ -1335,10 +1673,12 @@ def resolve_whole_graph(
             init_model_mat, c_init
         ):
             best_choices = dict(c_init)
+            best_site_overrides = {}
             best_model = init_model_mat
             best_stats = init_stats
         else:
             best_choices = dict(c_base)
+            best_site_overrides = {}
             best_model = base_model
             best_stats = baseline_stats
             fell_back_from_init = True
@@ -1349,11 +1689,13 @@ def resolve_whole_graph(
 
     # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
     # eliminate internal boundary Cast round-trips in a single step.
+    exclude_seeds_mem: list[Mapping[str, int]] = [c_base, c_init]
     c_uniform_top: dict[str, int] = {
         gid: max(allowed_sets[gid]) if allowed_sets is not None else num_candidates[gid] - 1
         for gid in group_ids
     }
     if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
+        exclude_seeds_mem.append(c_uniform_top)
         top_eval = _evaluate(c_uniform_top)
         if top_eval is not None:
             top_model, top_stats = top_eval
@@ -1361,6 +1703,7 @@ def resolve_whole_graph(
                 top_model_mat = top_model if top_model is not None else _materialize(c_uniform_top)
                 if _passes_parity(top_model_mat, c_uniform_top):
                     best_choices = dict(c_uniform_top)
+                    best_site_overrides = {}
                     best_model = top_model_mat
                     best_stats = top_stats
                 else:
@@ -1380,6 +1723,7 @@ def resolve_whole_graph(
         and any(v != 0 for v in c_uniform_base_prec.values())
         and c_uniform_base_prec not in (c_base, c_init, c_uniform_top)
     ):
+        exclude_seeds_mem.append(c_uniform_base_prec)
         bp_eval = _evaluate(c_uniform_base_prec)
         if bp_eval is not None:
             bp_model, bp_stats = bp_eval
@@ -1389,6 +1733,7 @@ def resolve_whole_graph(
                 )
                 if _passes_parity(bp_model_mat, c_uniform_base_prec):
                     best_choices = dict(c_uniform_base_prec)
+                    best_site_overrides = {}
                     best_model = bp_model_mat
                     best_stats = bp_stats
                 else:
@@ -1399,7 +1744,7 @@ def resolve_whole_graph(
         group_ids,
         num_candidates,
         extra_seeds,
-        (c_base, c_init, c_uniform_top, c_uniform_base_prec),
+        exclude_seeds_mem,
     ):
         seed_eval = _evaluate(norm_seed)
         if seed_eval is None:
@@ -1409,6 +1754,7 @@ def resolve_whole_graph(
             seed_model_mat = seed_model if seed_model is not None else _materialize(norm_seed)
             if _passes_parity(seed_model_mat, norm_seed):
                 best_choices = dict(norm_seed)
+                best_site_overrides = {}
                 best_model = seed_model_mat
                 best_stats = seed_stats
             else:
@@ -1456,15 +1802,27 @@ def resolve_whole_graph(
                     continue
                 trial = dict(best_choices)
                 trial[gid] = cand_idx
-                result = _evaluate(trial)
+                trial_overrides = {
+                    sid: val
+                    for sid, val in best_site_overrides.items()
+                    if site_to_group.get(sid) != gid
+                }
+                result = _evaluate(trial, site_overrides=trial_overrides)
                 if result is None:
                     budget_exhausted = True
                     break
                 trial_model, trial_stats = result
                 if _is_strictly_faster(trial_stats, best_stats, alpha):
-                    trial_model_mat = trial_model if trial_model is not None else _materialize(trial)
-                    if _passes_parity(trial_model_mat, trial):
+                    trial_model_mat = (
+                        trial_model
+                        if trial_model is not None
+                        else _materialize(trial, trial_overrides)
+                    )
+                    if _passes_parity(trial_model_mat, trial, trial_overrides):
                         best_choices = trial
+                        best_site_overrides = _canonical_site_overrides(
+                            trial, trial_overrides, site_to_group
+                        )
                         best_model = trial_model_mat
                         best_stats = trial_stats
                         current_idx = cand_idx
@@ -1488,17 +1846,27 @@ def resolve_whole_graph(
                     trial = dict(best_choices)
                     trial[group_a] = idx_a
                     trial[group_b] = idx_b
-                    result = _evaluate(trial)
+                    trial_overrides = {
+                        sid: val
+                        for sid, val in best_site_overrides.items()
+                        if site_to_group.get(sid) not in (group_a, group_b)
+                    }
+                    result = _evaluate(trial, site_overrides=trial_overrides)
                     if result is None:
                         budget_exhausted = True
                         break
                     trial_model, trial_stats = result
                     if _is_strictly_faster(trial_stats, best_stats, alpha):
                         trial_model_mat = (
-                            trial_model if trial_model is not None else _materialize(trial)
+                            trial_model
+                            if trial_model is not None
+                            else _materialize(trial, trial_overrides)
                         )
-                        if _passes_parity(trial_model_mat, trial):
+                        if _passes_parity(trial_model_mat, trial, trial_overrides):
                             best_choices = trial
+                            best_site_overrides = _canonical_site_overrides(
+                                trial, trial_overrides, site_to_group
+                            )
                             best_model = trial_model_mat
                             best_stats = trial_stats
                             cur_a = idx_a
@@ -1514,13 +1882,19 @@ def resolve_whole_graph(
 
     # 3. Hard monotonicity & parity floor: emit c_star only if L(c_star) <= L(c_base)
     # and the selected graph satisfies the active parity gate.
-    fell_back_to_baseline = fell_back_from_init and best_choices == c_base
-    if best_choices != c_base and (
+    best_site_overrides = _canonical_site_overrides(
+        best_choices, best_site_overrides, site_to_group
+    )
+    fell_back_to_baseline = (
+        fell_back_from_init and best_choices == c_base and not best_site_overrides
+    )
+    if (best_choices != c_base or best_site_overrides) and (
         _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
         or not _is_strictly_faster(best_stats, baseline_stats, alpha)
-        or not _passes_parity(best_model, best_choices)
+        or not _passes_parity(best_model, best_choices, best_site_overrides)
     ):
         best_choices = dict(c_base)
+        best_site_overrides = {}
         best_model = _materialize(c_base)
         best_stats = baseline_stats
         fell_back_to_baseline = True
@@ -1529,6 +1903,7 @@ def resolve_whole_graph(
 
     lockfile = PonnXLockfile(
         choices=dict(best_choices),
+        site_overrides=dict(best_site_overrides),
         measured_latency_ms=best_stats.p50_ms,
     )
     return Stage2ResolutionResult(
@@ -1541,4 +1916,5 @@ def resolve_whole_graph(
         lockfile=lockfile,
         rejected_for_parity=rejected_for_parity,
         bisect_probes_used=bisect_probes_used,
+        winning_site_overrides=dict(best_site_overrides),
     )
