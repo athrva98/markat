@@ -227,6 +227,11 @@ def measure_model_on_backend(
     fallback_to_cpu: bool = False,
 ) -> dict[str, Any]:
     """Export, resolve, and benchmark Baseline vs Legacy AOT vs Resolved."""
+    if fallback_to_cpu:
+        raise ValueError(
+            "Backend emulation / fallback_to_cpu=True is forbidden; "
+            "resolve .ponnx on its exact target Execution Provider."
+        )
     if preset_name not in ORACLE_PRESETS:
         raise ValueError(
             f"Unknown backend preset {preset_name!r}; expected one of {VALID_PRESETS}"

@@ -200,6 +200,21 @@ class _FakeTrtOracle:
         n = max(1, timed_iters)
         return compute_latency_stats([base for _ in range(n)])
 
+    def run_outputs(
+        self,
+        model_path_or_proto: Path | str | onnx.ModelProto,
+        input_feed: Any,
+    ) -> list[np.ndarray]:
+        import onnxruntime as ort
+
+        src = (
+            model_path_or_proto.SerializeToString()
+            if isinstance(model_path_or_proto, onnx.ModelProto)
+            else str(model_path_or_proto)
+        )
+        sess = ort.InferenceSession(src, providers=["CPUExecutionProvider"])
+        return [np.asarray(o) for o in sess.run(None, dict(input_feed))]
+
 
 def test_is_trt_backend_and_provider_options(tmp_path: Path) -> None:
     for alias in ("trt", "tensorrt", "gpu_trt", "TensorrtExecutionProvider"):

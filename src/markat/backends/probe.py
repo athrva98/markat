@@ -175,6 +175,43 @@ def _probe_int8_static_qdq(
     return _run_probe(_make_probe_model(graph), {"a": a}, ep_name, provider_options)
 
 
+def _probe_jax_tpu(ep_name: str) -> EpProbeResult:
+    """Probe real JAX TPU device capabilities without CPU emulation."""
+    try:
+        import jax
+        import jax.numpy as jnp
+    except ImportError:
+        return EpProbeResult(ep_name=ep_name, active=False)
+
+    try:
+        devices = jax.devices("tpu")
+    except RuntimeError:
+        return EpProbeResult(ep_name=ep_name, active=False)
+    if not devices:
+        return EpProbeResult(ep_name=ep_name, active=False)
+
+    dev = devices[0]
+
+    def _check_dtype(dtype: Any) -> bool:
+        try:
+            a = jax.device_put(jnp.ones((4, 4), dtype=dtype), device=dev)
+            b = jax.device_put(jnp.eye(4, dtype=dtype), device=dev)
+            out = jnp.matmul(a, b)
+            out.block_until_ready()
+            return bool(np.isfinite(np.asarray(out, dtype=np.float32)).all())
+        except (RuntimeError, ValueError, TypeError):
+            return False
+
+    return EpProbeResult(
+        ep_name=ep_name,
+        active=True,
+        supports_fp16=_check_dtype(jnp.float16),
+        supports_bf16=_check_dtype(jnp.bfloat16),
+        supports_int8_dynamic=False,
+        supports_int8_static_qdq=False,
+    )
+
+
 def probe_ep_capabilities(
     ep_name: str = "CPUExecutionProvider",
     *,
@@ -182,13 +219,24 @@ def probe_ep_capabilities(
     use_cache: bool = True,
 ) -> EpProbeResult:
     """Probe which candidate precision families execute cleanly on ``ep_name``."""
-    from onnx import TensorProto
-    import onnxruntime as ort
-
     opts_key = tuple(sorted((str(k), str(v)) for k, v in (provider_options or {}).items()))
     cache_key = (ep_name, opts_key)
     if use_cache and cache_key in _PROBE_CACHE:
         return _PROBE_CACHE[cache_key]
+
+    if ep_name in ("XlaExecutionProvider", "JaxXlaExecutionProvider"):
+        result = _probe_jax_tpu(ep_name)
+        if use_cache:
+            _PROBE_CACHE[cache_key] = result
+        return result
+
+    from onnx import TensorProto
+    import onnxruntime as ort
+
+    if ep_name == "OpenVINOExecutionProvider":
+        from markat.benchmark.oracle import _maybe_add_openvino_win_libs
+
+        _maybe_add_openvino_win_libs([ep_name])
 
     if ep_name not in ort.get_available_providers():
         result = EpProbeResult(ep_name=ep_name, active=False)

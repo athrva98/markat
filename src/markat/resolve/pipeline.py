@@ -493,6 +493,7 @@ def resolve_ponnx(
             "fell_back_to_baseline": stage2_result.fell_back_to_baseline,
             "rejected_for_parity": stage2_result.rejected_for_parity,
             "bisect_probes_used": stage2_result.bisect_probes_used,
+            "site_overrides_count": len(stage2_result.winning_site_overrides),
             "target_profile_name": active_profile.name if active_profile is not None else None,
             "legality_candidates_filtered": legality_filtered,
             "backend_seeds_generated": backend_seed_count,
@@ -510,6 +511,7 @@ def resolve_ponnx(
 
     lockfile = PonnXLockfile(
         choices=stage2_result.winning_choices,
+        site_overrides=stage2_result.winning_site_overrides,
         hardware_fingerprint=hw_fp.fingerprint_id(),
         measured_latency_ms=stage2_result.winning_stats.p50_ms,
         metadata=lock_metadata,

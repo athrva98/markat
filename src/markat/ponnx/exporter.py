@@ -4667,7 +4667,7 @@ def export_ponnx(
     recipe_table: dict[str, WeightRecipe] = {}
     modules = dict(gm.named_modules())
 
-    _portable_precisions: tuple[str, ...] = ("fp16", "int8_dynamic", "int8_static_qdq")
+    _portable_precisions: tuple[str, ...] = ("fp16", "bf16", "int8_dynamic", "int8_static_qdq")
     _precision_dialects: dict[str, str] = {
         "fp16": "fp16",
         "bf16": "bf16",

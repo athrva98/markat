@@ -94,10 +94,8 @@ def test_run_ort_outputs_falls_back_to_cpu_when_custom_provider_fails(monkeypatc
     monkeypatch.setattr(ort, "InferenceSession", _flaky_session)
     x = np.array([3.0, 4.0], dtype=np.float32)
     out = _run_ort_outputs(model, {"x": x}, providers=["FakeBrokenExecutionProvider"])
-    assert out is not None
-    assert len(out) == 1
-    assert np.allclose(out[0], x)
-    assert seen_providers == [["FakeBrokenExecutionProvider"], ["CPUExecutionProvider"]]
+    assert out is None
+    assert seen_providers == [["FakeBrokenExecutionProvider"]]
 
 
 def test_resolve_whole_graph_fails_closed_when_candidate_unverifiable(monkeypatch) -> None:

@@ -56,14 +56,36 @@ class Stage2ResolutionResult:
     winning_site_overrides: dict[str, int] = field(default_factory=dict)
 
 
+def _unwrap_inner_oracle(oracle: Any) -> Any:
+    """Unwrap caching wrappers (e.g. ``CachedRuntimeOracle``) to reach the live oracle."""
+    cur = oracle
+    for _ in range(4):
+        nxt = getattr(cur, "oracle", None)
+        if nxt is None:
+            nxt = getattr(cur, "_oracle", None)
+        if nxt is None:
+            break
+        cur = nxt
+    return cur
+
+
+def _provider_name(entry: Any) -> str:
+    if isinstance(entry, (tuple, list)) and entry:
+        return str(entry[0])
+    return str(entry)
+
+
 def _run_ort_outputs(
     model: ModelProto | Path | str,
     input_feed: Any,
-    providers: Sequence[str] | None = None,
+    providers: Sequence[Any] | None = None,
     *,
     external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
 ) -> list[np.ndarray] | None:
-    """Execute *model* once in ONNX Runtime and return outputs, or ``None`` if unusable."""
+    """Execute *model* once on the EXACT target ORT EP and return outputs, or ``None``.
+
+    Never falls back to ``CPUExecutionProvider`` for a non-CPU target EP.
+    """
     if not isinstance(input_feed, Mapping) or not input_feed:
         return None
     eps = (
@@ -71,32 +93,37 @@ def _run_ort_outputs(
         if providers and not isinstance(providers, str)
         else ["CPUExecutionProvider"]
     )
-    attempts: list[list[str]] = [eps]
-    if eps != ["CPUExecutionProvider"]:
-        attempts.append(["CPUExecutionProvider"])
+    primary_ep = _provider_name(eps[0])
+    strict_eps = [eps[0]] if primary_ep != "CPUExecutionProvider" else eps
+    if primary_ep == "OpenVINOExecutionProvider":
+        from markat.benchmark.oracle import _maybe_add_openvino_win_libs
+
+        _maybe_add_openvino_win_libs([primary_ep])
     try:
         import onnxruntime as ort
     except Exception:
         return None
 
+    def _exec_session(source: str | bytes) -> list[np.ndarray] | None:
+        try:
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess = ort.InferenceSession(source, sess_options=so, providers=strict_eps)
+            if primary_ep not in sess.get_providers():
+                return None
+            feed = {
+                vi.name: np.asarray(input_feed[vi.name])
+                for vi in sess.get_inputs()
+                if vi.name in input_feed
+            }
+            if len(feed) != len(sess.get_inputs()):
+                return None
+            return [np.asarray(out) for out in sess.run(None, feed)]
+        except Exception:
+            return None
+
     if isinstance(model, (Path, str)):
-        model_path_str = str(model)
-        for attempt_eps in attempts:
-            try:
-                so = ort.SessionOptions()
-                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                sess = ort.InferenceSession(model_path_str, sess_options=so, providers=attempt_eps)
-                feed = {
-                    vi.name: np.asarray(input_feed[vi.name])
-                    for vi in sess.get_inputs()
-                    if vi.name in input_feed
-                }
-                if len(feed) != len(sess.get_inputs()):
-                    return None
-                return [np.asarray(out) for out in sess.run(None, feed)]
-            except Exception:
-                continue
-        return None
+        return _exec_session(str(model))
 
     use_external = estimate_proto_bytes(model) >= external_data_threshold_bytes
     if use_external:
@@ -115,43 +142,40 @@ def _run_ort_outputs(
                 )
             except Exception:
                 return None
-            for attempt_eps in attempts:
-                try:
-                    so = ort.SessionOptions()
-                    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                    sess = ort.InferenceSession(str(tmp_onnx), sess_options=so, providers=attempt_eps)
-                    feed = {
-                        vi.name: np.asarray(input_feed[vi.name])
-                        for vi in sess.get_inputs()
-                        if vi.name in input_feed
-                    }
-                    if len(feed) != len(sess.get_inputs()):
-                        return None
-                    return [np.asarray(out) for out in sess.run(None, feed)]
-                except Exception:
-                    continue
-        return None
+            return _exec_session(str(tmp_onnx))
 
     try:
         model_bytes = model.SerializeToString()
     except Exception:
         return None
-    for attempt_eps in attempts:
+    return _exec_session(model_bytes)
+
+
+def _run_parity_outputs(
+    model: ModelProto | Path | str,
+    input_feed: Any,
+    providers: Sequence[Any] | None = None,
+    *,
+    external_data_threshold_bytes: int | None = None,
+    oracle: Any | None = None,
+) -> list[np.ndarray] | None:
+    """Dispatch parity execution to native ``oracle.run_outputs`` when available, else strict ORT."""
+    inner = _unwrap_inner_oracle(oracle) if oracle is not None else None
+    run_outputs_fn = getattr(inner, "run_outputs", None) if inner is not None else None
+    if callable(run_outputs_fn):
         try:
-            so = ort.SessionOptions()
-            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            sess = ort.InferenceSession(model_bytes, sess_options=so, providers=attempt_eps)
-            feed = {
-                vi.name: np.asarray(input_feed[vi.name])
-                for vi in sess.get_inputs()
-                if vi.name in input_feed
-            }
-            if len(feed) != len(sess.get_inputs()):
-                return None
-            return [np.asarray(out) for out in sess.run(None, feed)]
+            outputs = run_outputs_fn(model, input_feed)
         except Exception:
-            continue
-    return None
+            return None
+        return [np.asarray(out) for out in outputs]
+    if external_data_threshold_bytes is not None:
+        return _run_ort_outputs(
+            model,
+            input_feed,
+            providers=providers,
+            external_data_threshold_bytes=external_data_threshold_bytes,
+        )
+    return _run_ort_outputs(model, input_feed, providers=providers)
 
 
 def _outputs_pass_parity_gate(
@@ -978,11 +1002,12 @@ def _resolve_whole_graph_disk_backed(
     ) -> bool:
         if not parity_enabled or (choices == c_base and not site_overrides):
             return True
-        cand_outputs = _run_ort_outputs(
+        cand_outputs = _run_parity_outputs(
             cand_path,
             input_feed,
             providers=oracle_providers,
             external_data_threshold_bytes=external_data_threshold_bytes,
+            oracle=oracle,
         )
         if cand_outputs is None:
             return False
@@ -1102,11 +1127,12 @@ def _resolve_whole_graph_disk_backed(
     assert base_path is not None
     try:
         if parity_enabled:
-            base_ref_outputs = _run_ort_outputs(
+            base_ref_outputs = _run_parity_outputs(
                 base_path,
                 input_feed,
                 providers=oracle_providers,
                 external_data_threshold_bytes=external_data_threshold_bytes,
+                oracle=oracle,
             )
     finally:
         workspace.remove_file(base_path)
@@ -1544,7 +1570,9 @@ def resolve_whole_graph(
     ) -> bool:
         if not parity_enabled or (choices == c_base and not site_overrides):
             return True
-        cand_outputs = _run_ort_outputs(model, input_feed, providers=oracle_providers)
+        cand_outputs = _run_parity_outputs(
+            model, input_feed, providers=oracle_providers, oracle=oracle
+        )
         if cand_outputs is None:
             return False
         if base_ref_outputs is None:
@@ -1640,7 +1668,9 @@ def resolve_whole_graph(
     base_model, baseline_stats = base_eval
     assert base_model is not None
     if parity_enabled:
-        base_ref_outputs = _run_ort_outputs(base_model, input_feed, providers=oracle_providers)
+        base_ref_outputs = _run_parity_outputs(
+            base_model, input_feed, providers=oracle_providers, oracle=oracle
+        )
 
     fell_back_from_init = False
     best_site_overrides: dict[str, int] = {}

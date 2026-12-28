@@ -1578,6 +1578,31 @@ class JaxXlaOracle:
         jax_fn, model_params = call_onnx_model(lowered_proto, jax_args)
         return lambda *args: jax_fn(model_params, list(args))
 
+    def run_outputs(
+        self,
+        model_path_or_proto: Path | str | onnx.ModelProto,
+        input_feed: Any,
+    ) -> list[np.ndarray]:
+        """Execute *model_path_or_proto* once on the target JAX device and return outputs."""
+        jax_mod = self._load_jax()
+        conv_name, conv_mod = self._load_converter()
+        if isinstance(model_path_or_proto, onnx.ModelProto):
+            model_proto = model_path_or_proto
+        else:
+            path = Path(model_path_or_proto)
+            if not path.exists():
+                raise FileNotFoundError(f"ONNX artifact not found: {path}")
+            model_proto = onnx.load(str(path))
+        device = self._select_device(jax_mod)
+        jax_args = self._prepare_inputs(model_proto, input_feed, jax_mod, device)
+        forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
+        jitted_fn = jax_mod.jit(forward_fn)
+        out = jitted_fn(*jax_args)
+        _block_until_ready(out, jax_mod)
+        if isinstance(out, (tuple, list)):
+            return [np.asarray(item) for item in out]
+        return [np.asarray(out)]
+
     def benchmark(
         self,
         model_path_or_proto: Path | str | onnx.ModelProto,
