@@ -391,7 +391,7 @@ def test_evaluate_egraph_selection_and_error_paths() -> None:
     )
     assert w1_dup == w1_cid
 
-    # Fallback path in EGraphEngine.class_error_bound when native lacks method
+    # Fail closed in EGraphEngine.class_error_bound when native lacks method
     class _LegacyGraph:
         def find(self, cid: int) -> int:
             return eg.find(cid)
@@ -399,7 +399,8 @@ def test_evaluate_egraph_selection_and_error_paths() -> None:
     orig_graph = eg._graph
     try:
         eg._graph = _LegacyGraph()
-        assert eg.class_error_bound(w1_cid) == pytest.approx(0.0)
+        with pytest.raises(RuntimeError, match="class_error_bound"):
+            eg.class_error_bound(w1_cid)
     finally:
         eg._graph = orig_graph
 

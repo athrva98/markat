@@ -56,9 +56,9 @@ WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
 _MIN_RECIPE_INPUTS: dict[str, int] = {
     "w_ref": 1,
     "w_cat": 1,
-    "w_scale": 1,
-    "w_bias_shift": 1,
-    "w_fold_bn": 2,
+    "w_scale": 2,
+    "w_bias_shift": 2,
+    "w_fold_bn": 3,
     "w_svd_u": 1,
     "w_svd_v": 1,
     "w_block_diag": 1,
@@ -78,6 +78,9 @@ _MIN_RECIPE_INPUTS: dict[str, int] = {
 
 _EXACT_RECIPE_INPUTS: dict[str, int] = {
     "w_ref": 1,
+    "w_scale": 2,
+    "w_bias_shift": 2,
+    "w_fold_bn": 3,
     "w_reshape": 1,
     "w_transpose": 1,
     "w_matmul": 2,
@@ -197,10 +200,10 @@ def _validate_recipe_fields(op: str, inputs: tuple[str, ...], params: dict[str, 
     elif op == "w_cat" and "axis" in params:
         if not _is_strict_int(params["axis"]):
             raise ValueError("w_cat params['axis'] must be an integer")
-    elif op in ("w_svd_u", "w_svd_v") and "rank" in params:
-        rank = params["rank"]
+    elif op in ("w_svd_u", "w_svd_v"):
+        rank = params.get("rank")
         if not _is_strict_int(rank) or rank <= 0:
-            raise ValueError(f"{op} params['rank'] must be a positive integer")
+            raise ValueError(f"{op} requires params['rank'] as a positive integer")
     elif op in ("w_quant_int8", "w_quant_int8_scale"):
         if "axis" in params and not _is_strict_int(params["axis"]):
             raise ValueError(f"{op} params['axis'] must be an integer")

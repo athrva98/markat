@@ -643,7 +643,13 @@ def test_smoothquant_improves_sqnr_on_outlier_linear_dynamic_and_static_qdq() ->
             from markat.ponnx.materializer import _evaluate_recipe_entry
             from markat.ponnx.schema import WeightRecipeTable
 
-            ev = WeightRecipeEvaluator(base_weights)
+            ev_weights = dict(base_weights)
+            for init in g.initializer:
+                if init.name:
+                    ev_weights[init.name] = torch.from_numpy(
+                        np.array(numpy_helper.to_array(init), copy=True)
+                    )
+            ev = WeightRecipeEvaluator(ev_weights)
             memo: dict[str, torch.Tensor] = {}
             ids: dict[str, int] = {}
             tbl = WeightRecipeTable(recipes=recipes)

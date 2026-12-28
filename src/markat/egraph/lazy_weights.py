@@ -18,7 +18,9 @@ module provides:
 
 from __future__ import annotations
 
+import hashlib
 import math
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -238,11 +240,12 @@ def _propagate_w_fold_bn(
     if len(w_meta.shape) == 0:
         _set_conflict(out, "shape conflict: w_fold_bn weight must be at least 1D")
         return
-    channel_axis = (
+    raw_axis = (
         int(node.attrs[1])
         if len(node.attrs) > 1 and _is_concrete_int(node.attrs[1])
         else 0
     )
+    channel_axis = raw_axis + len(w_meta.shape) if raw_axis < 0 else raw_axis
     if channel_axis < 0 or channel_axis >= len(w_meta.shape):
         _set_conflict(out, "shape conflict: w_fold_bn channel_axis out of range")
         return
@@ -470,11 +473,16 @@ class WeightRecipeEvaluator:
     def __init__(self, base_weights: Mapping[str, torch.Tensor]) -> None:
         self._base_weights = dict(base_weights)
         self._cache: dict[tuple[Any, ...], torch.Tensor] = {}
-        self._svd_cache: dict[tuple[int, int, tuple[int, ...], int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._egraph_refs: dict[int, weakref.ReferenceType[Any]] = {}
+        self._svd_cache: dict[
+            tuple[int, tuple[int, ...], str, bytes, int],
+            tuple[torch.Tensor, torch.Tensor],
+        ] = {}
 
     def clear_cache(self) -> None:
         """Clear memoized materialized tensors."""
         self._cache.clear()
+        self._egraph_refs.clear()
         self._svd_cache.clear()
 
     def _svd_factors(
@@ -486,7 +494,10 @@ class WeightRecipeEvaluator:
             raise ValueError(
                 f"w_svd rank {rank} out of bounds for shape {tuple(weight.shape)}"
             )
-        cache_key = (key_id, id(weight), tuple(weight.shape), rank)
+        digest = hashlib.sha256(
+            weight.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+        ).digest()
+        cache_key = (key_id, tuple(weight.shape), str(weight.dtype), digest, rank)
         cached = self._svd_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -553,11 +564,16 @@ class WeightRecipeEvaluator:
             gamma = eval_child(node.args[1]).to(dtype=torch.float32, device=w.device)
             var = eval_child(node.args[2]).to(dtype=torch.float32, device=w.device)
             eps = float(node.attrs[0]) if node.attrs else 1e-5
-            channel_axis = (
+            raw_axis = (
                 int(node.attrs[1])
                 if len(node.attrs) > 1 and _is_concrete_int(node.attrs[1])
                 else 0
             )
+            channel_axis = raw_axis + w.ndim if raw_axis < 0 else raw_axis
+            if channel_axis < 0 or channel_axis >= w.ndim:
+                raise ValueError(
+                    f"w_fold_bn channel_axis {raw_axis} out of range for {w.ndim}D weight"
+                )
             scale = gamma * torch.rsqrt(var + eps)
             if scale.ndim == 1 and w.ndim > 1:
                 shape = [1] * w.ndim
@@ -667,16 +683,42 @@ class WeightRecipeEvaluator:
         symbolic weight (or ``scalar``) node in each class is used.
         """
         root = egraph.find(cid)
-        cache_key = ("eg", id(egraph), root)
-        if cache_key in self._cache:
+        sel_key: tuple[Any, ...] | None = (
+            tuple(
+                sorted(
+                    (int(k), v.op, tuple(v.args), tuple(v.attrs))
+                    for k, v in selection.items()
+                )
+            )
+            if selection is not None
+            else None
+        )
+        eg_id = id(egraph)
+        try:
+            ref = self._egraph_refs.get(eg_id)
+            if ref is None or ref() is not egraph:
+                # Evict stale entries if id(egraph) was reused after GC.
+                stale_keys = [k for k in self._cache if len(k) >= 2 and k[0] == "eg" and k[1] == eg_id]
+                for sk in stale_keys:
+                    del self._cache[sk]
+                self._egraph_refs[eg_id] = weakref.ref(egraph)
+            use_persistent_cache = True
+        except TypeError:
+            use_persistent_cache = False
+
+        local_memo: dict[int, torch.Tensor] = {}
+        cache_key = ("eg", eg_id, sel_key, root)
+        if use_persistent_cache and cache_key in self._cache:
             return self._cache[cache_key]
 
         visiting: set[int] = set()
 
         def _eval(class_id: int) -> torch.Tensor:
             c_root = egraph.find(class_id)
-            c_key = ("eg", id(egraph), c_root)
-            if c_key in self._cache:
+            if c_root in local_memo:
+                return local_memo[c_root]
+            c_key = ("eg", eg_id, sel_key, c_root)
+            if use_persistent_cache and c_key in self._cache:
                 return self._cache[c_key]
             if c_root in visiting:
                 raise ValueError(f"Cycle detected while evaluating weight class {c_root}")
@@ -699,7 +741,9 @@ class WeightRecipeEvaluator:
                             f"E-class {c_root} contains no symbolic weight recipe node"
                         )
                 tensor = self.evaluate_node(chosen, _eval)
-                self._cache[c_key] = tensor
+                local_memo[c_root] = tensor
+                if use_persistent_cache:
+                    self._cache[c_key] = tensor
                 return tensor
             finally:
                 visiting.remove(c_root)

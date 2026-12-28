@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+import uuid
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,9 +25,21 @@ from markat.egraph.core import ENode
 from markat.egraph.lazy_weights import WeightRecipeEvaluator
 from markat.ponnx.external_data import (
     ExternalWeightStore,
+    collect_external_locations,
     model_has_external_tensors,
     tensor_proto_to_torch,
     write_model_external_streaming,
+)
+from markat.ponnx.schema import (
+    CHOICE_SITE_OP,
+    PONNX_DOMAIN,
+    PONNX_VERSION,
+    PONNX_VERSION_PROP,
+    WEIGHT_RECIPES_PROP,
+    WeightRecipe,
+    WeightRecipeTable,
+    read_weight_recipes,
+    validate_ponnx,
 )
 
 #: Threshold (bytes) above which materialized protobufs spill to external data.
@@ -69,17 +83,6 @@ def estimate_proto_bytes(model: ModelProto) -> int:
         return total
 
     return _graph_bytes(model.graph)
-from markat.ponnx.schema import (
-    CHOICE_SITE_OP,
-    PONNX_DOMAIN,
-    PONNX_VERSION,
-    PONNX_VERSION_PROP,
-    WEIGHT_RECIPES_PROP,
-    WeightRecipe,
-    WeightRecipeTable,
-    read_weight_recipes,
-    validate_ponnx,
-)
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -339,35 +342,42 @@ def _resolve_graph_choices(
                 )
 
             resolved_sites[site_id] = choice_idx
-            resolved_groups[group_id] = choice_idx
+            if site_id not in lock.site_overrides:
+                resolved_groups[group_id] = choice_idx
+            elif group_id in lock.choices:
+                resolved_groups.setdefault(group_id, lock.choices[group_id])
 
             cand = GraphProto()
             cand.CopyFrom(candidates[choice_idx])
             _resolve_graph_choices(cand, lock, resolved_sites, resolved_groups)
 
-            rename_map: dict[str, str] = {}
+            input_rename_map: dict[str, str] = {}
+            output_rename_map: dict[str, str] = {}
             for g_in, ext_in in zip(cand.input, node.input):
                 if g_in.name:
-                    rename_map[g_in.name] = ext_in
+                    input_rename_map[g_in.name] = ext_in
             for g_out, ext_out in zip(cand.output, node.output):
                 if g_out.name:
-                    rename_map[g_out.name] = ext_out
+                    output_rename_map[g_out.name] = ext_out
 
             for init in cand.initializer:
                 new_init = TensorProto()
                 new_init.CopyFrom(init)
                 target_init_name = _allocate_unique_name(f"{site_id}__{init.name}", used_tensors)
-                rename_map[init.name] = target_init_name
+                input_rename_map[init.name] = target_init_name
                 new_init.name = target_init_name
                 graph.initializer.append(new_init)
 
             cand_output_names = {vi.name for vi in cand.output if vi.name}
             for inner_node in cand.node:
                 for out in inner_node.output:
-                    if out and out not in cand_output_names and out not in rename_map:
-                        rename_map[out] = _allocate_unique_name(f"{site_id}__{out}", used_tensors)
+                    if out and out not in cand_output_names and out not in output_rename_map:
+                        unique_out = _allocate_unique_name(f"{site_id}__{out}", used_tensors)
+                        input_rename_map[out] = unique_out
+                        output_rename_map[out] = unique_out
 
             produced_outputs: set[str] = set()
+            produced_local_names: set[str] = set()
             for idx, inner_node in enumerate(cand.node):
                 cloned = NodeProto()
                 cloned.CopyFrom(inner_node)
@@ -375,20 +385,30 @@ def _resolve_graph_choices(
                     f"{site_id}__{inner_node.name or f'node_{idx}'}", used_nodes
                 )
                 for i, inp in enumerate(cloned.input):
-                    if inp and inp in rename_map:
-                        cloned.input[i] = rename_map[inp]
+                    if not inp:
+                        continue
+                    if inp in produced_local_names and inp in output_rename_map:
+                        cloned.input[i] = output_rename_map[inp]
+                    elif inp in input_rename_map:
+                        cloned.input[i] = input_rename_map[inp]
+                effective_sub_map = {
+                    **input_rename_map,
+                    **{k: v for k, v in output_rename_map.items() if k in produced_local_names},
+                }
                 for i, out in enumerate(cloned.output):
-                    if out and out in rename_map:
-                        cloned.output[i] = rename_map[out]
+                    if out:
+                        produced_local_names.add(out)
+                        if out in output_rename_map:
+                            cloned.output[i] = output_rename_map[out]
                 for out in cloned.output:
                     if out:
                         produced_outputs.add(out)
                 for attr in cloned.attribute:
                     if attr.type == AttributeProto.GRAPH:
-                        _apply_tensor_rename_to_subgraph(attr.g, rename_map)
+                        _apply_tensor_rename_to_subgraph(attr.g, effective_sub_map)
                     elif attr.type == AttributeProto.GRAPHS:
                         for sub_g in attr.graphs:
-                            _apply_tensor_rename_to_subgraph(sub_g, rename_map)
+                            _apply_tensor_rename_to_subgraph(sub_g, effective_sub_map)
                 new_nodes.append(cloned)
 
             for g_in, ext_in in zip(cand.input, node.input):
@@ -461,90 +481,104 @@ def _evaluate_recipe_entry(
     evaluator: WeightRecipeEvaluator,
     memo: dict[str, torch.Tensor],
     name_to_id: dict[str, int],
+    *,
+    visiting: set[str] | None = None,
 ) -> torch.Tensor:
     if target_name in memo:
         return memo[target_name]
 
-    recipe: WeightRecipe = table.recipes[target_name]
+    active = visiting if visiting is not None else set()
+    if target_name in active:
+        raise ValueError(f"Cyclic weight recipe dependency detected for {target_name!r}")
+    active.add(target_name)
+    try:
+        recipe: WeightRecipe = table.recipes[target_name]
 
-    def _resolve_input(inp_name: str) -> torch.Tensor:
-        if inp_name in memo:
-            return memo[inp_name]
-        if inp_name in table.recipes:
-            return _evaluate_recipe_entry(inp_name, table, evaluator, memo, name_to_id)
-        return evaluator.evaluate_node(
-            ENode(op="w_ref", args=(), attrs=(inp_name,)),
-            lambda _: torch.empty(0),
-        )
-
-    def _get_id(name: str) -> int:
-        if name not in name_to_id:
-            name_to_id[name] = len(name_to_id) + 1
-        return name_to_id[name]
-
-    op = recipe.op
-    params = recipe.params
-
-    if op == "w_ref":
-        result = _resolve_input(recipe.inputs[0])
-    elif op == "w_cast_fp16":
-        result = _resolve_input(recipe.inputs[0]).to(torch.float16)
-    elif op == "w_cast_bf16":
-        result = _resolve_input(recipe.inputs[0]).to(torch.bfloat16)
-    elif op == "w_neg":
-        result = -_resolve_input(recipe.inputs[0])
-    elif op == "w_matmul":
-        a = _resolve_input(recipe.inputs[0])
-        b = _resolve_input(recipe.inputs[1])
-        result = torch.matmul(a, b.to(dtype=a.dtype, device=a.device))
-    elif op in ("w_add", "w_sub", "w_mul", "w_div"):
-        a = _resolve_input(recipe.inputs[0])
-        b = _resolve_input(recipe.inputs[1])
-        if op == "w_add":
-            result = a + b
-        elif op == "w_sub":
-            result = a - b
-        elif op == "w_mul":
-            result = a * b
-        else:
-            result = a / b
-    else:
-        child_tensors = [_resolve_input(inp) for inp in recipe.inputs]
-        if op == "w_scale" and "axis" in params and len(child_tensors) == 2:
-            w, s = child_tensors
-            if s.ndim == 1 and w.ndim > 1:
-                axis = int(params["axis"])
-                axis = axis + w.ndim if axis < 0 else axis
-                view_shape = [1] * w.ndim
-                view_shape[axis] = s.shape[0]
-                child_tensors[1] = s.reshape(view_shape)
-
-        child_ids = tuple(_get_id(inp) for inp in recipe.inputs)
-        if op == "w_cat":
-            attrs: tuple[Any, ...] = (int(params.get("axis", 0)),)
-        elif op == "w_fold_bn":
-            attrs = (float(params.get("eps", 1e-5)),)
-        elif op in ("w_svd_u", "w_svd_v"):
-            attrs = (int(params["rank"]),)
-        elif op == "w_reshape":
-            attrs = (tuple(int(d) for d in params["shape"]),)
-        elif op == "w_transpose":
-            perm = params.get("perm")
-            attrs = (tuple(int(d) for d in perm),) if perm is not None else ()
-        elif op in ("w_quant_int8", "w_quant_int8_scale"):
-            attrs = (
-                int(params.get("axis", 0)),
-                bool(params.get("qdq_safe", True)),
+        def _resolve_input(inp_name: str) -> torch.Tensor:
+            if inp_name in memo:
+                return memo[inp_name]
+            if inp_name in table.recipes:
+                return _evaluate_recipe_entry(
+                    inp_name, table, evaluator, memo, name_to_id, visiting=active
+                )
+            return evaluator.evaluate_node(
+                ENode(op="w_ref", args=(), attrs=(inp_name,)),
+                lambda _: torch.empty(0),
             )
+
+        def _get_id(name: str) -> int:
+            if name not in name_to_id:
+                name_to_id[name] = len(name_to_id) + 1
+            return name_to_id[name]
+
+        op = recipe.op
+        params = recipe.params
+
+        if op == "w_ref":
+            result = _resolve_input(recipe.inputs[0])
+        elif op == "w_cast_fp16":
+            result = _resolve_input(recipe.inputs[0]).to(torch.float16)
+        elif op == "w_cast_bf16":
+            result = _resolve_input(recipe.inputs[0]).to(torch.bfloat16)
+        elif op == "w_neg":
+            result = -_resolve_input(recipe.inputs[0])
+        elif op == "w_matmul":
+            a = _resolve_input(recipe.inputs[0])
+            b = _resolve_input(recipe.inputs[1])
+            result = torch.matmul(a, b.to(dtype=a.dtype, device=a.device))
+        elif op in ("w_add", "w_sub", "w_mul", "w_div"):
+            a = _resolve_input(recipe.inputs[0])
+            b = _resolve_input(recipe.inputs[1])
+            if op == "w_add":
+                result = a + b
+            elif op == "w_sub":
+                result = a - b
+            elif op == "w_mul":
+                result = a * b
+            else:
+                result = a / b
         else:
-            attrs = ()
+            child_tensors = [_resolve_input(inp) for inp in recipe.inputs]
+            if op == "w_scale" and "axis" in params and len(child_tensors) == 2:
+                w, s = child_tensors
+                if s.ndim == 1 and w.ndim > 1:
+                    axis = int(params["axis"])
+                    axis = axis + w.ndim if axis < 0 else axis
+                    view_shape = [1] * w.ndim
+                    view_shape[axis] = s.shape[0]
+                    child_tensors[1] = s.reshape(view_shape)
 
-        id_to_tensor = dict(zip(child_ids, child_tensors))
-        enode = ENode(op=op, args=child_ids, attrs=attrs)
-        result = evaluator.evaluate_node(enode, lambda cid: id_to_tensor[cid])
+            child_ids = tuple(_get_id(inp) for inp in recipe.inputs)
+            if op == "w_cat":
+                attrs: tuple[Any, ...] = (int(params.get("axis", 0)),)
+            elif op == "w_fold_bn":
+                attrs = (
+                    float(params.get("eps", 1e-5)),
+                    int(params.get("channel_axis", 0)),
+                )
+            elif op in ("w_svd_u", "w_svd_v"):
+                attrs = (int(params["rank"]),)
+            elif op == "w_reshape":
+                attrs = (tuple(int(d) for d in params["shape"]),)
+            elif op == "w_transpose":
+                perm = params.get("perm")
+                attrs = (tuple(int(d) for d in perm),) if perm is not None else ()
+            elif op in ("w_quant_int8", "w_quant_int8_scale"):
+                attrs = (
+                    int(params.get("axis", 0)),
+                    bool(params.get("qdq_safe", True)),
+                )
+            else:
+                attrs = ()
 
-    memo[target_name] = result
-    return result
+            id_to_tensor = dict(zip(child_ids, child_tensors))
+            enode = ENode(op=op, args=child_ids, attrs=attrs)
+            result = evaluator.evaluate_node(enode, lambda cid: id_to_tensor[cid])
+
+        memo[target_name] = result
+        return result
+    finally:
+        active.remove(target_name)
 
 
 def _materialize_winning_recipes(
@@ -635,24 +669,7 @@ def _prune_dead_initializers(graph: GraphProto, referenced: set[str]) -> tuple[s
     return tuple(sorted(pruned))
 
 
-def _has_external_tensors(graph: GraphProto) -> bool:
-    if any(init.data_location == TensorProto.EXTERNAL for init in graph.initializer):
-        return True
-    for node in graph.node:
-        for attr in node.attribute:
-            if attr.type == AttributeProto.TENSOR and attr.t.data_location == TensorProto.EXTERNAL:
-                return True
-            if attr.type == AttributeProto.TENSORS and any(
-                t.data_location == TensorProto.EXTERNAL for t in attr.tensors
-            ):
-                return True
-            if attr.type == AttributeProto.GRAPH and _has_external_tensors(attr.g):
-                return True
-            if attr.type == AttributeProto.GRAPHS and any(
-                _has_external_tensors(sub_g) for sub_g in attr.graphs
-            ):
-                return True
-    return False
+_has_external_tensors = model_has_external_tensors
 
 
 def _shallow_copy_ponnx_without_nodes(ponnx: ModelProto) -> ModelProto:
@@ -767,6 +784,39 @@ _BOOL_OUT_OPS: frozenset[str] = frozenset(
 )
 
 
+def _fp32_tensor_overflows_fp16(
+    src_tensor: onnx.TensorProto,
+    *,
+    base_dir: Path | None = None,
+    weight_store: ExternalWeightStore | None = None,
+) -> bool:
+    """Return ``True`` if any finite element in *src_tensor* exceeds FP16 max."""
+    fp16_max = float(np.finfo(np.float16).max)
+    if src_tensor.data_location == TensorProto.EXTERNAL:
+        effective_base = base_dir
+        if (
+            weight_store is not None
+            and src_tensor.name
+            and weight_store.is_derived(src_tensor.name)
+            and weight_store.derived_path is not None
+        ):
+            effective_base = weight_store.derived_path.parent
+        elif effective_base is None and weight_store is not None:
+            effective_base = weight_store.base_dir
+        if effective_base is None:
+            return False
+        t = tensor_proto_to_torch(src_tensor, base_dir=effective_base)
+        if not t.is_floating_point():
+            return False
+        finite = t[torch.isfinite(t)]
+        return bool(finite.numel() > 0 and (finite.abs() > fp16_max).any().item())
+    arr = np.asarray(numpy_helper.to_array(src_tensor))
+    if not np.issubdtype(arr.dtype, np.floating):
+        return False
+    finite_arr = arr[np.isfinite(arr)]
+    return bool(finite_arr.size > 0 and np.any(np.abs(finite_arr) > fp16_max))
+
+
 def _make_cast_initializer(
     src_init: onnx.TensorProto,
     new_name: str,
@@ -779,9 +829,35 @@ def _make_cast_initializer(
     """Create a cast clone of a FLOAT initializer without mutating the source."""
     torch_dtype = torch.float16 if prec_tag == "fp16" else torch.bfloat16
     if src_init.data_location == TensorProto.EXTERNAL:
-        cast_t = tensor_proto_to_torch(src_init, base_dir=base_dir).to(torch_dtype)
+        effective_base = base_dir
+        if (
+            weight_store is not None
+            and src_init.name
+            and weight_store.is_derived(src_init.name)
+            and weight_store.derived_path is not None
+        ):
+            effective_base = weight_store.derived_path.parent
+        elif effective_base is None and weight_store is not None:
+            effective_base = weight_store.base_dir
+        cast_t = tensor_proto_to_torch(src_init, base_dir=effective_base)
+        if (
+            target_dtype == onnx.TensorProto.FLOAT16
+            and cast_t.is_floating_point()
+        ):
+            finite = cast_t[torch.isfinite(cast_t)]
+            if finite.numel() > 0 and bool((finite.abs() > float(np.finfo(np.float16).max)).any().item()):
+                raise ValueError(
+                    f"Cannot downcast FP32 tensor {src_init.name!r} to FP16 without finite-to-infinite overflow"
+                )
+        cast_t = cast_t.to(torch_dtype)
     else:
         arr = np.array(numpy_helper.to_array(src_init), copy=True)
+        if target_dtype == onnx.TensorProto.FLOAT16 and np.issubdtype(arr.dtype, np.floating):
+            finite_arr = arr[np.isfinite(arr)]
+            if finite_arr.size > 0 and bool(np.any(np.abs(finite_arr) > float(np.finfo(np.float16).max))):
+                raise ValueError(
+                    f"Cannot downcast FP32 tensor {src_init.name!r} to FP16 without finite-to-infinite overflow"
+                )
         cast_t = torch.from_numpy(arr).to(torch_dtype)
     if weight_store is not None:
         return weight_store.store_derived(new_name, cast_t)
@@ -968,15 +1044,38 @@ def _eliminate_redundant_cast_pairs(
             name = remap[name]
         return name
 
-    def _is_castable_fp32_source(inp_name: str, producer_by_out: dict[str, onnx.NodeProto]) -> bool:
+    def _is_castable_fp32_source(
+        inp_name: str,
+        producer_by_out: dict[str, onnx.NodeProto],
+        prec_tag: str | None = None,
+    ) -> bool:
         p = producer_by_out.get(inp_name)
         if p is None:
             src_init = init_by_name.get(inp_name)
-            return src_init is not None and src_init.data_type == onnx.TensorProto.FLOAT
-        if _fp32_constant_value(p) is not None:
+            if src_init is None or src_init.data_type != onnx.TensorProto.FLOAT:
+                return False
+            if prec_tag == "fp16" and _fp32_tensor_overflows_fp16(
+                src_init, base_dir=base_dir, weight_store=weight_store
+            ):
+                return False
             return True
-        is_cos_fp32, _ = _constant_of_shape_fp32_value(p)
-        return is_cos_fp32
+        const_val = _fp32_constant_value(p)
+        if const_val is not None:
+            if prec_tag == "fp16" and _fp32_tensor_overflows_fp16(
+                const_val, base_dir=base_dir, weight_store=weight_store
+            ):
+                return False
+            return True
+        is_cos_fp32, cos_val = _constant_of_shape_fp32_value(p)
+        if not is_cos_fp32:
+            return False
+        if (
+            prec_tag == "fp16"
+            and cos_val is not None
+            and _fp32_tensor_overflows_fp16(cos_val, base_dir=base_dir, weight_store=weight_store)
+        ):
+            return False
+        return True
 
     def _get_or_clone_fp32_source(
         inp_name: str,
@@ -989,7 +1088,7 @@ def _eliminate_redundant_cast_pairs(
         cached = cast_init_cache.get(cache_key)
         if cached is not None:
             return cached
-        cast_name = f"{inp_name}_cast_{prec_tag}"
+        cast_name = _allocate_unique_name(f"{inp_name}_cast_{prec_tag}", used_tensor_names)
         p = producer_by_out.get(inp_name)
         if p is None:
             new_init = _make_cast_initializer(
@@ -1004,6 +1103,9 @@ def _eliminate_redundant_cast_pairs(
             init_by_name[cast_name] = new_init
         else:
             const_val = _fp32_constant_value(p)
+            clone_node_name = _allocate_unique_name(
+                f"{p.name or 'const'}_cast_{prec_tag}", used_node_names
+            )
             if const_val is not None:
                 cast_t = _make_cast_value_tensor(
                     const_val, prec_tag, expected_to, base_dir=base_dir, weight_store=weight_store
@@ -1012,7 +1114,7 @@ def _eliminate_redundant_cast_pairs(
                     "Constant",
                     [],
                     [cast_name],
-                    name=f"{p.name}_cast_{prec_tag}",
+                    name=clone_node_name,
                     value=cast_t,
                 )
             else:
@@ -1024,7 +1126,7 @@ def _eliminate_redundant_cast_pairs(
                     "ConstantOfShape",
                     list(p.input),
                     [cast_name],
-                    name=f"{p.name}_cast_{prec_tag}",
+                    name=clone_node_name,
                     value=cast_t,
                 )
             clone_after_node.setdefault(id(p), []).append(clone)
@@ -1070,9 +1172,11 @@ def _eliminate_redundant_cast_pairs(
 
     graph_outputs = {vi.name for vi in graph.output}
     total_removed = 0
+    used_tensor_names, used_node_names = _collect_graph_names(graph)
 
     init_by_name = {init.name: init for init in graph.initializer}
     cast_init_cache: dict[tuple[str, str], str] = {}
+    converged = False
     for _round in range(32):
         producer_by_out: dict[str, onnx.NodeProto] = {}
         consumers_by_tensor: dict[str, list[onnx.NodeProto]] = {}
@@ -1206,10 +1310,12 @@ def _eliminate_redundant_cast_pairs(
                     continue
                 prec_pair: tuple[str, int] | None = None
                 has_act = False
+                castable_inps: list[str] = []
                 ok = True
                 for di in data_idxs:
                     inp_name = node.input[di]
                     if _is_castable_fp32_source(inp_name, producer_by_out):
+                        castable_inps.append(inp_name)
                         continue
                     p = producer_by_out.get(inp_name)
                     if p is None or id(p) in drop_ids:
@@ -1225,6 +1331,11 @@ def _eliminate_redundant_cast_pairs(
                         ok = False
                         break
                     has_act = True
+                if ok and prec_pair is not None and any(
+                    not _is_castable_fp32_source(ci, producer_by_out, prec_pair[0])
+                    for ci in castable_inps
+                ):
+                    ok = False
                 if ok and prec_pair is not None and has_act:
                     avail_prec[nid] = prec_pair
                     avail_has_act.add(nid)
@@ -1287,7 +1398,7 @@ def _eliminate_redundant_cast_pairs(
                     continue
                 for di in _float_data_indices(node):
                     inp_name = node.input[di]
-                    if _is_castable_fp32_source(inp_name, producer_by_out):
+                    if _is_castable_fp32_source(inp_name, producer_by_out, prec_tag):
                         continue
                     p = producer_by_out.get(inp_name)
                     if p is None:
@@ -1324,7 +1435,7 @@ def _eliminate_redundant_cast_pairs(
                     p = producer_by_out.get(inp_name)
                     if p is not None and _prec_of_exit_cast(p) is not None:
                         node.input[di] = p.input[0]
-                    elif _is_castable_fp32_source(inp_name, producer_by_out):
+                    elif _is_castable_fp32_source(inp_name, producer_by_out, prec_tag):
                         node.input[di] = _get_or_clone_fp32_source(
                             inp_name,
                             prec_tag,
@@ -1422,6 +1533,7 @@ def _eliminate_redundant_cast_pairs(
                     break
 
         if not drop_ids and not rewired_any:
+            converged = True
             break
 
         new_nodes: list[onnx.NodeProto] = []
@@ -1439,7 +1551,13 @@ def _eliminate_redundant_cast_pairs(
         graph.node.extend(new_nodes)
         total_removed += len(drop_ids)
 
-    return (total_removed + 1) // 2
+    if not converged:
+        warnings.warn(
+            "_eliminate_redundant_cast_pairs reached the 32-round cap without converging",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return total_removed
 
 
 def materialize_onnx(
@@ -1508,7 +1626,7 @@ def materialize_onnx(
     if not validate_input:
         ponnx_version = _read_ponnx_version(model)
 
-    has_ext = _has_external_tensors(ext_check_graph)
+    has_ext = model_has_external_tensors(ext_check_graph)
     if has_ext:
         if resolved_dir is None:
             raise ValueError(
@@ -1533,6 +1651,13 @@ def materialize_onnx(
     referenced: set[str] = set()
     _collect_referenced_tensors(model.graph, referenced)
 
+    if keep_external_data and derived_weight_store is None:
+        active_table = recipe_table if recipe_table is not None else read_weight_recipes(model)
+        if active_table is not None and any(name in active_table.recipes for name in referenced):
+            raise ValueError(
+                "keep_external_data=True requires 'derived_weight_store' when winning choices reference weight recipes"
+            )
+
     evaluated_recipes, skipped_recipes = _materialize_winning_recipes(
         model,
         referenced,
@@ -1554,6 +1679,17 @@ def materialize_onnx(
     if model.ir_version == 0 or model.ir_version > 10:
         model.ir_version = 10
 
+    source_dirs_map: dict[str, Path] = {}
+    if derived_weight_store is not None and derived_weight_store.derived_path is not None:
+        if resolved_dir is not None:
+            for loc in collect_external_locations(model.graph):
+                if loc == derived_weight_store.derived_location:
+                    source_dirs_map[loc] = derived_weight_store.derived_path.parent
+                else:
+                    source_dirs_map[loc] = resolved_dir
+        elif derived_weight_store.derived_location is not None:
+            source_dirs_map[derived_weight_store.derived_location] = derived_weight_store.derived_path.parent
+
     used_external_data = False
     saved_output_path: str | None = None
     if output_path is not None:
@@ -1562,7 +1698,19 @@ def materialize_onnx(
         saved_output_path = str(out_p)
         byte_size = estimate_proto_bytes(model)
         if keep_external_data and external_data is not True:
-            onnx.save_model(model, str(out_p))
+            model_ext = model_has_external_tensors(model.graph)
+            if model_ext and (
+                (resolved_dir is not None and out_p.parent.resolve() != resolved_dir.resolve())
+                or any(d.resolve() != out_p.parent.resolve() for d in source_dirs_map.values())
+            ):
+                write_model_external_streaming(
+                    model,
+                    out_p,
+                    source_dir=resolved_dir,
+                    source_dirs=source_dirs_map or None,
+                )
+            else:
+                onnx.save_model(model, str(out_p))
             used_external_data = model_has_external_tensors(model.graph)
             if check_model:
                 onnx.checker.check_model(str(out_p))
@@ -1574,7 +1722,12 @@ def materialize_onnx(
             if use_ext:
                 data_path = out_p.parent / f"{out_p.name}.data"
                 if keep_external_data or has_ext:
-                    write_model_external_streaming(model, out_p, source_dir=resolved_dir)
+                    write_model_external_streaming(
+                        model,
+                        out_p,
+                        source_dir=resolved_dir,
+                        source_dirs=source_dirs_map or None,
+                    )
                 else:
                     if data_path.exists():
                         data_path.unlink()
@@ -1596,27 +1749,37 @@ def materialize_onnx(
     elif check_model:
         if keep_external_data and model_has_external_tensors(model.graph):
             used_external_data = True
-            if resolved_dir is not None and resolved_dir.is_dir():
-                tmp_check = resolved_dir / f".markat_check_{id(model)}.onnx"
+            if (
+                resolved_dir is not None
+                and resolved_dir.is_dir()
+                and all(d.resolve() == resolved_dir.resolve() for d in source_dirs_map.values())
+            ):
+                tmp_check = resolved_dir / f".markat_check_{uuid.uuid4().hex}.onnx"
                 try:
                     onnx.save_model(model, str(tmp_check))
                     onnx.checker.check_model(str(tmp_check))
                 finally:
                     tmp_check.unlink(missing_ok=True)
+            else:
+                with tempfile.TemporaryDirectory(prefix="markat_check_") as tmpdir:
+                    tmp_onnx = Path(tmpdir) / "model.onnx"
+                    write_model_external_streaming(
+                        model,
+                        tmp_onnx,
+                        source_dir=resolved_dir,
+                        source_dirs=source_dirs_map or None,
+                    )
+                    onnx.checker.check_model(str(tmp_onnx))
         elif estimate_proto_bytes(model) >= external_data_threshold_bytes:
-            # Validate via external-data sidecar on a clone so protobuf's 2 GiB
+            # Validate via streaming external-data sidecar so protobuf's 2 GiB
             # in-memory limit never blocks check_model and callers keep raw_data.
-            with tempfile.TemporaryDirectory() as tmpdir:
+            with tempfile.TemporaryDirectory(prefix="markat_check_") as tmpdir:
                 tmp_onnx = Path(tmpdir) / "model.onnx"
-                clone = ModelProto()
-                clone.CopyFrom(model)
-                onnx.save_model(
-                    clone,
-                    str(tmp_onnx),
-                    save_as_external_data=True,
-                    all_tensors_to_one_file=True,
-                    location="model.onnx.data",
-                    size_threshold=1024,
+                write_model_external_streaming(
+                    model,
+                    tmp_onnx,
+                    source_dir=resolved_dir,
+                    source_dirs=source_dirs_map or None,
                 )
                 onnx.checker.check_model(str(tmp_onnx))
             used_external_data = True

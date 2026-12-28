@@ -8,11 +8,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import gc
 import hashlib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import shutil
 import tempfile
 from typing import Any
 import uuid
+import warnings
 
 import numpy as np
 from onnx import AttributeProto, GraphProto, ModelProto, TensorProto, numpy_helper
@@ -47,12 +49,29 @@ _ONNX_TO_TORCH_DTYPE: dict[int, torch.dtype] = {
 }
 
 
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _resolve_external_path(base_dir: Path, location: str) -> Path:
+    """Resolve *location* beneath *base_dir* and reject symlink/path escapes."""
+    resolved_base = base_dir.resolve()
+    candidate = (base_dir / location).resolve()
+    try:
+        candidate.relative_to(resolved_base)
+    except ValueError as exc:
+        raise ValueError(
+            f"External tensor location {location!r} escapes base directory {resolved_base}"
+        ) from exc
+    return candidate
+
+
 def parse_external_data_info(tensor: TensorProto) -> tuple[str, int, int | None] | None:
     """Return ``(location, offset, length)`` for an external ``TensorProto``, or ``None``.
 
     Raises:
         ValueError: If the external-data metadata is missing ``location``, uses
-            an unsafe absolute/traversal path, or contains invalid offsets/lengths.
+            an unsafe absolute/drive-relative/traversal path, or contains invalid
+            offsets/lengths.
     """
     if tensor.data_location != TensorProto.EXTERNAL:
         return None
@@ -61,20 +80,34 @@ def parse_external_data_info(tensor: TensorProto) -> tuple[str, int, int | None]
     if not location:
         raise ValueError(f"External tensor {tensor.name!r} is missing 'location'")
     rel_path = Path(location)
+    win_path = PureWindowsPath(location)
     if (
         location.startswith(("/", "\\"))
+        or bool(_WIN_DRIVE_PREFIX_RE.match(location))
+        or bool(win_path.drive)
         or rel_path.is_absolute()
         or ".." in rel_path.parts
+        or ".." in win_path.parts
     ):
         raise ValueError(f"External tensor {tensor.name!r} has unsafe location {location!r}")
     offset = 0
     if "offset" in kv:
-        offset = int(kv["offset"])
+        try:
+            offset = int(kv["offset"])
+        except ValueError as exc:
+            raise ValueError(
+                f"External tensor {tensor.name!r} has non-integer offset {kv['offset']!r}"
+            ) from exc
         if offset < 0:
             raise ValueError(f"External tensor {tensor.name!r} has negative offset {offset}")
     length: int | None = None
     if "length" in kv:
-        length = int(kv["length"])
+        try:
+            length = int(kv["length"])
+        except ValueError as exc:
+            raise ValueError(
+                f"External tensor {tensor.name!r} has non-integer length {kv['length']!r}"
+            ) from exc
         if length < 0:
             raise ValueError(f"External tensor {tensor.name!r} has negative length {length}")
     return location, offset, length
@@ -145,7 +178,7 @@ def tensor_proto_to_torch(tp: TensorProto, base_dir: Path | None = None) -> torc
                 f"Cannot read external tensor {tp.name!r} without a base_dir"
             )
         location, offset, length = info
-        full_path = base_dir / location
+        full_path = _resolve_external_path(base_dir, location)
         torch_dtype = _ONNX_TO_TORCH_DTYPE.get(tp.data_type)
         if torch_dtype is None:
             raise ValueError(
@@ -177,6 +210,9 @@ def tensor_proto_to_torch(tp: TensorProto, base_dir: Path | None = None) -> torc
         raw = bytes(tp.raw_data)
         if raw:
             t = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).clone()
+        elif tp.int32_data:
+            bits = np.asarray(tp.int32_data, dtype=np.uint16).copy()
+            t = torch.from_numpy(bits).view(torch.bfloat16)
         else:
             t = torch.from_numpy(
                 np.array(numpy_helper.to_array(tp), dtype=np.float32, copy=True)
@@ -245,7 +281,7 @@ def stream_external_tensor_to_hash(
     if info is None:
         return False
     location, offset, length = info
-    full_path = base_dir / location
+    full_path = _resolve_external_path(base_dir, location)
     if not full_path.is_file():
         return False
     with full_path.open("rb") as handle:
@@ -265,9 +301,15 @@ def stream_external_tensor_to_hash(
 
 
 def model_has_external_tensors(model_or_graph: ModelProto | GraphProto) -> bool:
-    """Return ``True`` if any initializer or nested attribute uses external storage."""
+    """Return ``True`` if any initializer, sparse initializer, or nested attribute uses external storage."""
     graph = model_or_graph.graph if isinstance(model_or_graph, ModelProto) else model_or_graph
     if any(init.data_location == TensorProto.EXTERNAL for init in graph.initializer):
+        return True
+    if any(
+        si.values.data_location == TensorProto.EXTERNAL
+        or si.indices.data_location == TensorProto.EXTERNAL
+        for si in graph.sparse_initializer
+    ):
         return True
     for node in graph.node:
         for attr in node.attribute:
@@ -298,6 +340,9 @@ def collect_external_locations(graph: GraphProto) -> list[str]:
     def _visit_graph(g: GraphProto) -> None:
         for init in g.initializer:
             _visit_tensor(init)
+        for si in g.sparse_initializer:
+            _visit_tensor(si.values)
+            _visit_tensor(si.indices)
         for node in g.node:
             for attr in node.attribute:
                 if attr.type == AttributeProto.TENSOR:
@@ -325,7 +370,7 @@ def model_total_weight_bytes(model: ModelProto, base_dir: Path | None = None) ->
             if length is not None:
                 return length
             if base_dir is not None:
-                full = base_dir / location
+                full = _resolve_external_path(base_dir, location)
                 if full.is_file():
                     return max(0, full.stat().st_size - offset)
             return 0
@@ -333,6 +378,8 @@ def model_total_weight_bytes(model: ModelProto, base_dir: Path | None = None) ->
 
     def _graph_bytes(g: GraphProto) -> int:
         total = sum(_tensor_bytes(init) for init in g.initializer)
+        for si in g.sparse_initializer:
+            total += _tensor_bytes(si.values) + _tensor_bytes(si.indices)
         for node in g.node:
             for attr in node.attribute:
                 if attr.HasField("t"):
@@ -353,81 +400,19 @@ def write_model_external_streaming(
     output_path: Path,
     *,
     source_dir: Path | None = None,
+    source_dirs: Mapping[str, Path] | None = None,
 ) -> Path:
     """Save *model* to *output_path* with one self-contained ``.data`` sidecar.
 
-    Streams every initializer one tensor at a time (copying external slices in
-    4 MiB chunks directly between files) so multi-GB models are never duplicated
-    in RAM.
+    Streams every initializer, sparse initializer, ``Constant`` tensor attribute,
+    and nested subgraph initializer one tensor at a time (copying external slices
+    in 4 MiB chunks directly between files) so multi-GB models are never
+    duplicated in RAM.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     data_name = f"{output_path.name}.data"
     data_path = output_path.parent / data_name
     tmp_data_path = output_path.parent / f".{data_name}.{uuid.uuid4().hex}.tmp"
-
-    new_initializers: list[TensorProto] = []
-    offset = 0
-    try:
-        with tmp_data_path.open("wb") as out_f:
-            for init in model.graph.initializer:
-                info = parse_external_data_info(init)
-                if info is not None:
-                    if source_dir is None:
-                        raise ValueError(
-                            f"Cannot stream external tensor {init.name!r} without source_dir"
-                        )
-                    src_loc, src_off, src_len = info
-                    src_path = source_dir / src_loc
-                    written = 0
-                    with src_path.open("rb") as src_f:
-                        src_f.seek(src_off)
-                        remaining = src_len
-                        while True:
-                            to_read = (
-                                _STREAM_CHUNK_BYTES
-                                if remaining is None
-                                else min(_STREAM_CHUNK_BYTES, remaining)
-                            )
-                            if to_read == 0:
-                                break
-                            chunk = src_f.read(to_read)
-                            if not chunk:
-                                break
-                            out_f.write(chunk)
-                            written += len(chunk)
-                            if remaining is not None:
-                                remaining -= len(chunk)
-                    new_initializers.append(
-                        make_external_tensor_proto(
-                            name=init.name,
-                            data_type=init.data_type,
-                            dims=list(init.dims),
-                            location=data_name,
-                            offset=offset,
-                            length=written,
-                        )
-                    )
-                    offset += written
-                else:
-                    raw = _tensor_proto_raw_bytes(init)
-                    out_f.write(raw)
-                    length = len(raw)
-                    new_initializers.append(
-                        make_external_tensor_proto(
-                            name=init.name,
-                            data_type=init.data_type,
-                            dims=list(init.dims),
-                            location=data_name,
-                            offset=offset,
-                            length=length,
-                        )
-                    )
-                    offset += length
-
-        tmp_data_path.replace(data_path)
-    except Exception:
-        tmp_data_path.unlink(missing_ok=True)
-        raise
 
     out_proto = ModelProto()
     for field_name in (
@@ -444,8 +429,97 @@ def write_model_external_streaming(
     out_proto.metadata_props.extend(model.metadata_props)
     out_proto.functions.extend(model.functions)
     out_proto.graph.CopyFrom(model.graph)
-    del out_proto.graph.initializer[:]
-    out_proto.graph.initializer.extend(new_initializers)
+
+    offset = 0
+
+    def _stream_tensor(tensor: TensorProto, out_f: Any) -> TensorProto:
+        nonlocal offset
+        info = parse_external_data_info(tensor)
+        if info is not None:
+            src_loc, src_off, src_len = info
+            loc_base = (
+                source_dirs.get(src_loc, source_dir)
+                if source_dirs is not None
+                else source_dir
+            )
+            if loc_base is None:
+                raise ValueError(
+                    f"Cannot stream external tensor {tensor.name!r} without source_dir"
+                )
+            src_path = _resolve_external_path(loc_base, src_loc)
+            written = 0
+            with src_path.open("rb") as src_f:
+                src_f.seek(src_off)
+                remaining = src_len
+                while True:
+                    to_read = (
+                        _STREAM_CHUNK_BYTES
+                        if remaining is None
+                        else min(_STREAM_CHUNK_BYTES, remaining)
+                    )
+                    if to_read == 0:
+                        break
+                    chunk = src_f.read(to_read)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    written += len(chunk)
+                    if remaining is not None:
+                        remaining -= len(chunk)
+            desc = make_external_tensor_proto(
+                name=tensor.name,
+                data_type=tensor.data_type,
+                dims=list(tensor.dims),
+                location=data_name,
+                offset=offset,
+                length=written,
+            )
+            offset += written
+            return desc
+        raw = _tensor_proto_raw_bytes(tensor)
+        out_f.write(raw)
+        length = len(raw)
+        desc = make_external_tensor_proto(
+            name=tensor.name,
+            data_type=tensor.data_type,
+            dims=list(tensor.dims),
+            location=data_name,
+            offset=offset,
+            length=length,
+        )
+        offset += length
+        return desc
+
+    def _rewrite_graph(g: GraphProto, out_f: Any) -> None:
+        new_inits = [_stream_tensor(init, out_f) for init in g.initializer]
+        del g.initializer[:]
+        g.initializer.extend(new_inits)
+        for si in g.sparse_initializer:
+            if si.values.data_location == TensorProto.EXTERNAL or _inline_tensor_payload_bytes(si.values) > 0:
+                si.values.CopyFrom(_stream_tensor(si.values, out_f))
+            if si.indices.data_location == TensorProto.EXTERNAL or _inline_tensor_payload_bytes(si.indices) > 0:
+                si.indices.CopyFrom(_stream_tensor(si.indices, out_f))
+        for node in g.node:
+            for attr in node.attribute:
+                if attr.type == AttributeProto.TENSOR and attr.t.data_location == TensorProto.EXTERNAL:
+                    attr.t.CopyFrom(_stream_tensor(attr.t, out_f))
+                elif attr.type == AttributeProto.TENSORS:
+                    for idx, sub_t in enumerate(attr.tensors):
+                        if sub_t.data_location == TensorProto.EXTERNAL:
+                            attr.tensors[idx].CopyFrom(_stream_tensor(sub_t, out_f))
+                elif attr.type == AttributeProto.GRAPH:
+                    _rewrite_graph(attr.g, out_f)
+                elif attr.type == AttributeProto.GRAPHS:
+                    for sub_g in attr.graphs:
+                        _rewrite_graph(sub_g, out_f)
+
+    try:
+        with tmp_data_path.open("wb") as out_f:
+            _rewrite_graph(out_proto.graph, out_f)
+        tmp_data_path.replace(data_path)
+    except Exception:
+        tmp_data_path.unlink(missing_ok=True)
+        raise
 
     import onnx
 
@@ -545,6 +619,15 @@ class ExternalWeightStore:
         if self.derived_path is not None:
             onnx_dtype, dims, raw = torch_tensor_to_raw_bytes(tensor)
             self.derived_path.parent.mkdir(parents=True, exist_ok=True)
+            actual_size = self.derived_path.stat().st_size if self.derived_path.is_file() else 0
+            if self._derived_offset != actual_size:
+                warnings.warn(
+                    f"Derived sidecar offset mismatch for {self.derived_path}: "
+                    f"tracked {self._derived_offset} != file size {actual_size}; resyncing to EOF",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self._derived_offset = actual_size
             offset = self._derived_offset
             with self.derived_path.open("ab") as handle:
                 handle.write(raw)
@@ -635,7 +718,10 @@ class ExternalWeightStore:
                 if op == "w_cat":
                     attrs: tuple[Any, ...] = (int(params.get("axis", 0)),)
                 elif op == "w_fold_bn":
-                    attrs = (float(params.get("eps", 1e-5)),)
+                    attrs = (
+                        float(params.get("eps", 1e-5)),
+                        int(params.get("channel_axis", 0)),
+                    )
                 elif op in ("w_svd_u", "w_svd_v"):
                     attrs = (int(params["rank"]),)
                 elif op == "w_reshape":
@@ -693,32 +779,14 @@ class DiskBackedWorkspace:
         self._open()
 
     def _open(self) -> None:
-        if self._source_dir is not None and self._source_dir.is_dir():
-            probe = self._source_dir / f"{self._prefix}recipes.data"
-            try:
-                probe.write_bytes(b"")
-            except OSError:
-                self._temp_dir = tempfile.TemporaryDirectory(
-                    prefix="markat_resolve_",
-                    ignore_cleanup_errors=True,
-                )
-                self.work_dir = Path(self._temp_dir.name)
-                self.derived_path = self.work_dir / f"{self._prefix}recipes.data"
-                self.derived_path.write_bytes(b"")
-                self._owned_files.append(self.derived_path)
-            else:
-                self.work_dir = self._source_dir
-                self.derived_path = probe
-                self._owned_files.append(probe)
-        else:
-            self._temp_dir = tempfile.TemporaryDirectory(
-                prefix="markat_resolve_",
-                ignore_cleanup_errors=True,
-            )
-            self.work_dir = Path(self._temp_dir.name)
-            self.derived_path = self.work_dir / f"{self._prefix}recipes.data"
-            self.derived_path.write_bytes(b"")
-            self._owned_files.append(self.derived_path)
+        self._temp_dir = tempfile.TemporaryDirectory(
+            prefix="markat_resolve_",
+            ignore_cleanup_errors=True,
+        )
+        self.work_dir = Path(self._temp_dir.name)
+        self.derived_path = self.work_dir / f"{self._prefix}recipes.data"
+        self.derived_path.write_bytes(b"")
+        self._owned_files.append(self.derived_path)
 
     def _next_path(self, label: str, suffix: str = ".onnx") -> Path:
         self._counter += 1
@@ -738,9 +806,14 @@ class DiskBackedWorkspace:
         if model_has_external_tensors(model):
             if self._source_dir is not None and self.work_dir != self._source_dir:
                 for loc in collect_external_locations(model.graph):
-                    src = self._source_dir / loc
-                    dst = self.work_dir / loc
-                    if src.is_file() and not dst.exists():
+                    src = _resolve_external_path(self._source_dir, loc)
+                    dst = _resolve_external_path(self.work_dir, loc)
+                    if not src.is_file():
+                        raise FileNotFoundError(
+                            f"Missing external data sidecar for spill: {src}"
+                        )
+                    if not dst.exists():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(src, dst)
                         self._owned_files.append(dst)
             return model
@@ -819,9 +892,18 @@ class DiskBackedWorkspace:
         base_weights: Mapping[str, Any] | None = None,
     ) -> ExternalWeightStore:
         """Create an :class:`ExternalWeightStore` bound to this workspace."""
+        ext_locs = collect_external_locations(model.graph)
+        if (
+            self._source_dir is not None
+            and ext_locs
+            and not all((self.work_dir / loc).is_file() for loc in ext_locs)
+        ):
+            store_base_dir = self._source_dir
+        else:
+            store_base_dir = self.work_dir
         return ExternalWeightStore(
             model.graph,
-            base_dir=self.work_dir,
+            base_dir=store_base_dir,
             base_weights=base_weights,
             derived_path=self.derived_path,
         )
@@ -832,8 +914,12 @@ class DiskBackedWorkspace:
         for path in reversed(self._owned_files):
             try:
                 path.unlink(missing_ok=True)
-            except OSError:
-                continue
+            except OSError as exc:
+                warnings.warn(
+                    f"Failed to remove temporary workspace file {path}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         self._owned_files.clear()
         if self._temp_dir is not None:
             self._temp_dir.cleanup()

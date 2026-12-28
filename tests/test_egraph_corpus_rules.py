@@ -222,11 +222,8 @@ def test_w_fold_bn_channel_axis_and_boundary_guards() -> None:
 
 
 def test_unified_module_lifting_and_audit_token_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cover _is_unified_liftable_module guards, Conv1d/Conv3d/LayerNorm lifting, and _unified_tokens."""
+    """Cover _is_unified_liftable_module guards and Conv1d/Conv3d/LayerNorm lifting."""
     from markat.egraph.pass_runner import _is_unified_liftable_module
-    from markat.ponnx.corpus_audit import _unified_tokens
-
-    assert _unified_tokens({"algebraic_egraph:conv_bn_fold": 0, "a:b+c": 2}) == {"b", "c"}
 
     conv_train = nn.Conv2d(3, 3, 1).train()
     assert _is_unified_liftable_module(conv_train) is False
@@ -344,8 +341,8 @@ def test_unified_module_lifting_and_audit_token_boundaries(monkeypatch: pytest.M
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
     )
     id_proto = helper.make_model(id_g, opset_imports=[helper.make_opsetid("", 17)])
-    feed = _build_onnx_input_feed(id_proto, (torch.randn(1, 4), torch.randn(1, 4)))
-    assert "x" in feed
+    with pytest.raises(ValueError, match="ONNX input count mismatch"):
+        _build_onnx_input_feed(id_proto, (torch.randn(1, 4), torch.randn(1, 4)))
 
     rich_md = format_gap_report_markdown(
         CorpusGapReport(
@@ -355,12 +352,12 @@ def test_unified_module_lifting_and_audit_token_boundaries(monkeypatch: pytest.M
             passing_models=(),
             results=(),
             unsupported_ops={"custom_op": ("m1",)},
-            missed_rewrites={"affine_folding:conv_bn_fusion": ("m1",)},
+            simplify_failures={"m0": "ValueError: bad simplify"},
             export_failures={"m1": "RuntimeError: boom"},
             ort_parity_failures={"m2": "AssertionError: mismatch"},
         )
     )
-    assert "custom_op" in rich_md and "affine_folding:conv_bn_fusion" in rich_md
+    assert "custom_op" in rich_md and "ValueError: bad simplify" in rich_md
     assert "RuntimeError: boom" in rich_md and "AssertionError: mismatch" in rich_md
 
     # Cover run_corpus_audit failure aggregation for export_failures & unsupported_ops

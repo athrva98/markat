@@ -27,7 +27,6 @@ def test_export_subgraph_handles_sdpa_without_extra_inputs() -> None:
 
     graph = _export_subgraph_to_onnx(
         gm,
-        act_names=("q", "k", "v"),
         weight_names=(),
         act_examples=(q, k, v),
         weight_examples=(),

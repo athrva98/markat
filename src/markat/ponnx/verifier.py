@@ -11,6 +11,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -19,12 +20,21 @@ import onnxruntime as ort
 import torch
 from onnx import AttributeProto, GraphProto, ModelProto, TensorProto, ValueInfoProto
 
-from markat.ponnx.materializer import materialize_onnx
+from markat.ponnx.external_data import (
+    model_has_external_tensors,
+    write_model_external_streaming,
+)
+from markat.ponnx.materializer import (
+    EXTERNAL_DATA_THRESHOLD_BYTES,
+    estimate_proto_bytes,
+    materialize_onnx,
+)
 from markat.ponnx.schema import (
     CHOICE_SITE_OP,
     PONNX_DOMAIN,
     PONNX_VERSION,
     PONNX_VERSION_PROP,
+    ValidationIssue,
     read_weight_recipes,
     validate_ponnx,
 )
@@ -39,6 +49,7 @@ __all__ = [
 _ONNX_TO_NUMPY_DTYPE: dict[int, np.dtype[Any]] = {
     TensorProto.FLOAT: np.dtype(np.float32),
     TensorProto.FLOAT16: np.dtype(np.float16),
+    TensorProto.BFLOAT16: np.dtype(np.uint16),
     TensorProto.DOUBLE: np.dtype(np.float64),
     TensorProto.INT64: np.dtype(np.int64),
     TensorProto.INT32: np.dtype(np.int32),
@@ -84,15 +95,91 @@ class PonnXVerificationReport:
     deterministic_hash: str
     branch_results: tuple[BranchVerificationResult, ...]
     passed: bool
+    validation_issues: tuple[ValidationIssue, ...] = ()
+    reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this verification report to a JSON-compatible dictionary."""
-        return {
+        out: dict[str, Any] = {
             "schema_valid": self.schema_valid,
             "deterministic_hash": self.deterministic_hash,
             "passed": self.passed,
             "branch_results": [item.to_dict() for item in self.branch_results],
         }
+        if self.validation_issues:
+            out["validation_issues"] = [issue.format() for issue in self.validation_issues]
+        if self.reason:
+            out["reason"] = self.reason
+        return out
+
+
+def _value_info_summary(vi: ValueInfoProto) -> dict[str, Any]:
+    tt = vi.type.tensor_type
+    dims = [
+        ("val", int(d.dim_value)) if d.HasField("dim_value") else ("param", d.dim_param)
+        for d in tt.shape.dim
+    ]
+    return {
+        "name": vi.name,
+        "elem_type": int(tt.elem_type),
+        "dims": dims,
+    }
+
+
+def _node_canonical_summary(node: onnx.NodeProto) -> dict[str, Any]:
+    attrs: list[dict[str, Any]] = []
+    for attr in sorted(node.attribute, key=lambda a: a.name):
+        entry: dict[str, Any] = {"name": attr.name, "type": int(attr.type)}
+        if attr.type == AttributeProto.FLOAT:
+            entry["val"] = float(attr.f)
+        elif attr.type == AttributeProto.INT:
+            entry["val"] = int(attr.i)
+        elif attr.type == AttributeProto.STRING:
+            entry["val"] = attr.s.decode("utf-8", errors="replace")
+        elif attr.type == AttributeProto.FLOATS:
+            entry["val"] = [float(x) for x in attr.floats]
+        elif attr.type == AttributeProto.INTS:
+            entry["val"] = [int(x) for x in attr.ints]
+        elif attr.type == AttributeProto.STRINGS:
+            entry["val"] = [x.decode("utf-8", errors="replace") for x in attr.strings]
+        elif attr.type == AttributeProto.TENSOR:
+            entry["val"] = {
+                "data_type": int(attr.t.data_type),
+                "dims": [int(d) for d in attr.t.dims],
+                "digest": hashlib.sha256(attr.t.SerializeToString()).hexdigest(),
+            }
+        elif attr.type == AttributeProto.GRAPH:
+            entry["val"] = _graph_canonical_summary(attr.g)
+        elif attr.type == AttributeProto.GRAPHS:
+            entry["val"] = [_graph_canonical_summary(g) for g in attr.graphs]
+        attrs.append(entry)
+    return {
+        "op_type": node.op_type,
+        "domain": node.domain,
+        "inputs": list(node.input),
+        "outputs": list(node.output),
+        "attrs": attrs,
+    }
+
+
+def _graph_canonical_summary(graph: GraphProto) -> dict[str, Any]:
+    return {
+        "inputs": [_value_info_summary(vi) for vi in graph.input],
+        "outputs": [_value_info_summary(vi) for vi in graph.output],
+        "initializers": [
+            {
+                "name": init.name,
+                "data_type": int(init.data_type),
+                "dims": [int(d) for d in init.dims],
+            }
+            for init in sorted(graph.initializer, key=lambda t: t.name)
+        ],
+        "nodes": [
+            _node_canonical_summary(n)
+            for n in graph.node
+            if not (n.domain == PONNX_DOMAIN and n.op_type == CHOICE_SITE_OP)
+        ],
+    }
 
 
 def _collect_choice_sites(
@@ -109,6 +196,7 @@ def _collect_choice_sites(
                 {
                     "node_ops": [cand_node.op_type for cand_node in cand.node],
                     "node_count": len(cand.node),
+                    "graph": _graph_canonical_summary(cand),
                 }
                 for cand in candidates
             ]
@@ -152,7 +240,11 @@ def _compute_structural_hash(model: ModelProto) -> str:
     recipe_table = read_weight_recipes(model)
     recipe_summary = (
         {
-            name: {"op": recipe.op, "inputs": list(recipe.inputs)}
+            name: {
+                "op": recipe.op,
+                "inputs": list(recipe.inputs),
+                "params": dict(recipe.params),
+            }
             for name, recipe in sorted(recipe_table.recipes.items())
         }
         if recipe_table is not None
@@ -161,6 +253,7 @@ def _compute_structural_hash(model: ModelProto) -> str:
 
     payload = {
         "ponnx_version": ponnx_version,
+        "outer_graph": _graph_canonical_summary(model.graph),
         "choice_site_count": len(sites),
         "choice_groups": {gid: group_counts[gid] for gid in sorted(group_counts)},
         "choice_group_tying": {gid: group_tying[gid] for gid in sorted(group_tying)},
@@ -211,6 +304,9 @@ def _synthesize_tensor_from_value_info(
         else:
             dims.append(1)
 
+    if elem_type == TensorProto.BFLOAT16:
+        fp32 = rng.standard_normal(dims).astype(np.float32)
+        return torch.from_numpy(fp32).to(torch.bfloat16).view(torch.uint16).numpy().copy()
     if np.issubdtype(np_dtype, np.floating):
         return rng.standard_normal(dims).astype(np_dtype)
     if np_dtype == np.dtype(np.bool_):
@@ -232,7 +328,21 @@ def _normalize_input_feed(
     return normalized
 
 
-def _run_ort_cpu(model: ModelProto, feed: Mapping[str, np.ndarray]) -> list[np.ndarray]:
+def _run_ort_cpu(
+    model: ModelProto,
+    feed: Mapping[str, np.ndarray],
+    *,
+    base_dir: Path | None = None,
+) -> list[np.ndarray]:
+    if model_has_external_tensors(model) or estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+        with tempfile.TemporaryDirectory(prefix="markat_verify_") as tmpdir:
+            tmp_onnx = Path(tmpdir) / "model.onnx"
+            write_model_external_streaming(model, tmp_onnx, source_dir=base_dir)
+            sess = ort.InferenceSession(str(tmp_onnx), providers=["CPUExecutionProvider"])
+            input_names = {meta.name for meta in sess.get_inputs()}
+            filtered_feed = {k: v for k, v in feed.items() if k in input_names}
+            raw_outputs = sess.run(None, filtered_feed)
+            return [np.asarray(out) for out in raw_outputs]
     sess = ort.InferenceSession(
         model.SerializeToString(),
         providers=["CPUExecutionProvider"],
@@ -256,6 +366,8 @@ def _compute_output_fidelity(
             ),
             f"output count mismatch: expected {len(ref_outputs)}, got {len(cand_outputs)}",
         )
+    float_refs: list[torch.Tensor] = []
+    float_cands: list[torch.Tensor] = []
     for idx, (ref_arr, cand_arr) in enumerate(zip(ref_outputs, cand_outputs)):
         if ref_arr.shape != cand_arr.shape:
             return (
@@ -266,34 +378,65 @@ def _compute_output_fidelity(
                 ),
                 f"output[{idx}] shape mismatch: expected {ref_arr.shape}, got {cand_arr.shape}",
             )
+        if np.issubdtype(ref_arr.dtype, np.integer) or ref_arr.dtype == np.bool_ or np.issubdtype(cand_arr.dtype, np.integer) or cand_arr.dtype == np.bool_:
+            if not np.array_equal(ref_arr, cand_arr):
+                diff_arr = np.abs(ref_arr.astype(np.float64) - cand_arr.astype(np.float64))
+                max_diff = float(np.max(diff_arr)) if diff_arr.size else float("inf")
+                return (
+                    FidelityMetrics(
+                        max_abs_error=max_diff,
+                        cosine_similarity=0.0,
+                        sqnr_db=float("-inf"),
+                    ),
+                    f"output[{idx}] exact mismatch on integer/bool tensor",
+                )
+            continue
+        if not np.isfinite(ref_arr).all() or not np.isfinite(cand_arr).all():
+            return (
+                FidelityMetrics(
+                    max_abs_error=float("inf"),
+                    cosine_similarity=0.0,
+                    sqnr_db=float("-inf"),
+                ),
+                f"output[{idx}] contains non-finite values (NaN/Inf)",
+            )
+        float_refs.append(torch.from_numpy(np.ascontiguousarray(ref_arr, dtype=np.float64)).reshape(-1))
+        float_cands.append(torch.from_numpy(np.ascontiguousarray(cand_arr, dtype=np.float64)).reshape(-1))
 
-    if not ref_outputs:
+    if not float_refs:
         return FidelityMetrics(max_abs_error=0.0, cosine_similarity=1.0, sqnr_db=120.0), ""
 
-    ref_flat = torch.cat(
-        [torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).reshape(-1) for arr in ref_outputs]
-    )
-    cand_flat = torch.cat(
-        [torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).reshape(-1) for arr in cand_outputs]
-    )
+    ref_flat = torch.cat(float_refs).to(torch.float32)
+    cand_flat = torch.cat(float_cands).to(torch.float32)
     return FidelityMetrics.compute(ref_flat, cand_flat), ""
 
 
 def _check_determinism(
     expected_hash: str,
     check_determinism_against: ModelProto | str | Path,
-) -> bool:
-    if isinstance(check_determinism_against, str) and not Path(check_determinism_against).exists():
+    *,
+    base_dir: Path | None = None,
+) -> tuple[bool, str]:
+    if isinstance(check_determinism_against, str):
         candidate = check_determinism_against.strip().lower()
-        if len(candidate) == 64 and all(ch in "0123456789abcdef" for ch in candidate):
-            return expected_hash == candidate
-        return False
+        is_hex_digest = len(candidate) == 64 and all(ch in "0123456789abcdef" for ch in candidate)
+        if not Path(check_determinism_against).exists():
+            if is_hex_digest:
+                if expected_hash == candidate:
+                    return True, ""
+                return False, f"deterministic hash mismatch: {expected_hash} != {candidate}"
+            return False, f"determinism reference file not found: {check_determinism_against}"
+    elif isinstance(check_determinism_against, Path) and not check_determinism_against.exists():
+        return False, f"determinism reference file not found: {check_determinism_against}"
 
-    val_report = validate_ponnx(check_determinism_against, raise_on_error=False)
+    val_report = validate_ponnx(check_determinism_against, raise_on_error=False, base_dir=base_dir)
     if not val_report.valid:
-        return False
+        return False, f"determinism reference failed validation: {'; '.join(i.format() for i in val_report.issues)}"
     other_model, _ = _load_ponnx_model(check_determinism_against)
-    return _compute_structural_hash(other_model) == expected_hash
+    other_hash = _compute_structural_hash(other_model)
+    if other_hash != expected_hash:
+        return False, f"deterministic hash mismatch: {expected_hash} != {other_hash}"
+    return True, ""
 
 
 def verify_ponnx(
@@ -304,6 +447,7 @@ def verify_ponnx(
     max_abs_err: float = 1e-3,
     min_cosine: float = 0.999,
     check_determinism_against: ModelProto | str | Path | None = None,
+    base_dir: str | Path | None = None,
 ) -> PonnXVerificationReport:
     """Verify a ``.ponnx`` artifact on CPU without GPU hardware.
 
@@ -312,29 +456,50 @@ def verify_ponnx(
     executes ``Option 0`` and every branch on ORT ``CPUExecutionProvider``,
     and checks numerical equivalence and structural determinism.
     """
-    val_report = validate_ponnx(ponnx_or_path, raise_on_error=False)
+    resolved_base = Path(base_dir) if base_dir is not None else None
+    val_report = validate_ponnx(ponnx_or_path, raise_on_error=False, base_dir=resolved_base)
     if not val_report.valid:
         return PonnXVerificationReport(
             schema_valid=False,
             deterministic_hash="",
             branch_results=(),
             passed=False,
+            validation_issues=val_report.issues,
+            reason="; ".join(issue.format() for issue in val_report.issues),
         )
 
-    model, base_dir = _load_ponnx_model(ponnx_or_path)
+    model, loaded_dir = _load_ponnx_model(ponnx_or_path)
+    effective_base_dir = resolved_base if resolved_base is not None else loaded_dir
     deterministic_hash = _compute_structural_hash(model)
 
     determinism_ok = True
+    det_reason = ""
     if check_determinism_against is not None:
-        determinism_ok = _check_determinism(deterministic_hash, check_determinism_against)
+        determinism_ok, det_reason = _check_determinism(
+            deterministic_hash,
+            check_determinism_against,
+            base_dir=effective_base_dir,
+        )
 
     sites: list[dict[str, Any]] = []
     _collect_choice_sites(model.graph, sites)
     group_candidates: dict[str, int] = {}
     for site in sites:
         gid = site["choice_group_id"]
+        count = site["candidate_count"]
         if gid not in group_candidates:
-            group_candidates[gid] = site["candidate_count"]
+            group_candidates[gid] = count
+        elif group_candidates[gid] != count:
+            return PonnXVerificationReport(
+                schema_valid=True,
+                deterministic_hash=deterministic_hash,
+                branch_results=(),
+                passed=False,
+                reason=(
+                    f"choice_group_id {gid!r} has mismatched candidate counts: "
+                    f"{group_candidates[gid]} vs {count} at site {site['site_id']!r}"
+                ),
+            )
 
     feed = (
         _normalize_input_feed(input_feed)
@@ -347,10 +512,10 @@ def verify_ponnx(
         base_onnx, _ = materialize_onnx(
             model,
             base_choices,
-            base_dir=base_dir,
+            base_dir=effective_base_dir,
             check_model=True,
         )
-        ref_outputs = _run_ort_cpu(base_onnx, feed)
+        ref_outputs = _run_ort_cpu(base_onnx, feed, base_dir=effective_base_dir)
     except Exception as exc:
         failed_results = tuple(
             BranchVerificationResult(
@@ -370,6 +535,7 @@ def verify_ponnx(
             deterministic_hash=deterministic_hash,
             branch_results=failed_results,
             passed=False,
+            reason=f"Option 0 baseline failed: {exc}",
         )
 
     branch_results: list[BranchVerificationResult] = []
@@ -385,7 +551,7 @@ def verify_ponnx(
                     cand_onnx, _ = materialize_onnx(
                         model,
                         choices,
-                        base_dir=base_dir,
+                        base_dir=effective_base_dir,
                         check_model=True,
                         validate_input=False,
                     )
@@ -406,7 +572,7 @@ def verify_ponnx(
                     continue
 
                 try:
-                    cand_outputs = _run_ort_cpu(cand_onnx, feed)
+                    cand_outputs = _run_ort_cpu(cand_onnx, feed, base_dir=effective_base_dir)
                 except Exception as exc:
                     all_branches_passed = False
                     branch_results.append(
@@ -470,4 +636,5 @@ def verify_ponnx(
         deterministic_hash=deterministic_hash,
         branch_results=tuple(branch_results),
         passed=overall_passed,
+        reason=det_reason,
     )

@@ -17,7 +17,7 @@ over ``L`` identical layers from ``K^L`` to ``K^1``.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
@@ -164,7 +164,7 @@ _SEQUENCE_WRAPPER_OPS: frozenset[Any] = frozenset(
     {list, tuple, operator.add, operator.concat}
 )
 
-SequenceElementSpec = tuple[tuple[int, ...], torch.dtype] | None
+SequenceElementSpec = tuple[tuple[int | str, ...], torch.dtype] | None
 
 
 @dataclass(frozen=True)
@@ -528,9 +528,9 @@ def _group_multistream(
     ancestors: dict[fx.Node, dict[fx.Node, int]] = {}
     for node in unclaimed:
         dist: dict[fx.Node, int] = {}
-        frontier: list[tuple[fx.Node, int]] = [(src, 1) for src in node.all_input_nodes]
+        frontier: deque[tuple[fx.Node, int]] = deque((src, 1) for src in node.all_input_nodes)
         while frontier:
-            curr, d = frontier.pop(0)
+            curr, d = frontier.popleft()
             if d > _MAX_MULTISTREAM_HOPS:
                 continue
             prev_d = dist.get(curr)
@@ -565,10 +565,10 @@ def _group_multistream(
         )
         # Union all unclaimed nodes strictly between fork and join, plus join itself.
         fork_reachable: set[fx.Node] = set()
-        queue = [u for u in fork.users if u in unclaimed_set]
+        queue: deque[fx.Node] = deque(u for u in fork.users if u in unclaimed_set)
         seen_fwd: set[fx.Node] = set()
         while queue:
-            curr = queue.pop(0)
+            curr = queue.popleft()
             if curr in seen_fwd:
                 continue
             seen_fwd.add(curr)
@@ -587,9 +587,9 @@ def _descendants_within(
     start: fx.Node, allowed: set[fx.Node], max_hops: int
 ) -> set[fx.Node]:
     visited: set[fx.Node] = set()
-    frontier: list[tuple[fx.Node, int]] = [(start, 0)]
+    frontier: deque[tuple[fx.Node, int]] = deque([(start, 0)])
     while frontier:
-        curr, d = frontier.pop(0)
+        curr, d = frontier.popleft()
         if curr in visited or d > max_hops:
             continue
         visited.add(curr)
@@ -631,7 +631,7 @@ def _sequence_element_specs(node: fx.Node) -> tuple[SequenceElementSpec, ...] | 
             if is_elem:
                 has_tensor = True
                 shape = tuple(
-                    int(d) if isinstance(d, int) and not isinstance(d, bool) else 1
+                    int(d) if isinstance(d, int) and not isinstance(d, bool) else str(d)
                     for d in item.shape
                 )
                 specs.append((shape, item.dtype))
@@ -923,6 +923,8 @@ def _enforce_convexity(
 
     for scc in sccs:
         bucket_ids = [item[1] for item in scc if item[0] == "B"]
+        if not bucket_ids:
+            continue
         target_b = min(bucket_ids)
         for kind, val in scc:
             if kind == "B" and val != target_b:
@@ -934,11 +936,77 @@ def _enforce_convexity(
                 buckets[target_b].template_group_id = None
 
 
+def _canonicalize_choice_arg(
+    arg: Any,
+    local_index: Mapping[fx.Node, int],
+    port_index: Mapping[fx.Node, int],
+) -> Any:
+    if isinstance(arg, fx.Node):
+        if arg in local_index:
+            return f"L{local_index[arg]}"
+        if arg in port_index:
+            return f"P{port_index[arg]}"
+        return f"X:{arg.op}:{arg.target}"
+    if isinstance(arg, (tuple, list)):
+        return tuple(_canonicalize_choice_arg(item, local_index, port_index) for item in arg)
+    if isinstance(arg, slice):
+        return ("slice", arg.start, arg.stop, arg.step)
+    if isinstance(arg, (int, float, bool, str, type(None), torch.dtype, torch.device)):
+        return arg
+    return repr(arg)
+
+
+def _canonicalize_module_sig(
+    mod: nn.Module,
+    _seen: set[int] | None = None,
+) -> tuple[Any, ...]:
+    seen = set() if _seen is None else _seen
+    mod_id = id(mod)
+    if mod_id in seen:
+        return (type(mod).__qualname__, "cycle")
+    seen.add(mod_id)
+    try:
+        attrs = tuple(
+            sorted(
+                (
+                    k,
+                    _canonicalize_choice_arg(v, {}, {}),
+                )
+                for k, v in mod.__dict__.items()
+                if not k.startswith("_")
+                and isinstance(v, (int, float, bool, str, tuple, list, type(None), torch.dtype, torch.device))
+            )
+        )
+        params = tuple(
+            sorted(
+                (name, tuple(int(d) for d in p.shape), str(p.dtype))
+                for name, p in mod.named_parameters(recurse=False)
+            )
+        )
+        buffers = tuple(
+            sorted(
+                (name, tuple(int(d) for d in b.shape), str(b.dtype))
+                for name, b in mod.named_buffers(recurse=False)
+            )
+        )
+        children = tuple(
+            sorted(
+                (child_name, _canonicalize_module_sig(child_mod, seen))
+                for child_name, child_mod in mod.named_children()
+            )
+        )
+        return (type(mod).__qualname__, attrs, params, buffers, children)
+    finally:
+        seen.discard(mod_id)
+
+
 def _structural_choice_group_id(
     nodes: tuple[fx.Node, ...],
     boundary_inputs: tuple[fx.Node, ...],
     boundary_outputs: tuple[fx.Node, ...],
     op_map: Mapping[fx.Node, str | None],
+    *,
+    modules: Mapping[str, nn.Module] | None = None,
 ) -> str:
     """Compute a deterministic structural choice_group_id for a non-template site."""
     local_index = {node: idx for idx, node in enumerate(nodes)}
@@ -959,8 +1027,25 @@ def _structural_choice_group_id(
                 srcs.append(f"P{port_index[src]}")
             else:
                 srcs.append("X")
+        args_sig = repr(_canonicalize_choice_arg(node.args, local_index, port_index))
+        kwargs_sig = repr(
+            tuple(
+                sorted(
+                    (k, _canonicalize_choice_arg(v, local_index, port_index))
+                    for k, v in node.kwargs.items()
+                )
+            )
+        )
+        mod_sig = ""
+        if node.op == "call_module" and modules is not None:
+            mod = modules.get(str(node.target))
+            if mod is not None:
+                mod_sig = repr(_canonicalize_module_sig(mod))
         out_tag = f"O{out_set[node]}" if node in out_set else "-"
-        parts.append(f"{idx}:{op}:{shape_str}:{dtype_str}:({','.join(srcs)}):{out_tag}")
+        parts.append(
+            f"{idx}:{op}:{shape_str}:{dtype_str}:({','.join(srcs)}):"
+            f"a={args_sig}:k={kwargs_sig}:m={mod_sig}:{out_tag}"
+        )
 
     payload = "|".join(parts)
     digest = hashlib.sha256(f"mkt_site_struct:{payload}".encode("utf-8")).hexdigest()
@@ -1104,7 +1189,11 @@ def partition_choice_sites(
             )
         else:
             choice_group_id = _structural_choice_group_id(
-                ordered_nodes, boundary_inputs, boundary_outputs, op_map
+                ordered_nodes,
+                boundary_inputs,
+                boundary_outputs,
+                op_map,
+                modules=modules,
             )
 
         site_payload = "|".join(

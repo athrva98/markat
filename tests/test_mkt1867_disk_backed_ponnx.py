@@ -393,35 +393,29 @@ def test_disk_backed_workspace_writable_and_readonly_fallback(tmp_path: Path) ->
     ponnx_path, ext_path, _, _ = _export_disk_ponnx(tmp_path, dim=16, enable_precision=False)
     model = onnx.load(str(ponnx_path), load_external_data=False)
 
-    # Writable same-dir workspace creates no hardlinks and cleans up only its own files.
+    # Workspace always uses an isolated temp dir so source_dir is never polluted.
     with DiskBackedWorkspace(base_dir=tmp_path) as ws:
-        assert ws.work_dir == tmp_path
+        assert ws.work_dir != tmp_path
         spilled = ws.spill_inline_model(model)
         assert model_has_external_tensors(spilled) is True
+        assert (ws.work_dir / ext_path.name).is_file()
         cand_p = ws.write_model_skeleton(spilled, label="c0")
         assert cand_p.is_file()
-        assert cand_p.parent == tmp_path
+        assert cand_p.parent == ws.work_dir
         ws.remove_file(cand_p)
         assert not cand_p.exists()
+        ws_dir = ws.work_dir
+    assert not ws_dir.exists()
     assert ponnx_path.is_file()
     assert ext_path.is_file()
     assert not list(tmp_path.glob(".markat_resolve_*"))
 
-    # Read-only fallback copies external sidecar once into temp dir.
-    orig_write_bytes = Path.write_bytes
-
-    def _deny_write(self: Path, data: bytes) -> int:
-        if self.parent == tmp_path and self.name.startswith(".markat_resolve_"):
-            raise PermissionError("simulated read-only dir")
-        return orig_write_bytes(self, data)
-
-    with patch.object(Path, "write_bytes", _deny_write):
-        with DiskBackedWorkspace(base_dir=tmp_path) as ws_ro:
-            assert ws_ro.work_dir != tmp_path
-            ws_ro.spill_inline_model(model)
-            assert (ws_ro.work_dir / ext_path.name).is_file()
-            ro_dir = ws_ro.work_dir
-    assert not ro_dir.exists()
+    # Missing sidecar raises FileNotFoundError instead of silently skipping.
+    missing_dir = tmp_path / "missing_sidecar"
+    missing_dir.mkdir()
+    with DiskBackedWorkspace(base_dir=missing_dir) as ws_miss:
+        with pytest.raises(FileNotFoundError, match="Missing external data sidecar"):
+            ws_miss.spill_inline_model(model)
 
     # Inline model spill into temp workspace replaces raw_data with EXTERNAL descriptors.
     inline_w = numpy_helper.from_array(np.eye(4, dtype=np.float32), "w")

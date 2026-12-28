@@ -871,7 +871,7 @@ def _tensor_const_bounds(value: Any) -> tuple[float, float, bool] | None:
         nonzero = magnitudes[magnitudes > 0]
         min_nonzero = float(nonzero.min()) if nonzero.numel() else math.inf
         return (max_abs, min_nonzero, bool((flat == 0).any()))
-    except Exception:
+    except (RuntimeError, ValueError, TypeError):
         return None
 
 
@@ -892,7 +892,7 @@ def _tensor_const_interval(value: Any) -> tuple[float, float] | None:
         if bool((flat == 1.0).all()):
             return (1.0, 1.0)
         return None
-    except Exception:
+    except (RuntimeError, ValueError, TypeError):
         return None
 
 
@@ -4170,12 +4170,15 @@ def _silu_recombination_operand(
 def _saturate_egraph_island(eg_obj: Any, rules: list[Any], config: AlgebraicConfig) -> list[str]:
     """Run stratified (Tier 1 -> Tier 2) or standard saturation on one island."""
     if getattr(config, "unified_egraph_mode", False) and hasattr(eg_obj, "saturate_stratified"):
+        total_limit = max(1, int(config.egraph_node_limit))
+        tier1_limit = max(1, total_limit // 2) if total_limit > 1 else 1
+        tier2_limit = max(tier1_limit + 1, total_limit) if total_limit > 1 else 1
         return eg_obj.saturate_stratified(
             rules,
             tier1_max_iterations=config.egraph_max_iterations,
-            tier1_node_limit=config.egraph_node_limit,
+            tier1_node_limit=tier1_limit,
             tier2_max_iterations=config.egraph_max_iterations,
-            tier2_node_limit=config.egraph_node_limit,
+            tier2_node_limit=tier2_limit,
         )
     return eg_obj.saturate(
         rules,
@@ -6709,6 +6712,20 @@ def _coalesce_contiguous_narrows_to_split(gm: fx.GraphModule) -> int:
             split_node = gm.graph.call_function(
                 torch.split, (src, split_sizes), {"dim": dim}
             )
+        split_vals = tuple(
+            n.meta.get("val") for n, _, _ in ordered
+        )
+        if all(isinstance(v, torch.Tensor) for v in split_vals):
+            split_node.meta["val"] = split_vals
+        src_dtype = src.meta.get("markat_dtype")
+        if src_dtype is not None:
+            split_node.meta["markat_dtype"] = src_dtype
+        split_shapes: list[tuple[Any, ...]] = []
+        for sz in split_sizes:
+            sh = list(src_shape)
+            sh[dim_idx] = sz
+            split_shapes.append(tuple(sh))
+        split_node.meta["markat_shape"] = tuple(split_shapes)
         insert_after = split_node
         for idx, (narrow_node, _, _) in enumerate(ordered):
             with gm.graph.inserting_after(insert_after):

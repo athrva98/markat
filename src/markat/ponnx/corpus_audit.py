@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 import dataclasses
 from dataclasses import dataclass, field
 import math
+from pathlib import Path
 import re
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -22,9 +24,17 @@ import torch.nn as nn
 from markat.benchmark.oracle import OrtEpOracle, RuntimeOracle
 from markat.config import SimplificationConfig
 from markat.ponnx.exporter import export_ponnx
+from markat.ponnx.external_data import (
+    model_has_external_tensors,
+    write_model_external_streaming,
+)
+from markat.ponnx.materializer import (
+    EXTERNAL_DATA_THRESHOLD_BYTES,
+    estimate_proto_bytes,
+)
 from markat.ponnx.schema import validate_ponnx
-from markat.report import SimplificationReport
-from markat.resolve.pipeline import resolve_ponnx, synthesize_ponnx_input_feed
+from markat.report import FidelityMetrics, SimplificationReport
+from markat.resolve.pipeline import resolve_ponnx
 from markat.simplifier import MarkatSimplifier
 
 __all__ = [
@@ -126,9 +136,9 @@ class CorpusGapReport:
     passing_models: tuple[str, ...]
     results: tuple[ModelAuditResult, ...]
     unsupported_ops: dict[str, tuple[str, ...]]
-    missed_rewrites: dict[str, tuple[str, ...]]
     export_failures: dict[str, str]
     ort_parity_failures: dict[str, str]
+    simplify_failures: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the gap report to a JSON-compatible dictionary."""
@@ -138,7 +148,7 @@ class CorpusGapReport:
             "failed_models": self.failed_models,
             "passing_models": list(self.passing_models),
             "unsupported_ops": {k: list(v) for k, v in self.unsupported_ops.items()},
-            "missed_rewrites": {k: list(v) for k, v in self.missed_rewrites.items()},
+            "simplify_failures": dict(self.simplify_failures),
             "export_failures": dict(self.export_failures),
             "ort_parity_failures": dict(self.ort_parity_failures),
             "results": [r.to_dict() for r in self.results],
@@ -153,107 +163,6 @@ def _clamp_ir_version(model: ModelProto, max_ir_version: int = 10) -> None:
 def _rule_counts(report: SimplificationReport) -> dict[str, int]:
     counts = Counter((ev.phase, ev.rule_name) for ev in report.rewrites)
     return {f"{phase}:{rule}": count for (phase, rule), count in sorted(counts.items())}
-
-
-_LEGACY_TO_UNIFIED_RULES: dict[str, frozenset[str]] = {
-    "affine_folding:conv_bn_fusion": frozenset(
-        {"conv_bn_fold", "conv_bn_fold_4arg", "conv_bn_fold_no_affine"}
-    ),
-    "affine_folding:linear_bn_fusion": frozenset(
-        {"linear_bn_fold", "linear_bn_fold_4arg", "linear_bn_fold_no_affine"}
-    ),
-    "affine_folding:conv_transpose_bn_fusion": frozenset(
-        {
-            "conv_transpose_bn_fold",
-            "conv_transpose_bn_fold_4arg",
-            "conv_transpose_bn_fold_no_affine",
-        }
-    ),
-    "affine_folding:layernorm_affine_absorption": frozenset(
-        {"layernorm_affine_absorption", "layernorm_affine_absorption_no_bias"}
-    ),
-    "affine_folding:rmsnorm_affine_absorption": frozenset(
-        {"rmsnorm_affine_absorption"}
-    ),
-    "affine_folding:per_channel_scale_fold": frozenset(
-        {
-            "per_channel_scale_linear_fold",
-            "per_channel_scale_conv_fold",
-            "trailing_scale_linear_fold",
-            "trailing_scale_conv_fold",
-        }
-    ),
-    "affine_folding:linear_bias_offset_fold": frozenset(
-        {"film_linear_bias_offset_fold", "film_affine_fold"}
-    ),
-    "horizontal_fusion:sibling_linear_fusion": frozenset(
-        {
-            "horizontal_linear_fuse",
-            "horizontal_linear_bias_fuse",
-            "matmul_horizontal_fuse",
-            "matmul_bias_horizontal_fuse",
-        }
-    ),
-    "horizontal_fusion:sibling_conv_fusion": frozenset(
-        {
-            "horizontal_conv1d_fuse",
-            "horizontal_conv1d_bias_fuse",
-            "horizontal_conv2d_fuse",
-            "horizontal_conv2d_bias_fuse",
-        }
-    ),
-    "canonicalize:detach_elision": frozenset({"detach_elision"}),
-    "structural_attention:eager_attention_to_sdpa": frozenset(
-        {"decomposed_attn_to_sdpa", "decomposed_attn_masked_to_sdpa"}
-    ),
-    "structural_norms:decomposed_rmsnorm_to_fused_rms_norm": frozenset(
-        {"decomposed_rms_to_rms_norm"}
-    ),
-    "structural_rope:rope_chunk_cat_to_computed_cat": frozenset(
-        {"decomposed_rope_to_rope"}
-    ),
-    "robotics_multistream:isomorphic_stream_batch_vectorization": frozenset(
-        {
-            "multistream_zipper_linear_batch",
-            "multistream_zipper_linear_bias_batch",
-            "multistream_zipper_conv1d_batch",
-            "multistream_zipper_conv1d_bias_batch",
-            "multistream_zipper_conv2d_batch",
-            "multistream_zipper_conv2d_bias_batch",
-            "multistream_zipper_layer_norm_batch",
-            "multistream_zipper_rms_norm_batch",
-            "multistream_zipper_whole_block_batch",
-        }
-    ),
-}
-
-
-def _unified_tokens(unified_rules: Mapping[str, int]) -> set[str]:
-    tokens: set[str] = set()
-    for key, count in unified_rules.items():
-        if count <= 0:
-            continue
-        _, _, rule_part = key.partition(":")
-        for tok in rule_part.split("+"):
-            if tok:
-                tokens.add(tok)
-    return tokens
-
-
-def _compute_missed_rewrites(
-    legacy_rules: Mapping[str, int],
-    unified_rules: Mapping[str, int],
-) -> tuple[str, ...]:
-    tokens = _unified_tokens(unified_rules)
-    missed: list[str] = []
-    for key, legacy_count in sorted(legacy_rules.items()):
-        if unified_rules.get(key, 0) >= legacy_count:
-            continue
-        equiv = _LEGACY_TO_UNIFIED_RULES.get(key)
-        if equiv and (tokens & equiv):
-            continue
-        missed.append(key)
-    return tuple(missed)
 
 
 def _extract_unsupported_ops(error_msg: str) -> tuple[str, ...]:
@@ -281,7 +190,10 @@ def _build_onnx_input_feed(
     init_names = {init.name for init in ponnx_model.graph.initializer if init.name}
     graph_inputs = [vi for vi in ponnx_model.graph.input if vi.name not in init_names]
     if len(graph_inputs) != len(inputs):
-        return synthesize_ponnx_input_feed(ponnx_model)
+        raise ValueError(
+            f"ONNX input count mismatch: graph expects {len(graph_inputs)} input(s) "
+            f"({[vi.name for vi in graph_inputs]}), got {len(inputs)}"
+        )
     return {
         vi.name: tensor.detach().cpu().numpy()
         for vi, tensor in zip(graph_inputs, inputs)
@@ -330,6 +242,7 @@ def _evaluate_ort_parity(
     rtol: float,
     min_sqnr_db: float,
     min_cosine: float,
+    base_dir: Path | None = None,
 ) -> tuple[bool, float, float, float, str | None]:
     pt_model.eval()
     with torch.no_grad():
@@ -338,12 +251,19 @@ def _evaluate_ort_parity(
     if not pt_tensors:
         return False, float("inf"), float("-inf"), 0.0, "PyTorch model produced no tensor outputs"
 
-    sess = ort.InferenceSession(
-        onnx_model.SerializeToString(),
-        providers=["CPUExecutionProvider"],
-    )
     feed = _build_onnx_input_feed(onnx_model, inputs)
-    ort_outs = sess.run(None, feed)
+    if model_has_external_tensors(onnx_model) or estimate_proto_bytes(onnx_model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+        with tempfile.TemporaryDirectory(prefix="markat_audit_") as tmpdir:
+            tmp_onnx = Path(tmpdir) / "model.onnx"
+            write_model_external_streaming(onnx_model, tmp_onnx, source_dir=base_dir)
+            sess = ort.InferenceSession(str(tmp_onnx), providers=["CPUExecutionProvider"])
+            ort_outs = sess.run(None, feed)
+    else:
+        sess = ort.InferenceSession(
+            onnx_model.SerializeToString(),
+            providers=["CPUExecutionProvider"],
+        )
+        ort_outs = sess.run(None, feed)
     if len(ort_outs) != len(pt_tensors):
         return (
             False,
@@ -367,10 +287,21 @@ def _evaluate_ort_parity(
                 0.0,
                 f"Shape mismatch: ORT={cand_arr.shape} vs PyTorch={ref_arr.shape}",
             )
-        diff = float(np.max(np.abs(ref_arr - cand_arr))) if ref_arr.size else 0.0
-        max_abs_diff = max(max_abs_diff, diff)
-        worst_sqnr = min(worst_sqnr, _compute_sqnr_db(ref_arr, cand_arr))
-        worst_cos = min(worst_cos, _compute_cosine(ref_arr, cand_arr))
+        if not np.isfinite(ref_arr).all() or not np.isfinite(cand_arr).all():
+            return (
+                False,
+                float("inf"),
+                float("-inf"),
+                0.0,
+                "Non-finite output detected (NaN/Inf)",
+            )
+        metrics = FidelityMetrics.compute(
+            torch.from_numpy(np.ascontiguousarray(ref_arr, dtype=np.float32)),
+            torch.from_numpy(np.ascontiguousarray(cand_arr, dtype=np.float32)),
+        )
+        max_abs_diff = max(max_abs_diff, metrics.max_abs_error)
+        worst_sqnr = min(worst_sqnr, metrics.sqnr_db)
+        worst_cos = min(worst_cos, metrics.cosine_similarity)
         if not np.allclose(cand_arr, ref_arr, rtol=rtol, atol=atol):
             return (
                 False,
@@ -418,15 +349,10 @@ def audit_model(
         else OrtEpOracle(
             providers=["CPUExecutionProvider"],
             adaptive_warmup=False,
-            warmup_cv_threshold=0.5,
         )
     )
 
     unified_cfg = _make_unified_config(spec.config)
-
-    legacy_rules: dict[str, int] = {}
-    legacy_rewrite_count = 0
-    legacy_node_count = 0
 
     unified_rules: dict[str, int] = {}
     unified_rewrite_count = 0
@@ -449,21 +375,19 @@ def audit_model(
             config_kind=spec.config_kind,
             passed=False,
             stage_reached="unified_simplify",
-            legacy_rewrite_count=legacy_rewrite_count,
-            legacy_rules=legacy_rules,
-            legacy_node_count=legacy_node_count,
             failure_category="simplify_failures",
             error_type=type(exc).__name__,
             error_message=str(exc),
         )
 
-    missed_rewrites = _compute_missed_rewrites(legacy_rules, unified_rules)
-
     try:
         ponnx_model, exp_rep = export_ponnx(gm_uni, spec.inputs, max_k=max_k)
         _clamp_ir_version(ponnx_model, max_ir_version=clamp_ir_version)
         val_rep = validate_ponnx(ponnx_model, raise_on_error=True)
-        assert val_rep.valid
+        if not val_rep.valid:
+            raise RuntimeError(
+                f"validate_ponnx returned invalid report: {'; '.join(i.format() for i in val_rep.issues)}"
+            )
     except Exception as exc:
         msg = str(exc)
         unsupported = _extract_unsupported_ops(msg)
@@ -474,12 +398,8 @@ def audit_model(
             config_kind=spec.config_kind,
             passed=False,
             stage_reached="export_ponnx",
-            legacy_rewrite_count=legacy_rewrite_count,
             unified_rewrite_count=unified_rewrite_count,
-            legacy_rules=legacy_rules,
             unified_rules=unified_rules,
-            missed_rewrites=missed_rewrites,
-            legacy_node_count=legacy_node_count,
             unified_node_count=unified_node_count,
             unsupported_ops=unsupported,
             failure_category=category,
@@ -511,12 +431,8 @@ def audit_model(
             config_kind=spec.config_kind,
             passed=False,
             stage_reached="resolve_ponnx",
-            legacy_rewrite_count=legacy_rewrite_count,
             unified_rewrite_count=unified_rewrite_count,
-            legacy_rules=legacy_rules,
             unified_rules=unified_rules,
-            missed_rewrites=missed_rewrites,
-            legacy_node_count=legacy_node_count,
             unified_node_count=unified_node_count,
             choice_site_count=exp_rep.choice_site_count,
             choice_group_count=exp_rep.choice_group_count,
@@ -533,12 +449,8 @@ def audit_model(
             config_kind=spec.config_kind,
             passed=False,
             stage_reached="resolve_ponnx",
-            legacy_rewrite_count=legacy_rewrite_count,
             unified_rewrite_count=unified_rewrite_count,
-            legacy_rules=legacy_rules,
             unified_rules=unified_rules,
-            missed_rewrites=missed_rewrites,
-            legacy_node_count=legacy_node_count,
             unified_node_count=unified_node_count,
             choice_site_count=exp_rep.choice_site_count,
             choice_group_count=exp_rep.choice_group_count,
@@ -571,12 +483,8 @@ def audit_model(
             config_kind=spec.config_kind,
             passed=False,
             stage_reached="ort_parity",
-            legacy_rewrite_count=legacy_rewrite_count,
             unified_rewrite_count=unified_rewrite_count,
-            legacy_rules=legacy_rules,
             unified_rules=unified_rules,
-            missed_rewrites=missed_rewrites,
-            legacy_node_count=legacy_node_count,
             unified_node_count=unified_node_count,
             choice_site_count=exp_rep.choice_site_count,
             choice_group_count=exp_rep.choice_group_count,
@@ -594,12 +502,8 @@ def audit_model(
             config_kind=spec.config_kind,
             passed=False,
             stage_reached="ort_parity",
-            legacy_rewrite_count=legacy_rewrite_count,
             unified_rewrite_count=unified_rewrite_count,
-            legacy_rules=legacy_rules,
             unified_rules=unified_rules,
-            missed_rewrites=missed_rewrites,
-            legacy_node_count=legacy_node_count,
             unified_node_count=unified_node_count,
             choice_site_count=exp_rep.choice_site_count,
             choice_group_count=exp_rep.choice_group_count,
@@ -619,12 +523,8 @@ def audit_model(
         config_kind=spec.config_kind,
         passed=True,
         stage_reached="complete",
-        legacy_rewrite_count=legacy_rewrite_count,
         unified_rewrite_count=unified_rewrite_count,
-        legacy_rules=legacy_rules,
         unified_rules=unified_rules,
-        missed_rewrites=missed_rewrites,
-        legacy_node_count=legacy_node_count,
         unified_node_count=unified_node_count,
         choice_site_count=exp_rep.choice_site_count,
         choice_group_count=exp_rep.choice_group_count,
@@ -651,7 +551,7 @@ def run_corpus_audit(
     """Audit a sequence of models and aggregate deterministic gap buckets."""
     results: list[ModelAuditResult] = []
     unsupported_map: dict[str, list[str]] = defaultdict(list)
-    missed_map: dict[str, list[str]] = defaultdict(list)
+    simplify_failures: dict[str, str] = {}
     export_failures: dict[str, str] = {}
     ort_parity_failures: dict[str, str] = {}
     passing: list[str] = []
@@ -673,9 +573,9 @@ def run_corpus_audit(
             passing.append(res.name)
         for op_name in res.unsupported_ops:
             unsupported_map[op_name].append(res.name)
-        for rule_key in res.missed_rewrites:
-            missed_map[rule_key].append(res.name)
-        if res.failure_category in ("export_failures", "unsupported_ops"):
+        if res.failure_category == "simplify_failures":
+            simplify_failures[res.name] = f"{res.error_type}: {res.error_message}"
+        elif res.failure_category in ("export_failures", "unsupported_ops"):
             export_failures[res.name] = f"{res.error_type}: {res.error_message}"
         elif res.failure_category in ("ort_parity_failures", "resolve_failures", "option0_regression"):
             ort_parity_failures[res.name] = f"{res.error_type}: {res.error_message}"
@@ -687,7 +587,7 @@ def run_corpus_audit(
         passing_models=tuple(sorted(passing)),
         results=tuple(results),
         unsupported_ops={k: tuple(sorted(v)) for k, v in sorted(unsupported_map.items())},
-        missed_rewrites={k: tuple(sorted(v)) for k, v in sorted(missed_map.items())},
+        simplify_failures=dict(sorted(simplify_failures.items())),
         export_failures=dict(sorted(export_failures.items())),
         ort_parity_failures=dict(sorted(ort_parity_failures.items())),
     )
@@ -710,10 +610,10 @@ def format_gap_report_markdown(report: CorpusGapReport) -> str:
         lines.append("- (none)")
 
     lines.append("")
-    lines.append("## Missed Rewrites (Unified vs Legacy)")
-    if report.missed_rewrites:
-        for rule_key, models in report.missed_rewrites.items():
-            lines.append(f"- `{rule_key}` ({len(models)} models)")
+    lines.append("## Simplify Failures")
+    if report.simplify_failures:
+        for name, err in report.simplify_failures.items():
+            lines.append(f"- `{name}`: {err[:140]}")
     else:
         lines.append("- (none)")
 

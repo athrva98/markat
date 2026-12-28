@@ -1,0 +1,625 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Regression tests for Issue #779 U1 (ponnx & e-graph fixes U1-F-001..U1-F-021)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+import warnings
+
+import numpy as np
+import onnx
+from onnx import TensorProto, helper, numpy_helper
+import onnxruntime as ort
+import pytest
+import torch
+import torch.fx as fx
+import torch.nn as nn
+
+from markat.config import AlgebraicConfig
+from markat.egraph import _rs_bridge
+from markat.egraph.choice_partitioner import _structural_choice_group_id
+from markat.egraph.core import ClassMeta, ENode
+from markat.egraph.lazy_weights import WeightRecipeEvaluator, propagate_weight_meta
+from markat.egraph.pass_runner import _coalesce_contiguous_narrows_to_split, _saturate_egraph_island
+from markat.ponnx import corpus_audit
+from markat.ponnx.exporter import (
+    _build_whole_site_int8_dynamic_candidate,
+    _build_whole_site_int8_static_qdq_candidate,
+    _build_whole_site_precision_candidate,
+    _export_subgraph_to_onnx,
+    _site_structural_key,
+    export_ponnx,
+)
+from markat.ponnx.external_data import (
+    DiskBackedWorkspace,
+    ExternalWeightStore,
+    model_has_external_tensors,
+    model_total_weight_bytes,
+    parse_external_data_info,
+    tensor_proto_to_torch,
+    write_model_external_streaming,
+)
+from markat.ponnx.materializer import (
+    PonnXLockfile,
+    _make_cast_initializer,
+    _resolve_graph_choices,
+    materialize_onnx,
+)
+from markat.ponnx.onnx_importer import import_onnx_to_ponnx
+from markat.ponnx.schema import (
+    PONNX_DOMAIN,
+    PONNX_OPSET_VERSION,
+    WeightRecipe,
+    WeightRecipeTable,
+    make_choice_site_node,
+)
+from markat.ponnx.verifier import _compute_output_fidelity, _compute_structural_hash, verify_ponnx
+
+
+def test_u1_f001_site_structural_key_distinguishes_nested_act_list_attr_and_buffer() -> None:
+    class _BNAct(nn.Module):
+        def __init__(self, act: nn.Module, pad_list: list[int]) -> None:
+            super().__init__()
+            self.act = act
+            self.pad_list = pad_list
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.act(x)
+
+    def _make_gm(act: nn.Module, pad_list: list[int], buf_val: float) -> tuple[fx.GraphModule, SimpleNamespace, list[fx.Node]]:
+        mod = nn.Module()
+        mod.blk = _BNAct(act, pad_list)
+        mod.register_buffer("scale_buf", torch.full((4,), buf_val))
+        g = fx.Graph()
+        x = g.placeholder("x")
+        x.meta["markat_shape"] = (1, 4)
+        x.meta["markat_dtype"] = torch.float32
+        b = g.get_attr("scale_buf")
+        y = g.call_module("blk", (x,))
+        z = g.call_function(torch.add, (y, b))
+        g.output(z)
+        gm = fx.GraphModule(mod, g)
+        site = SimpleNamespace(nodes=(b, y, z), output_names=(z.name,))
+        return gm, site, [x]
+
+    gm_relu, s_relu, in_relu = _make_gm(nn.ReLU(), [1, 2], 1.0)
+    gm_silu, s_silu, in_silu = _make_gm(nn.SiLU(), [1, 2], 1.0)
+    gm_list, s_list, in_list = _make_gm(nn.ReLU(), [2, 3], 1.0)
+    gm_buf, s_buf, in_buf = _make_gm(nn.ReLU(), [1, 2], 5.0)
+
+    k_relu = _site_structural_key(gm_relu, s_relu, in_relu, (), {})
+    k_silu = _site_structural_key(gm_silu, s_silu, in_silu, (), {})
+    k_list = _site_structural_key(gm_list, s_list, in_list, (), {})
+    k_buf = _site_structural_key(gm_buf, s_buf, in_buf, (), {})
+
+    assert len({k_relu, k_silu, k_list, k_buf}) == 4
+
+
+def test_u1_f002_structural_choice_group_id_distinguishes_hyperparams_and_weights() -> None:
+    def _build_conv(stride: int, out_ch: int) -> tuple[tuple[fx.Node, ...], tuple[fx.Node, ...], tuple[fx.Node, ...], dict[fx.Node, str | None], dict[str, nn.Module]]:
+        mod = nn.Module()
+        mod.conv = nn.Conv2d(4, out_ch, 3, stride=stride, padding=1)
+        g = fx.Graph()
+        x = g.placeholder("x")
+        c = g.call_module("conv", (x,))
+        g.output(c)
+        gm = fx.GraphModule(mod, g)
+        return (c,), (x,), (c,), {c: "conv2d"}, dict(gm.named_modules())
+
+    n1, i1, o1, op1, m1 = _build_conv(1, 4)
+    n2, i2, o2, op2, m2 = _build_conv(2, 4)
+    n3, i3, o3, op3, m3 = _build_conv(1, 8)
+
+    g1 = _structural_choice_group_id(n1, i1, o1, op1, modules=m1)
+    g2 = _structural_choice_group_id(n2, i2, o2, op2, modules=m2)
+    g3 = _structural_choice_group_id(n3, i3, o3, op3, modules=m3)
+    assert len({g1, g2, g3}) == 3
+
+
+def test_u1_f003_convtranspose_smoothquant_static_qdq_and_axis() -> None:
+    torch.manual_seed(0)
+    w = torch.randn(4, 3, 2, 2, dtype=torch.float32) * 0.2
+    g = helper.make_graph(
+        [helper.make_node("ConvTranspose", ["x", "w"], ["y"], name="ct0")],
+        "ct_sq",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 3, 5, 5])],
+    )
+    sample = np.random.default_rng(0).standard_normal((1, 4, 4, 4)).astype(np.float32) * 0.1
+    sample[:, 0, :, :] *= 20.0
+    rt: dict[str, WeightRecipe] = {}
+    sr: dict[str, WeightRecipe] = {}
+    extra_outer: dict[str, torch.Tensor] = {}
+    cand = _build_whole_site_int8_static_qdq_candidate(
+        g,
+        base_weights={"w": w},
+        recipe_table=rt,
+        site_recipes=sr,
+        site_id="ct",
+        cand_idx=1,
+        act_input_names=("x",),
+        act_ranges={"x": (float(sample.min()), float(sample.max()))},
+        act_samples={"x": [sample]},
+        extra_outer_weights=extra_outer,
+    )
+    assert cand is not None
+    scale_recipes = [r for r in sr.values() if r.op == "w_scale"]
+    assert scale_recipes and scale_recipes[0].params.get("axis") == 0
+    inv_s_tensors = [v for k, v in extra_outer.items() if k.endswith("_sq_inv_s")]
+    assert len(inv_s_tensors) == 1
+    assert tuple(inv_s_tensors[0].shape) == (1, 4, 1, 1)
+    # Candidate GraphProto must carry zero full weight blobs (U1-F-006).
+    assert not list(cand.initializer)
+
+
+def test_u1_f004_and_f005_fp16_cast_guards_and_overflow_protection() -> None:
+    g = helper.make_graph(
+        [
+            helper.make_node("Constant", [], ["mask"], value=numpy_helper.from_array(np.array([-1e9], dtype=np.float32), "mask")),
+            helper.make_node("Cast", ["idx"], ["idx_f"], name="cast_idx", to=TensorProto.FLOAT),
+            helper.make_node("Add", ["x", "mask"], ["masked"], name="add_mask"),
+            helper.make_node("Add", ["masked", "idx_f"], ["y"], name="add_idx"),
+        ],
+        "fp16_guard",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("idx", TensorProto.INT64, [1, 4]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    # Include a compute op so FP16 builder triggers.
+    g_full = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w"], ["mm"], name="mm0"),
+            *g.node[0:2],
+            helper.make_node("Add", ["mm", "mask"], ["masked"], name="add_mask"),
+            helper.make_node("Add", ["masked", "idx_f"], ["y"], name="add_idx"),
+        ],
+        "fp16_guard_full",
+        list(g.input),
+        list(g.output),
+    )
+    rt: dict[str, WeightRecipe] = {}
+    sr: dict[str, WeightRecipe] = {}
+    cand = _build_whole_site_precision_candidate(
+        g_full,
+        precision="fp16",
+        base_weights={"w": torch.eye(4, dtype=torch.float32)},
+        recipe_table=rt,
+        site_recipes=sr,
+        site_id="s0",
+        cand_idx=1,
+        act_input_names=("x", "idx"),
+        weight_names_set={"w"},
+    )
+    assert cand is not None
+    # Cast from INT64 must remain FLOAT32 (never rewritten to FP16).
+    cast_idx_nodes = [n for n in cand.node if "cast_idx" in n.name]
+    assert len(cast_idx_nodes) == 1
+    assert cast_idx_nodes[0].attribute[0].i == TensorProto.FLOAT
+    # Overflowing -1e9 mask constant must stay FLOAT32, never -inf FP16.
+    mask_const = next(n for n in cand.node if n.op_type == "Constant")
+    assert mask_const.attribute[0].t.data_type == TensorProto.FLOAT
+    np.testing.assert_allclose(numpy_helper.to_array(mask_const.attribute[0].t), np.array([-1e9], dtype=np.float32))
+
+    # _make_cast_initializer rejects finite-to-infinite FP16 overflow.
+    big_init = numpy_helper.from_array(np.array([1e9], dtype=np.float32), "big")
+    with pytest.raises(ValueError, match="overflow"):
+        _make_cast_initializer(big_init, "big_fp16", "fp16", TensorProto.FLOAT16)
+
+
+def test_u1_f006_smoothquant_uses_recipes_inline_and_external(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    mod = nn.Sequential(nn.Linear(16, 16, bias=False)).eval()
+    x = torch.randn(2, 16) * 0.1
+    x[:, 0] = 25.0
+    ext_path = tmp_path / "sq.ponnx.data"
+    out_path = tmp_path / "sq.ponnx"
+    pm, rep = export_ponnx(
+        mod,
+        (x,),
+        precision_choices=("int8_dynamic",),
+        enable_precision_choices=True,
+        calibration_data=[(x,)],
+        output_path=out_path,
+        external_data_path=ext_path,
+    )
+    assert rep.validation_report is not None and rep.validation_report.valid
+    assert out_path.is_file() and ext_path.is_file()
+    for node in pm.graph.node:
+        if node.domain == PONNX_DOMAIN:
+            for attr in node.attribute:
+                if attr.name == "candidates":
+                    for cand in attr.graphs:
+                        for init in cand.initializer:
+                            assert len(init.raw_data) < 256
+
+
+def test_u1_f007_export_subgraph_dynamo_fallback_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Tiny(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 1.0
+
+    orig_export = torch.onnx.export
+
+    def _boom(*args, **kwargs):
+        if kwargs.get("dynamo") is True:
+            raise RuntimeError("simulated dynamo failure")
+        return orig_export(*args, **kwargs)
+
+    monkeypatch.setattr(torch.onnx, "export", _boom)
+    gm = fx.symbolic_trace(_Tiny())
+    with pytest.warns(RuntimeWarning, match="falling back to legacy TorchScript exporter"):
+        g = _export_subgraph_to_onnx(gm, (), (torch.randn(1, 4),), (), 17, "fb_test")
+    assert g.node
+
+
+def test_u1_f009_external_data_mismatched_dir_rejected(tmp_path: Path) -> None:
+    mod = nn.Linear(4, 4, bias=False).eval()
+    out_dir = tmp_path / "out"
+    other_dir = tmp_path / "other"
+    out_dir.mkdir()
+    other_dir.mkdir()
+    with pytest.raises(ValueError, match="must reside under output_path directory"):
+        export_ponnx(
+            mod,
+            (torch.randn(1, 4),),
+            output_path=out_dir / "model.ponnx",
+            external_data_path=other_dir / "model.ponnx.data",
+            enable_precision_choices=False,
+        )
+
+
+def test_u1_f010_and_f011_passthrough_and_missing_derived_store(tmp_path: Path) -> None:
+    # Pass-through candidate where cand.input[0].name == cand.output[0].name ("t")
+    # must not corrupt inner node inputs.
+    cand_pt = helper.make_graph(
+        [helper.make_node("Add", ["t", "c"], ["mid"], name="a0"), helper.make_node("Relu", ["mid"], ["t"], name="r0")],
+        "cand_pt",
+        [
+            helper.make_tensor_value_info("t", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("c", TensorProto.FLOAT, [1, 4]),
+        ],
+        [helper.make_tensor_value_info("t", TensorProto.FLOAT, [1, 4])],
+    )
+    site = make_choice_site_node("s0", "g0", [cand_pt, cand_pt], [{}, {}], ["ext_in", "ext_c"], ["ext_out"])
+    g = helper.make_graph(
+        [site],
+        "pt_graph",
+        [
+            helper.make_tensor_value_info("ext_in", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("ext_c", TensorProto.FLOAT, [1, 4]),
+        ],
+        [helper.make_tensor_value_info("ext_out", TensorProto.FLOAT, [1, 4])],
+    )
+    res_sites: dict[str, int] = {}
+    res_groups: dict[str, int] = {}
+    _resolve_graph_choices(g, PonnXLockfile(choices={"g0": 0}, site_overrides={"s0": 1}), res_sites, res_groups)
+    add_node = next(n for n in g.node if n.op_type == "Add")
+    relu_node = next(n for n in g.node if n.op_type == "Relu")
+    assert list(add_node.input) == ["ext_in", "ext_c"]
+    assert list(relu_node.output) == ["ext_out"]
+    # site_overrides must not silently overwrite resolved_groups (U1-F-021).
+    assert res_sites["s0"] == 1
+    assert res_groups["g0"] == 0
+
+    # keep_external_data=True without derived_weight_store raises clearly when recipes are needed.
+    ext_w = tmp_path / "w.data"
+    raw = np.ones((4, 4), dtype=np.float32).tobytes()
+    ext_w.write_bytes(raw)
+    ext_tp = TensorProto(name="w", data_type=TensorProto.FLOAT, dims=[4, 4], data_location=TensorProto.EXTERNAL)
+    for k, v in (("location", "w.data"), ("offset", "0"), ("length", str(len(raw)))):
+        e = ext_tp.external_data.add()
+        e.key, e.value = k, v
+    cand_r = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w_h"], ["y"])],
+        "cand_r",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    model_r = helper.make_model(
+        helper.make_graph(
+            [make_choice_site_node("s0", "g0", [cand_r, cand_r], [{}, {}], ["x"], ["y"])],
+            "ext_r",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            initializer=[ext_tp],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    from markat.ponnx.schema import attach_weight_recipes
+
+    attach_weight_recipes(
+        model_r,
+        WeightRecipeTable(recipes={"w_h": WeightRecipe(op="w_cast_fp16", inputs=("w",))}),
+    )
+    with pytest.raises(ValueError, match="derived_weight_store"):
+        materialize_onnx(
+            model_r,
+            {"g0": 0},
+            base_dir=tmp_path,
+            keep_external_data=True,
+            derived_weight_store=None,
+            validate_input=False,
+        )
+
+
+def test_u1_f014_external_data_security_sparse_bf16_and_offset(tmp_path: Path) -> None:
+    # Drive-relative Windows path rejected.
+    bad_tp = TensorProto(name="bad_w", data_type=TensorProto.FLOAT, dims=[2], data_location=TensorProto.EXTERNAL)
+    e = bad_tp.external_data.add()
+    e.key, e.value = "location", "C:relative.data"
+    with pytest.raises(ValueError, match="unsafe location"):
+        parse_external_data_info(bad_tp)
+
+    # Non-integer offset error includes tensor name.
+    bad_off = TensorProto(name="named_offset_err", data_type=TensorProto.FLOAT, dims=[2], data_location=TensorProto.EXTERNAL)
+    e1 = bad_off.external_data.add()
+    e1.key, e1.value = "location", "a.data"
+    e2 = bad_off.external_data.add()
+    e2.key, e2.value = "offset", "notanint"
+    with pytest.raises(ValueError, match="named_offset_err"):
+        parse_external_data_info(bad_off)
+
+    # BF16 without raw_data decodes safely via int32_data uint16 view.
+    bf_vals = torch.tensor([1.0, -2.5], dtype=torch.bfloat16)
+    bf_tp = TensorProto(name="bf", data_type=TensorProto.BFLOAT16, dims=[2])
+    bf_tp.int32_data.extend(int(v) for v in bf_vals.view(torch.uint16).tolist())
+    decoded = tensor_proto_to_torch(bf_tp)
+    assert decoded.dtype == torch.bfloat16
+    assert torch.equal(decoded, bf_vals)
+
+    # Sparse initializer external detection & byte estimation.
+    sp = onnx.SparseTensorProto()
+    sp.values.CopyFrom(bad_tp)
+    sp.values.external_data[0].value = "sp.data"
+    g_sp = helper.make_graph([], "sp_g", [], [])
+    g_sp.sparse_initializer.append(sp)
+    m_sp = helper.make_model(g_sp, opset_imports=[helper.make_opsetid("", 17)])
+    assert model_has_external_tensors(m_sp) is True
+    assert model_total_weight_bytes(m_sp, base_dir=tmp_path) == 0
+
+    # Offset resync warning when derived file size changes externally.
+    drv = tmp_path / "drv.data"
+    drv.write_bytes(b"1234")
+    store = ExternalWeightStore(helper.make_graph([], "g", [], []), base_dir=tmp_path, derived_path=drv)
+    drv.write_bytes(b"12345678")
+    with pytest.warns(RuntimeWarning, match="offset mismatch"):
+        store.store_derived("d0", torch.tensor([1.0], dtype=torch.float32))
+
+    # Cleanup OSError surfaces via RuntimeWarning.
+    with DiskBackedWorkspace(base_dir=tmp_path) as ws:
+        bad_file = ws.work_dir / "locked_dir"
+        bad_file.mkdir()
+        ws._owned_files.append(bad_file)
+        with pytest.warns(RuntimeWarning, match="Failed to remove temporary workspace file"):
+            ws.close()
+
+    # Streaming export rewrites nested subgraph/Constant external tensors cleanly.
+    src_data = tmp_path / "c.data"
+    c_arr = np.array([3.0, 4.0], dtype=np.float32)
+    src_data.write_bytes(c_arr.tobytes())
+    c_tp = TensorProto(name="c", data_type=TensorProto.FLOAT, dims=[2], data_location=TensorProto.EXTERNAL)
+    for k, v in (("location", "c.data"), ("offset", "0"), ("length", str(c_arr.nbytes))):
+        en = c_tp.external_data.add()
+        en.key, en.value = k, v
+    const_m = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Constant", [], ["y"], value=c_tp)],
+            "const_ext",
+            [],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+        ir_version=10,
+    )
+    out_m_path = tmp_path / "streamed" / "m.onnx"
+    write_model_external_streaming(const_m, out_m_path, source_dir=tmp_path)
+    loaded = onnx.load(str(out_m_path), load_external_data=True)
+    np.testing.assert_allclose(numpy_helper.to_array(loaded.graph.node[0].attribute[0].t), c_arr)
+
+
+def test_u1_f015_verifier_hash_int_exact_and_group_mismatch() -> None:
+    # Integer output comparison is exact (no float32 truncation).
+    a = np.array([16777216], dtype=np.int64)
+    b = np.array([16777217], dtype=np.int64)
+    metrics, err = _compute_output_fidelity([a], [b])
+    assert err != "" and metrics.sqnr_db == float("-inf")
+
+    # Structural hash distinguishes recipe params and op attributes.
+    def _make_m(axis: int) -> onnx.ModelProto:
+        cand = helper.make_graph(
+            [helper.make_node("Relu", ["x"], ["y"])],
+            "c",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        )
+        m = helper.make_model(
+            helper.make_graph(
+                [make_choice_site_node("s0", "g0", [cand, cand], [{}, {}], ["x"], ["y"])],
+                "m",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+                initializer=[numpy_helper.from_array(np.ones((2, 2), dtype=np.float32), "w")],
+            ),
+            opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+            ir_version=10,
+        )
+        from markat.ponnx.schema import attach_weight_recipes
+
+        attach_weight_recipes(
+            m,
+            WeightRecipeTable(recipes={"w_cat_r": WeightRecipe(op="w_cat", inputs=("w", "w"), params={"axis": axis})}),
+        )
+        return m
+
+    assert _compute_structural_hash(_make_m(0)) != _compute_structural_hash(_make_m(1))
+
+    # Mismatched candidate counts within same group fail verify_ponnx cleanly.
+    cand = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        "c",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    bad_m = helper.make_model(
+        helper.make_graph(
+            [
+                make_choice_site_node("s0", "dup", [cand, cand], [{}, {}], ["x"], ["mid"]),
+                make_choice_site_node("s1", "dup", [cand, cand, cand], [{}, {}, {}], ["mid"], ["y"]),
+            ],
+            "bad_group",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+        ir_version=10,
+    )
+    rep = verify_ponnx(bad_m)
+    assert rep.passed is False and "mismatched candidate counts" in rep.reason
+
+
+def test_u1_f016_onnx_importer_preserves_metadata_and_subgraph_captures() -> None:
+    then_g = helper.make_graph(
+        [helper.make_node("Add", ["x", "outer_cap"], ["t_out"])],
+        "then_g",
+        [],
+        [helper.make_tensor_value_info("t_out", TensorProto.FLOAT, [1, 4])],
+    )
+    else_g = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["e_out"])],
+        "else_g",
+        [],
+        [helper.make_tensor_value_info("e_out", TensorProto.FLOAT, [1, 4])],
+    )
+    src = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("If", ["cond"], ["y"], then_branch=then_g, else_branch=else_g)],
+            "if_m",
+            [
+                helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4]),
+                helper.make_tensor_value_info("outer_cap", TensorProto.FLOAT, [1, 4]),
+            ],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            value_info=[helper.make_tensor_value_info("outer_cap", TensorProto.FLOAT, [1, 4])],
+            doc_string="graph-doc",
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+        ir_version=10,
+        doc_string="model-doc",
+    )
+    p = src.metadata_props.add()
+    p.key, p.value = "origin", "test"
+    pm, rep = import_onnx_to_ponnx(src, precision_choices=("fp16",))
+    assert rep is not None and rep.valid
+    assert pm.doc_string == "model-doc"
+    assert pm.graph.doc_string == "graph-doc"
+    assert any(prop.key == "origin" and prop.value == "test" for prop in pm.metadata_props)
+    assert any(vi.name == "outer_cap" for vi in pm.graph.value_info)
+
+
+def test_u1_f017_corpus_audit_inf_bypass_closed() -> None:
+    class _InfModel(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * float("inf")
+
+    g = helper.make_graph(
+        [helper.make_node("Mul", ["x", "inf_c"], ["y"])],
+        "inf_g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+        initializer=[numpy_helper.from_array(np.array([float("inf")], dtype=np.float32), "inf_c")],
+    )
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)], ir_version=10)
+    ok, _, _, _, err = corpus_audit._evaluate_ort_parity(
+        _InfModel(), m, (torch.ones(1, 2),), atol=1e-3, rtol=1e-3, min_sqnr_db=20.0, min_cosine=0.99
+    )
+    assert ok is False and err is not None and "Non-finite" in err
+
+
+def test_u1_f018_schema_exact_arities_and_required_rank() -> None:
+    with pytest.raises(ValueError, match="exactly 2"):
+        WeightRecipe(op="w_scale", inputs=("w",))
+    with pytest.raises(ValueError, match="exactly 2"):
+        WeightRecipe(op="w_bias_shift", inputs=("b",))
+    with pytest.raises(ValueError, match="exactly 3"):
+        WeightRecipe(op="w_fold_bn", inputs=("w", "g"))
+    with pytest.raises(ValueError, match="params\\['rank'\\]"):
+        WeightRecipe(op="w_svd_u", inputs=("w",))
+    with pytest.raises(ValueError, match="params\\['rank'\\]"):
+        WeightRecipe(op="w_svd_v", inputs=("w",))
+
+
+def test_u1_f019_lazy_weights_negative_axis_and_selection_cache() -> None:
+    w = torch.randn(2, 3, 2, 2)
+    gamma = torch.randn(2)
+    var = torch.rand(2) + 0.5
+    ev = WeightRecipeEvaluator({"w": w, "g": gamma, "v": var})
+    out = ev.evaluate_node(
+        ENode("w_fold_bn", (0, 1, 2), (1e-5, -4)),
+        lambda cid: {0: w, 1: gamma, 2: var}[cid],
+    )
+    expected = w * (gamma * torch.rsqrt(var + 1e-5)).view(2, 1, 1, 1)
+    torch.testing.assert_close(out, expected)
+
+    meta = propagate_weight_meta(
+        ENode("w_fold_bn", (0, 1, 2), (1e-5, -4)),
+        (
+            ClassMeta(shape=(2, 3, 2, 2), dtype=torch.float32, is_const=True),
+            ClassMeta(shape=(2,), dtype=torch.float32, is_const=True),
+            ClassMeta(shape=(2,), dtype=torch.float32, is_const=True),
+        ),
+    )
+    assert meta.conflict is None and meta.shape == (2, 3, 2, 2)
+
+
+def test_u1_f020_rs_bridge_and_stratified_budgets() -> None:
+    class _BadTierRS:
+        class RustEGraph:
+            @staticmethod
+            def classify_rule_tier(name: str) -> str:
+                return "tier99"
+
+    with pytest.raises(ValueError, match="invalid rule tier"):
+        _rs_bridge.classify_rule_tier("x", backend=_BadTierRS)
+
+    class _NoThreadsRS:
+        pass
+
+    with pytest.raises(RuntimeError, match="default_num_threads"):
+        _rs_bridge.default_egraph_threads(backend=_NoThreadsRS)
+
+    recorded: dict[str, int] = {}
+
+    class _FakeEG:
+        def saturate_stratified(self, rules, **kwargs):
+            recorded.update(kwargs)
+            return []
+
+    cfg = AlgebraicConfig(unified_egraph_mode=True, egraph_max_iterations=4, egraph_node_limit=100)
+    _saturate_egraph_island(_FakeEG(), [], cfg)
+    assert recorded["tier1_node_limit"] < recorded["tier2_node_limit"]
+    assert recorded["tier2_node_limit"] == 100
+
+
+def test_u1_f021_coalesce_narrows_populates_split_meta() -> None:
+    g = fx.Graph()
+    x = g.placeholder("x")
+    x.meta["markat_shape"] = (2, 8)
+    x.meta["markat_dtype"] = torch.float32
+    n0 = g.call_function(torch.narrow, (x, 1, 0, 3))
+    n1 = g.call_function(torch.narrow, (x, 1, 3, 5))
+    n0.meta["val"] = torch.zeros(2, 3)
+    n1.meta["val"] = torch.zeros(2, 5)
+    g.output((n0, n1))
+    gm = fx.GraphModule(nn.Module(), g)
+    assert _coalesce_contiguous_narrows_to_split(gm) == 1
+    split_node = next(n for n in gm.graph.nodes if n.target is torch.split)
+    assert split_node.meta["markat_shape"] == ((2, 3), (2, 5))
+    assert split_node.meta["markat_dtype"] == torch.float32
+    assert isinstance(split_node.meta["val"], tuple) and len(split_node.meta["val"]) == 2
