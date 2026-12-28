@@ -4647,11 +4647,11 @@ def run_egraph_simplification(
                     bn_attrs = (
                         float(mod.momentum if mod.momentum is not None else 0.1),
                         float(mod.eps),
-                        True,
-                        has_w,
-                        has_b,
-                        True,
-                        True,
+                        1,
+                        int(has_w),
+                        int(has_b),
+                        1,
+                        1,
                     )
                     lifted_cid = eg.add(
                         ENode("batch_norm", tuple(bn_args), bn_attrs),
@@ -4665,7 +4665,7 @@ def run_egraph_simplification(
                         ln_args.append(_lift_static_tensor_leaf(mod.weight, node, "_eg_ln_w"))
                     if mod.bias is not None:
                         ln_args.append(_lift_static_tensor_leaf(mod.bias, node, "_eg_ln_b"))
-                    ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), True)
+                    ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), 1)
                     lifted_cid = eg.add(
                         ENode("layer_norm", tuple(ln_args), ln_attrs),
                         ClassMeta(shape=shape, dtype=dtype, is_const=is_const),

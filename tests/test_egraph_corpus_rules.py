@@ -109,6 +109,36 @@ def test_unified_egraph_fires_conv_bn_conv_transpose_bn_and_per_channel_scale() 
     rules1 = [ev.rule_name for ev in rep1.rewrites if ev.phase == "algebraic_egraph"]
     assert any("conv_bn_fold" in r for r in rules1)
 
+    # Verify lifted nn.BatchNorm2d and nn.LayerNorm emit int (never bool) flag attrs.
+    from unittest.mock import patch
+
+    import markat.egraph.pass_runner as pr
+
+    class _BnAndLn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bn = nn.BatchNorm2d(4)
+            self.ln = nn.LayerNorm(4)
+
+        def forward(self, z: torch.Tensor) -> torch.Tensor:
+            return self.ln(self.bn(z).permute(0, 2, 3, 1))
+
+    captured_nodes: list = []
+    orig_sat = pr._saturate_egraph_island
+
+    def _capture_sat(eg_obj, rules, config) -> list[str]:
+        for cls in eg_obj.classes.values():
+            captured_nodes.extend(cls.nodes)
+        return orig_sat(eg_obj, rules, config)
+
+    with patch.object(pr, "_saturate_egraph_island", side_effect=_capture_sat):
+        MarkatSimplifier(_unified_cfg()).simplify(_BnAndLn().eval(), (torch.randn(1, 4, 2, 2),))
+    bn_nodes = [n for n in captured_nodes if n.op == "batch_norm"]
+    ln_nodes = [n for n in captured_nodes if n.op == "layer_norm"]
+    assert len(bn_nodes) >= 1 and len(ln_nodes) >= 1
+    assert all(type(a) is int for n in bn_nodes for a in n.attrs[2:7])
+    assert all(type(n.attrs[2]) is int for n in ln_nodes)
+
     m2 = _ConvTransposeBnModel().eval()
     gm2, rep2 = MarkatSimplifier(_unified_cfg()).simplify(m2, (x,))
     with torch.no_grad():
