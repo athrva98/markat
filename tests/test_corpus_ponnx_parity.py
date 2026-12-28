@@ -333,7 +333,7 @@ def test_audit_error_paths_and_ort_parity_boundaries() -> None:
         nn.Linear(4, 2), bad_shape_model, (torch.randn(1, 4),),
         atol=1e-3, rtol=1e-3, min_sqnr_db=20.0, min_cosine=0.99,
     )
-    assert ok_sh is False and "Shape mismatch" in (err_sh or "")
+    assert ok_sh is False and "shape mismatch" in (err_sh or "")
     assert isinstance(
         ModelAuditResult(name="x", family="f", config_kind="fp32", passed=True, stage_reached="complete").to_dict(),
         dict,
