@@ -129,8 +129,11 @@ def _run_probe_checked(
                 providers=providers,
             )
             active_providers = list(sess.get_providers())
-            if ep_name not in active_providers:
-                return False, f"provider {ep_name!r} absent from session providers {active_providers!r}"
+            if not active_providers or active_providers[0] != ep_name:
+                return (
+                    False,
+                    f"provider {ep_name!r} is not primary active provider in {active_providers!r}",
+                )
             outputs = sess.run(None, feed)
             profile_path = sess.end_profiling()
             with open(profile_path, encoding="utf-8") as fh:
@@ -523,8 +526,8 @@ def probe_ep_capabilities(
     use_cache: bool = True,
 ) -> EpProbeResult:
     """Probe which candidate precision families execute cleanly on ``ep_name``."""
-    if isinstance(opset_version, bool) or not isinstance(opset_version, int) or opset_version < 1:
-        raise ValueError(f"opset_version must be a positive int, got {opset_version!r}")
+    if isinstance(opset_version, bool) or not isinstance(opset_version, int) or opset_version < 7:
+        raise ValueError(f"opset_version must be an int >= 7, got {opset_version!r}")
 
     opts_key = tuple(sorted((str(k), str(v)) for k, v in (provider_options or {}).items()))
     platform_key = f"{sys.platform}:{platform.machine()}"

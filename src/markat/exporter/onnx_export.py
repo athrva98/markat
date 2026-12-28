@@ -1712,21 +1712,22 @@ def export_onnx(
             is_missing_initializer = bool(
                 re.search(
                     r"(?:"
-                    r"input '[^']+' of node:.*is not output of any previous nodes"
-                    r"|initializer\s+'[^']+'\s+(?:does not exist|is not in graph|not found)"
+                    r"input '[^'\r\n]+' of node:[ \t]*(?:\r?\n)?name:[^\r\n]*OpType:\s*\S+[^\r\n]*(?:\r?\n)?[ \t]*is not output of any previous nodes"
+                    r"|initializer[ \t]+'[^'\r\n]+'[ \t]+(?:does not exist|is not in graph|not found)"
                     r")",
                     err_msg,
-                    re.IGNORECASE | re.DOTALL,
+                    re.IGNORECASE,
                 )
             )
             if not is_missing_initializer:
                 raise
-            # onnxscript's optimizer can drop shared-weight initializers when
-            # fusing repeated Conv+BN pairs; warn loudly and retry with optimize=False.
+            # onnxscript's optimizer can drop shared-weight initializers or leave
+            # an unreferenced node input when fusing repeated Conv+BN pairs;
+            # warn loudly and retry with optimize=False.
             optimize_fallback_reason = err_msg
             warnings.warn(
                 "ONNX export with optimize=True failed validation due to a missing "
-                f"initializer ({err_msg}); retrying with optimize=False.",
+                f"initializer or unreferenced node input ({err_msg}); retrying with optimize=False.",
                 RuntimeWarning,
                 stacklevel=2,
             )

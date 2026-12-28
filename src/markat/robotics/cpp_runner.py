@@ -176,9 +176,15 @@ def _align_up(size_bytes: int, alignment: int = DEFAULT_BUFFER_ALIGNMENT_BYTES) 
 
 
 def _format_cpp_float32_literal(value: float) -> str:
-    """Format a finite float as a well-formed C++ float32 literal with '.' or 'e' before 'f'."""
+    """Format a finite IEEE-754 float32 value as a well-formed C++ float32 literal."""
     if not math.isfinite(value):
         raise ValueError(f"float32 literal value must be finite, got {value!r}")
+    try:
+        f32 = struct.unpack("f", struct.pack("f", float(value)))[0]
+    except OverflowError as exc:
+        raise ValueError(f"float32 literal value {value!r} overflows IEEE-754 float32") from exc
+    if not math.isfinite(f32):
+        raise ValueError(f"float32 literal value {value!r} overflows IEEE-754 float32")
     if value == 0.0:
         return "-0.0f" if math.copysign(1.0, value) < 0 else "0.0f"
     text = f"{value:.9g}"
@@ -188,7 +194,7 @@ def _format_cpp_float32_literal(value: float) -> str:
 
 
 def _validate_f32_finite(name: str, raw: Any) -> float:
-    """Validate that a schedule scalar is a finite non-bool float fitting in IEEE-754 float32."""
+    """Validate that a schedule scalar is a finite non-bool float representable in IEEE-754 float32."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"schedule {name} must be a finite float, got {raw!r}")
     val = float(raw)
@@ -200,6 +206,8 @@ def _validate_f32_finite(name: str, raw: Any) -> float:
         raise ValueError(f"schedule {name}={raw!r} overflows IEEE-754 float32") from exc
     if not math.isfinite(f32):
         raise ValueError(f"schedule {name}={raw!r} overflows IEEE-754 float32")
+    if val != 0.0 and f32 == 0.0:
+        raise ValueError(f"schedule {name}={raw!r} underflows to 0.0f in IEEE-754 float32")
     return val
 
 
@@ -227,6 +235,11 @@ def _resolve_time_grid(schedule: Mapping[str, Any]) -> tuple[RolloutConvention, 
         t_end = _validate_f32_finite(
             "t_end", schedule.get("t_end", 0.0 if convention == "noise_at_one" else 1.0)
         )
+        if t_start != t_end and (dt > 0) != (t_end > t_start):
+            raise ValueError(
+                f"schedule dt sign disagrees with t_end - t_start: "
+                f"dt={dt!r}, t_start={t_start!r}, t_end={t_end!r}"
+            )
     else:
         convention = _validate_rollout_convention(raw_convention)
         if (convention == "noise_at_one") != (dt < 0):

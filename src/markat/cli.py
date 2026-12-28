@@ -138,9 +138,14 @@ class _DemoMultiCamDiTPolicy(nn.Module):
 
 
 def _format_speedup(baseline_ms: float, candidate_ms: float) -> str:
-    """Format a measured latency ratio honestly, flagging regressions below 1.00x."""
-    ratio = baseline_ms / max(candidate_ms, 1e-6)
-    if ratio < 1.0:
+    """Format a measured latency ratio honestly, flagging parity and regressions."""
+    if candidate_ms <= 0.0:
+        return "n/a"
+    ratio = baseline_ms / candidate_ms
+    rounded = round(ratio, 2)
+    if rounded == 1.0:
+        return "1.00x (parity)"
+    if rounded < 1.0:
         return f"{ratio:.2f}x (slower)"
     return f"{ratio:.2f}x faster"
 

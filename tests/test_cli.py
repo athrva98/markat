@@ -144,11 +144,12 @@ def test_cli_resolve_wires_probe_ep_sqnr_cosine_and_rejects_conflicts(
             )
 
 
-def test_cli_benchmark_inputs_nonzero_and_bfloat16(tmp_path: pytest.TempPathFactory) -> None:
+def test_cli_benchmark_inputs_index_safe_and_bfloat16(tmp_path: pytest.TempPathFactory) -> None:
     from pathlib import Path
+    import ml_dtypes
     import numpy as np
     import onnx
-    from onnx import TensorProto, helper
+    from onnx import TensorProto, helper, numpy_helper
     from markat.cli import _benchmark_example_inputs
 
     model_path = Path(str(tmp_path)) / "f32_i64.onnx"
@@ -170,11 +171,17 @@ def test_cli_benchmark_inputs_nonzero_and_bfloat16(tmp_path: pytest.TempPathFact
     assert inputs[0].dtype == np.float32 and np.any(inputs[0] != 0.0)
     assert inputs[1].dtype == np.int64 and np.all((inputs[1] >= 0) & (inputs[1] < 2))
 
-    # Ensure _benchmark_example_inputs formats slowdowns honestly (< 1.00x).
+    # Ensure _format_speedup formats regressions, parity, non-positive latency, and speedups honestly.
     from markat.cli import _format_speedup
 
     assert _format_speedup(0.85, 1.0) == "0.85x (slower)"
+    assert _format_speedup(0.994, 1.0) == "0.99x (slower)"
+    assert _format_speedup(0.996, 1.0) == "1.00x (parity)"
+    assert _format_speedup(1.0, 1.0) == "1.00x (parity)"
+    assert _format_speedup(1.004, 1.0) == "1.00x (parity)"
     assert _format_speedup(1.25, 1.0) == "1.25x faster"
+    assert _format_speedup(1.0, 0.0) == "n/a"
+    assert _format_speedup(1.0, -0.5) == "n/a"
 
     bf16_path = Path(str(tmp_path)) / "bf16.onnx"
     g_bf = helper.make_graph(
@@ -190,6 +197,51 @@ def test_cli_benchmark_inputs_nonzero_and_bfloat16(tmp_path: pytest.TempPathFact
     bf_inputs = _benchmark_example_inputs(str(bf16_path))
     assert len(bf_inputs) == 1
     assert bf_inputs[0].shape == (2, 3)
+    assert bf_inputs[0].dtype == ml_dtypes.bfloat16
+
+    # Skip initializers also declared in graph.input.
+    init_in_path = Path(str(tmp_path)) / "init_in_inputs.onnx"
+    w_init = numpy_helper.from_array(np.ones((3, 3), dtype=np.float32), name="w")
+    g_init = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "init_in",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3]),
+            helper.make_tensor_value_info("w", TensorProto.FLOAT, [3, 3]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3])],
+        [w_init],
+    )
+    onnx.save(
+        helper.make_model(g_init, ir_version=10, opset_imports=[helper.make_opsetid("", 19)]),
+        str(init_in_path),
+    )
+    init_inputs = _benchmark_example_inputs(str(init_in_path))
+    assert len(init_inputs) == 1
+    assert init_inputs[0].shape == (2, 3)
+
+    # Succeed on an external-data model without loading its sidecar file.
+    ext_path = Path(str(tmp_path)) / "external.onnx"
+    ext_init = TensorProto(name="w", data_type=TensorProto.FLOAT, dims=[3, 3])
+    ext_init.data_location = TensorProto.EXTERNAL
+    loc_entry = ext_init.external_data.add()
+    loc_entry.key = "location"
+    loc_entry.value = "missing_sidecar.bin"
+    g_ext = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "w"], ["y"])],
+        "ext_graph",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3])],
+        [ext_init],
+    )
+    onnx.save(
+        helper.make_model(g_ext, ir_version=10, opset_imports=[helper.make_opsetid("", 19)]),
+        str(ext_path),
+    )
+    ext_inputs = _benchmark_example_inputs(str(ext_path))
+    assert len(ext_inputs) == 1
+    assert ext_inputs[0].shape == (2, 3)
+    assert ext_inputs[0].dtype == np.float32
 
 
 def test_cli_config_single_warning_non_mutation_and_empty_intersection() -> None:

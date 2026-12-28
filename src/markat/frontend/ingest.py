@@ -440,6 +440,10 @@ def ingest_model(
     and a pre-traced `GraphModule`) ignore it, because they carry no export
     step to configure; the declaration is re-applied at ONNX export instead.
 
+    `frontend` is validated against `("auto", "fx", "export")` and otherwise
+    ignored for pre-exported `torch.export.ExportedProgram` and
+    `torch.jit.ScriptModule` inputs.
+
     When symbolic tracing fails and `example_inputs` enables the
     `torch.export` fallback, a `RuntimeWarning` naming the trace failure is
     emitted once per call: the exported graph can carry `aten.*` ops the

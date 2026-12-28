@@ -208,6 +208,16 @@ def test_emitter_input_validation_and_error_handling() -> None:
         with pytest.raises(ValueError, match="t_end"):
             emit_cpp20_runner_header(_base_schedule(convention=None, t_end=bad_t))
 
+    with pytest.raises(ValueError, match="t_start.*underflows"):
+        emit_cpp20_runner_header(_base_schedule(convention=None, t_start=1e-50, t_end=1.0, dt=0.1))
+    with pytest.raises(ValueError, match="t_end.*underflows"):
+        emit_cpp20_runner_header(_base_schedule(convention=None, t_start=0.0, t_end=1e-50, dt=0.1))
+
+    with pytest.raises(ValueError, match="dt sign disagrees with t_end - t_start"):
+        emit_cpp20_runner_header(_base_schedule(convention=None, t_start=0.0, t_end=1.0, dt=-0.1))
+    with pytest.raises(ValueError, match="dt sign disagrees with t_end - t_start"):
+        emit_cpp20_runner_header(_base_schedule(convention=None, t_start=1.0, t_end=0.0, dt=0.1))
+
     with pytest.raises(ValueError, match="exceeds uint64 max"):
         emit_cpp20_runner_header(
             _base_schedule(scene_cache_tensors=[{"shape": [1 << 32, 1 << 32]}])
@@ -218,6 +228,8 @@ def test_emitter_input_validation_and_error_handling() -> None:
     assert _format_cpp_float32_literal(-0.0) == "-0.0f"
     with pytest.raises(ValueError, match="must be finite"):
         _format_cpp_float32_literal(float("inf"))
+    with pytest.raises(ValueError, match="overflows"):
+        _format_cpp_float32_literal(1e50)
 
 
 def test_cpp20_structural_invariants_and_runtime_guards() -> None:

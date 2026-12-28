@@ -166,6 +166,17 @@ def test_yaml_validation_errors(tmp_path: Path) -> None:
             "requires qdq_symmetry='symmetric_per_channel'",
         ),
         (
+            "trt_fp8_sym_mismatch.yaml",
+            "qdq_dialect: trt_fp8_and_int8\nqdq_symmetry: asymmetric_static\n",
+            "requires qdq_symmetry='symmetric_per_channel'",
+        ),
+        (
+            "int8_qdq_wrong_scheme.yaml",
+            "int8_kernels: true\nponnx_precision_candidates: [int8_qdq]\n"
+            "allowed_schemes: [fp32, int8_static_qdq]\n",
+            "'int8_qdq' in ponnx_precision_candidates requires 'int8_weight_only' in allowed_schemes",
+        ),
+        (
             "qnn_sym_mismatch.yaml",
             "qdq_dialect: qnn_static_asymmetric\nqdq_symmetry: symmetric_per_channel\n",
             "requires qdq_symmetry='asymmetric_static'",
@@ -207,6 +218,56 @@ def test_yaml_validation_errors(tmp_path: Path) -> None:
     assert prof.name == "custom_cpu"
     assert prof.ponnx_precision_candidates == ("int8_dynamic", "int8_static_qdq")
 
+    # int8_qdq maps to int8_weight_only (matching resolve.legality).
+    weight_only = tmp_path / "weight_only.yaml"
+    weight_only.write_text(
+        "name: wo_cpu\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\n"
+        "int8_kernels: true\n"
+        "ponnx_precision_candidates: [int8_qdq]\n"
+        "allowed_schemes: [fp32, int8_weight_only]\n",
+        encoding="utf-8",
+    )
+    wo_prof = TargetBackendProfile.from_yaml(weight_only)
+    assert wo_prof.ponnx_precision_candidates == ("int8_qdq",)
+    assert wo_prof.allow_dynamic_quant is False
+
+    # Minimal 3-key YAML derives internally consistent defaults.
+    minimal = tmp_path / "minimal.yaml"
+    minimal.write_text(
+        "name: min_cpu\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\n",
+        encoding="utf-8",
+    )
+    min_prof = TargetBackendProfile.from_yaml(minimal)
+    assert min_prof.allowed_schemes == [QuantScheme.FP32]
+    assert min_prof.int8_kernels is False
+    assert min_prof.allow_dynamic_quant is False
+    assert min_prof.ponnx_precision_candidates == ()
+
+    # Omitted ponnx_precision_candidates derives only compatible candidates.
+    derived = tmp_path / "derived_precs.yaml"
+    derived.write_text(
+        "name: derived_cpu\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\n"
+        "matmul_dtypes: [float32, float16]\n"
+        "int8_kernels: true\n"
+        "allowed_schemes: [fp32, fp16, int8_weight_only, int8_dynamic]\n",
+        encoding="utf-8",
+    )
+    derived_prof = TargetBackendProfile.from_yaml(derived)
+    assert derived_prof.allow_dynamic_quant is True
+    assert derived_prof.ponnx_precision_candidates == ("fp16", "int8_qdq", "int8_dynamic")
+
+    # Omitted ponnx_precision_candidates excludes fp16 when dtype lacks float16.
+    derived_no_fp16_dtype = tmp_path / "derived_no_fp16.yaml"
+    derived_no_fp16_dtype.write_text(
+        "name: derived_cpu_int8\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\n"
+        "int8_kernels: true\n"
+        "allowed_schemes: [fp32, int8_static_qdq]\n",
+        encoding="utf-8",
+    )
+    assert TargetBackendProfile.from_yaml(derived_no_fp16_dtype).ponnx_precision_candidates == (
+        "int8_static_qdq",
+    )
+
 
 def test_probe_ep_capabilities_cpu_unavailable_and_cache() -> None:
     clear_ep_probe_cache()
@@ -229,6 +290,8 @@ def test_probe_ep_capabilities_cpu_unavailable_and_cache() -> None:
     # Invalid opset rejected.
     with pytest.raises(ValueError, match="opset_version"):
         probe_ep_capabilities("CPUExecutionProvider", opset_version=0)
+    with pytest.raises(ValueError, match="opset_version"):
+        probe_ep_capabilities("CPUExecutionProvider", opset_version=6)
     with pytest.raises(ValueError, match="opset_version"):
         probe_ep_capabilities("CPUExecutionProvider", opset_version=True)
 
@@ -410,11 +473,42 @@ def test_run_probe_rejects_silent_cpu_fallback(
     assert err is not None and "EP fallback" in err
     assert ("session.disable_cpu_ep_fallback", "1") in recorded_configs
 
+    # Target EP present but not primary (index 0) must be rejected.
+    class _SecondaryProviderSession(_FallbackSession):
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider", "CUDAExecutionProvider"]
+
+    monkeypatch.setattr(ort, "InferenceSession", _SecondaryProviderSession)
+    ok_sec, err_sec = probe_mod._run_probe_checked(
+        model,
+        {"a": np.ones((1, 4), dtype=np.float32)},
+        "CUDAExecutionProvider",
+        None,
+    )
+    assert ok_sec is False
+    assert err_sec is not None and "not primary active provider" in err_sec
+
+    # Empty provider list must be rejected.
+    class _EmptyProviderSession(_FallbackSession):
+        def get_providers(self) -> list[str]:
+            return []
+
+    monkeypatch.setattr(ort, "InferenceSession", _EmptyProviderSession)
+    ok_empty, err_empty = probe_mod._run_probe_checked(
+        model,
+        {"a": np.ones((1, 4), dtype=np.float32)},
+        "CUDAExecutionProvider",
+        None,
+    )
+    assert ok_empty is False
+    assert err_empty is not None and "not primary active provider" in err_empty
+
 
 def test_probe_bf16_without_np_bfloat16_and_without_ml_dtypes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen_models: list[bytes] = []
+    seen_feeds: list[dict[str, np.ndarray]] = []
 
     def _capture_probe(
         model: Any,
@@ -423,6 +517,7 @@ def test_probe_bf16_without_np_bfloat16_and_without_ml_dtypes(
         provider_options: dict[str, Any] | None,
     ) -> tuple[bool, str | None]:
         seen_models.append(model.SerializeToString())
+        seen_feeds.append(feed)
         return True, None
 
     import onnx
@@ -435,6 +530,8 @@ def test_probe_bf16_without_np_bfloat16_and_without_ml_dtypes(
     assert ok_cast is True
     assert err_cast is None
     assert len(seen_models) == 1
+    assert seen_feeds[0]["a"].dtype == np.float32
+    assert seen_feeds[0]["a"].shape == (1, 4)
     cast_proto = onnx.load_from_string(seen_models[0])
     assert [n.op_type for n in cast_proto.graph.node] == ["Cast", "MatMul", "Cast"]
     assert cast_proto.graph.input[0].type.tensor_type.elem_type == TensorProto.FLOAT
@@ -452,6 +549,8 @@ def test_probe_bf16_without_np_bfloat16_and_without_ml_dtypes(
     assert ok_direct is True
     assert err_direct is None
     assert len(seen_models) == 2
+    assert seen_feeds[1]["a"].dtype == fake_ml_dtypes.bfloat16
+    assert seen_feeds[1]["a"].shape == (1, 4)
     direct_proto = onnx.load_from_string(seen_models[1])
     assert [n.op_type for n in direct_proto.graph.node] == ["MatMul"]
     assert direct_proto.graph.input[0].type.tensor_type.elem_type == TensorProto.BFLOAT16

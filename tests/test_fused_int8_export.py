@@ -1275,6 +1275,33 @@ def test_optimize_false_fallback_matches_missing_init_and_rechecks(
         export_onnx(_Id().eval(), torch.randn(1, 2), verify_ort=False)
     assert opt_calls == [True]
 
+    # Broad multi-node error spanning unrelated lines must NOT trigger retry.
+    opt_calls.clear()
+
+    def _cross_line_error(proto: object) -> None:
+        raise onnx.checker.ValidationError(
+            "input 'x' of node: something\nunrelated line\nsecond node is not output of any previous nodes"
+        )
+
+    monkeypatch.setattr(onnx.checker, "check_model", _cross_line_error)
+    with pytest.raises(onnx.checker.ValidationError, match="unrelated line"):
+        export_onnx(_Id().eval(), torch.randn(1, 2), verify_ort=False)
+    assert opt_calls == [True]
+
+    # Explicit missing initializer message retries with optimize=False.
+    opt_calls.clear()
+    check_calls.clear()
+
+    def _explicit_missing_init_then_pass(proto: object) -> None:
+        check_calls.append(1)
+        if len(check_calls) == 1:
+            raise onnx.checker.ValidationError("initializer 'w' does not exist in graph")
+
+    monkeypatch.setattr(onnx.checker, "check_model", _explicit_missing_init_then_pass)
+    with pytest.warns(RuntimeWarning, match="missing initializer or unreferenced node input"):
+        export_onnx(_Id().eval(), torch.randn(1, 2), verify_ort=False)
+    assert opt_calls == [True, False]
+
     # If the retried optimize=False proto is still invalid, check_model raises.
     opt_calls.clear()
     check_calls.clear()

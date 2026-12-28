@@ -687,13 +687,6 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
     if "bfloat16" in conv_dtypes:
         raise ValueError(f"ONNX Conv does not admit bfloat16 in {path}")
 
-    ponnx_precs = _require_str_list(
-        loaded, "ponnx_precision_candidates", ["fp16"], path, allow_empty=False
-    )
-    for prec in ponnx_precs:
-        if prec not in _VALID_PONNX_PRECISIONS:
-            raise ValueError(f"Invalid ponnx precision candidate {prec!r} in {path}")
-
     allowed_schemes = _require_str_list(
         loaded, "allowed_schemes", ["fp32"], path, allow_empty=False
     )
@@ -704,12 +697,44 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
     fmha_min_block_sparsity = _require_float(
         loaded, "fmha_min_block_sparsity", 0.25, path, min_value=0.0, max_value=1.0
     )
-    allow_dynamic_quant = _require_bool(loaded, "allow_dynamic_quant", True, path)
+    allow_dynamic_quant = _require_bool(
+        loaded, "allow_dynamic_quant", "int8_dynamic" in allowed_schemes, path
+    )
     prefer_custom_sparse_plugin = _require_bool(loaded, "prefer_custom_sparse_plugin", False, path)
     enable_nvdla_stem_checks = _require_bool(loaded, "enable_nvdla_stem_checks", False, path)
     unroll_fixed_scan = _require_bool(loaded, "unroll_fixed_scan", False, path)
     opset_version = _require_int(loaded, "opset_version", 19, path, min_value=7)
     int8_kernels = _require_bool(loaded, "int8_kernels", False, path)
+
+    ponnx_to_scheme = {
+        "fp16": "fp16",
+        "bf16": "bf16",
+        "int8_dynamic": "int8_dynamic",
+        "int8_static_qdq": "int8_static_qdq",
+        "int8_qdq": "int8_weight_only",
+    }
+    if "ponnx_precision_candidates" in loaded:
+        ponnx_precs = _require_str_list(
+            loaded, "ponnx_precision_candidates", [], path, allow_empty=False
+        )
+        for prec in ponnx_precs:
+            if prec not in _VALID_PONNX_PRECISIONS:
+                raise ValueError(f"Invalid ponnx precision candidate {prec!r} in {path}")
+    else:
+        ponnx_precs = []
+        for prec in ("fp16", "bf16", "int8_qdq", "int8_dynamic", "int8_static_qdq"):
+            if ponnx_to_scheme[prec] not in allowed_schemes:
+                continue
+            if prec == "fp16" and "float16" not in matmul_dtypes and "float16" not in conv_dtypes:
+                continue
+            if prec == "bf16" and "bfloat16" not in matmul_dtypes:
+                continue
+            if prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq") and not int8_kernels:
+                continue
+            if prec == "int8_dynamic" and not allow_dynamic_quant:
+                continue
+            ponnx_precs.append(prec)
+
     supports_fp64_trig = _require_bool(loaded, "supports_fp64_trig", True, path)
     hardware = _validate_hardware_dict(loaded, path)
     epilogue_producers = _require_str_list(loaded, "epilogue_producers", [], path)
@@ -728,9 +753,13 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
             loaded, "max_peak_memory_bytes", 0.0, path, strictly_positive=True
         )
 
-    # Cross-field consistency checks across both explicit and defaulted fields.
+    # Cross-field consistency checks enforced unconditionally across explicit and derived fields.
     if (
-        qdq_dialect == QDQDialect.TRT_STATIC_SYMMETRIC_INT8.value
+        qdq_dialect
+        in (
+            QDQDialect.TRT_STATIC_SYMMETRIC_INT8.value,
+            QDQDialect.TRT_FP8_AND_INT8.value,
+        )
         and qdq_symmetry != "symmetric_per_channel"
     ):
         raise ValueError(
@@ -749,65 +778,48 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
         raise ValueError(
             f"Inconsistent YAML {path}: quant_format={quant_format!r} requires int8_kernels=True"
         )
-    if (
-        "int8_kernels" in loaded
-        or "allowed_schemes" in loaded
-        or "ponnx_precision_candidates" in loaded
-    ) and not int8_kernels:
-        if any(
+    if not int8_kernels and (
+        any(
             s in allowed_schemes for s in ("int8_static_qdq", "int8_dynamic", "int8_weight_only")
-        ) or any(
-            p in ponnx_precs for p in ("int8_qdq", "int8_dynamic", "int8_static_qdq")
-        ):
+        )
+        or any(p in ponnx_precs for p in ("int8_qdq", "int8_dynamic", "int8_static_qdq"))
+    ):
+        raise ValueError(
+            f"Inconsistent YAML {path}: int8_kernels=False conflicts with INT8 scheme or precision candidate"
+        )
+    if "fp16" in ponnx_precs and "float16" not in matmul_dtypes and "float16" not in conv_dtypes:
+        raise ValueError(
+            f"Inconsistent YAML {path}: 'fp16' in ponnx_precision_candidates requires 'float16' in matmul_dtypes or conv_dtypes"
+        )
+    if "bf16" in ponnx_precs and "bfloat16" not in matmul_dtypes:
+        raise ValueError(
+            f"Inconsistent YAML {path}: 'bf16' in ponnx_precision_candidates requires 'bfloat16' in matmul_dtypes"
+        )
+    for prec in ponnx_precs:
+        req_scheme = ponnx_to_scheme[prec]
+        if req_scheme not in allowed_schemes:
             raise ValueError(
-                f"Inconsistent YAML {path}: int8_kernels=False conflicts with INT8 scheme or precision candidate"
+                f"Inconsistent YAML {path}: {prec!r} in ponnx_precision_candidates "
+                f"requires {req_scheme!r} in allowed_schemes"
             )
-    if "ponnx_precision_candidates" in loaded:
-        if "fp16" in ponnx_precs and "float16" not in matmul_dtypes and "float16" not in conv_dtypes:
-            raise ValueError(
-                f"Inconsistent YAML {path}: 'fp16' in ponnx_precision_candidates requires 'float16' in matmul_dtypes or conv_dtypes"
-            )
-        if "bf16" in ponnx_precs and "bfloat16" not in matmul_dtypes:
-            raise ValueError(
-                f"Inconsistent YAML {path}: 'bf16' in ponnx_precision_candidates requires 'bfloat16' in matmul_dtypes"
-            )
-        ponnx_to_scheme = {
-            "fp16": "fp16",
-            "bf16": "bf16",
-            "int8_dynamic": "int8_dynamic",
-            "int8_static_qdq": "int8_static_qdq",
-            "int8_qdq": "int8_static_qdq",
-        }
-        for prec in ponnx_precs:
-            req_scheme = ponnx_to_scheme[prec]
-            if req_scheme not in allowed_schemes:
-                raise ValueError(
-                    f"Inconsistent YAML {path}: {prec!r} in ponnx_precision_candidates "
-                    f"requires {req_scheme!r} in allowed_schemes"
-                )
-    if "allowed_schemes" in loaded and "fp16" in allowed_schemes and "float16" not in matmul_dtypes and "float16" not in conv_dtypes:
+    if "fp16" in allowed_schemes and "float16" not in matmul_dtypes and "float16" not in conv_dtypes:
         raise ValueError(
             f"Inconsistent YAML {path}: 'fp16' in allowed_schemes requires 'float16' in matmul_dtypes or conv_dtypes"
         )
-    if "allowed_schemes" in loaded and "bf16" in allowed_schemes and "bfloat16" not in matmul_dtypes:
+    if "bf16" in allowed_schemes and "bfloat16" not in matmul_dtypes:
         raise ValueError(
             f"Inconsistent YAML {path}: 'bf16' in allowed_schemes requires 'bfloat16' in matmul_dtypes"
         )
-    if (
-        "allow_dynamic_quant" in loaded
-        or "allowed_schemes" in loaded
-        or "ponnx_precision_candidates" in loaded
+    if allow_dynamic_quant and "int8_dynamic" not in allowed_schemes:
+        raise ValueError(
+            f"Inconsistent YAML {path}: allow_dynamic_quant=True requires 'int8_dynamic' in allowed_schemes"
+        )
+    if not allow_dynamic_quant and (
+        "int8_dynamic" in allowed_schemes or "int8_dynamic" in ponnx_precs
     ):
-        if allow_dynamic_quant and "int8_dynamic" not in allowed_schemes:
-            raise ValueError(
-                f"Inconsistent YAML {path}: allow_dynamic_quant=True requires 'int8_dynamic' in allowed_schemes"
-            )
-        if not allow_dynamic_quant and (
-            "int8_dynamic" in allowed_schemes or "int8_dynamic" in ponnx_precs
-        ):
-            raise ValueError(
-                f"Inconsistent YAML {path}: allow_dynamic_quant=False conflicts with int8_dynamic"
-            )
+        raise ValueError(
+            f"Inconsistent YAML {path}: allow_dynamic_quant=False conflicts with int8_dynamic"
+        )
 
     return {
         "name": name,
