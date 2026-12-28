@@ -170,9 +170,9 @@ def test_target_profile_for_backend_aliases_and_errors() -> None:
     assert TargetBackendProfile.for_backend("XlaExecutionProvider").name == "tpu_xla"
     assert TargetBackendProfile.for_backend("JaxXlaExecutionProvider").name == "tpu_xla"
 
-    assert TargetBackendProfile.for_backend("qnn").name == "qualcomm_qnn_htp"
-    assert TargetBackendProfile.for_backend("QnnExecutionProvider").name == "qualcomm_qnn_htp"
-    assert TargetBackendProfile.for_backend("QNNExecutionProvider").name == "qualcomm_qnn_htp"
+    assert TargetBackendProfile.for_backend("qnn").name == "qnn_htp"
+    assert TargetBackendProfile.for_backend("QnnExecutionProvider").name == "qnn_htp"
+    assert TargetBackendProfile.for_backend("QNNExecutionProvider").name == "qnn_htp"
 
     for bad in ("", "   ", "unknown_npu_xyz"):
         with pytest.raises(ValueError, match="Unknown backend or execution provider"):

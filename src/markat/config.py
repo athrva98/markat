@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
@@ -129,9 +130,11 @@ class AlgebraicConfig:
     #: Tier 1 -> Tier 2 saturation -> extraction -> splice) without
     #: destructive external passes between ingest and extraction (MKT-1806).
     unified_egraph_mode: bool = True
+    _legacy_mode_warned: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not self.unified_egraph_mode:
+        if not self.unified_egraph_mode and not self._legacy_mode_warned:
+            self._legacy_mode_warned = True
             warnings.warn(
                 _LEGACY_MODE_DEPRECATION_MSG,
                 DeprecationWarning,
@@ -265,19 +268,25 @@ class SimplificationConfig:
     record_phase_wall_time: bool = False
     #: Mirror of ``AlgebraicConfig.unified_egraph_mode`` (MKT-1806).
     unified_egraph_mode: bool = True
-    #: Optional warm-start cache/surrogate/fingerprint for compile-time cost scoring (MKT-1827).
-    timing_cache: Any | None = None
+    #: Optional online cost surrogate for compile-time cost scoring (MKT-1827).
     cost_surrogate: Any | None = None
-    fingerprint: Any | None = None
 
     def __post_init__(self) -> None:
+        # Copy nested configs so resolving backend constraints never mutates caller instances.
+        self.algebraic = copy.copy(self.algebraic)
+        self.structural = copy.copy(self.structural)
+        self.quantization = copy.copy(self.quantization)
+        self.quantization.candidate_schemes = list(self.quantization.candidate_schemes)
+
         if not self.unified_egraph_mode:
             self.algebraic.unified_egraph_mode = False
-            warnings.warn(
-                _LEGACY_MODE_DEPRECATION_MSG,
-                DeprecationWarning,
-                stacklevel=2,
-            )
+            if not self.algebraic._legacy_mode_warned:
+                self.algebraic._legacy_mode_warned = True
+                warnings.warn(
+                    _LEGACY_MODE_DEPRECATION_MSG,
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
         elif not self.algebraic.unified_egraph_mode:
             self.unified_egraph_mode = False
         if self.target_backend is not None:
@@ -287,8 +296,17 @@ class SimplificationConfig:
             self.structural.min_block_sparsity = max(
                 self.structural.min_block_sparsity, tb.fmha_min_block_sparsity
             )
-            # An explicit target fully defines the legal scheme set.
-            self.quantization.candidate_schemes = list(tb.allowed_schemes)
+            allowed = set(tb.allowed_schemes)
+            intersected = [
+                scheme for scheme in self.quantization.candidate_schemes if scheme in allowed
+            ]
+            if not intersected:
+                raise ValueError(
+                    f"No requested candidate_schemes {self.quantization.candidate_schemes!r} "
+                    f"are permitted by target backend {tb.name!r} "
+                    f"(allowed: {tb.allowed_schemes!r})"
+                )
+            self.quantization.candidate_schemes = intersected
             if (
                 self.algebraic.egraph_max_peak_memory_bytes is None
                 and tb.max_peak_memory_bytes is not None

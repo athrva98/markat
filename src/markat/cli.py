@@ -1,7 +1,7 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Command-line showcase for Markat v0.2 (Transformer + Multi-Camera DiT/VLA Robotics & ONNX/QDQ)."""
+"""Command-line interface for Markat (Transformer + Multi-Camera DiT/VLA Robotics & ONNX/QDQ)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import markat
 from markat.backends.profiles import TargetBackendProfile
 from markat.benchmark import benchmark_onnx_artifact
 from markat.calibration.profiler import _extract_primary_tensor
@@ -159,15 +160,17 @@ def run_demo(seq_len: int = 512, min_sqnr_db: float = 28.0) -> None:
             _ = simplified_gm(x_bench)
 
         iters = 20
-        t0 = time.perf_counter()
+        orig_times: list[float] = []
+        simp_times: list[float] = []
         for _ in range(iters):
+            t0 = time.perf_counter()
             _ = model(x_bench)
-        orig_ms = (time.perf_counter() - t0) * 1000.0 / iters
-
-        t1 = time.perf_counter()
-        for _ in range(iters):
+            orig_times.append((time.perf_counter() - t0) * 1000.0)
+            t1 = time.perf_counter()
             _ = simplified_gm(x_bench)
-        simp_ms = (time.perf_counter() - t1) * 1000.0 / iters
+            simp_times.append((time.perf_counter() - t1) * 1000.0)
+        orig_ms = sum(orig_times) / iters
+        simp_ms = sum(simp_times) / iters
 
     table = Table(title=f"Markat Simplification Benchmark (seq_len={seq_len})")
     table.add_column("Metric", style="cyan")
@@ -241,17 +244,20 @@ def run_robotics_demo(num_steps: int = 10) -> None:
             _ = rollout_mod.rollout_euler(act0.clone(), *cams, num_steps=num_steps)
 
         iters = 15
-        s0 = time.perf_counter()
+        orig_times: list[float] = []
+        opt_times: list[float] = []
         for _ in range(iters):
+            s0 = time.perf_counter()
             x = act0.clone()
             for k in range(num_steps):
                 x = x + dt * policy(x, torch.full((1,), k * dt), *cams)
-        orig_tick_ms = (time.perf_counter() - s0) * 1000.0 / iters
+            orig_times.append((time.perf_counter() - s0) * 1000.0)
 
-        s1 = time.perf_counter()
-        for _ in range(iters):
+            s1 = time.perf_counter()
             _ = rollout_mod.rollout_euler(act0.clone(), *cams, num_steps=num_steps)
-        opt_tick_ms = (time.perf_counter() - s1) * 1000.0 / iters
+            opt_times.append((time.perf_counter() - s1) * 1000.0)
+        orig_tick_ms = sum(orig_times) / iters
+        opt_tick_ms = sum(opt_times) / iters
 
     with tempfile.TemporaryDirectory() as tmpdir:
         bundle = export_hoisted_bundle(
@@ -262,10 +268,11 @@ def run_robotics_demo(num_steps: int = 10) -> None:
             target_backend=cfg.target_backend,
         )
 
-    table = Table(title=f"Markat v0.2 Robotics 4-Camera DiT Policy (Batch=1, K={num_steps} Denoising Steps, Orin Target)")
+    ver = f"v{markat.__version__}"
+    table = Table(title=f"Markat {ver} Robotics 4-Camera DiT Policy (Batch=1, K={num_steps} Denoising Steps, Orin Target)")
     table.add_column("Metric", style="cyan")
     table.add_column("Baseline PyTorch", justify="right")
-    table.add_column("Markat v0.2 + ONNX/QDQ", justify="right", style="green")
+    table.add_column(f"Markat {ver} + ONNX/QDQ", justify="right", style="green")
     table.add_column("Gain", justify="right", style="bold yellow")
 
     table.add_row(
@@ -389,8 +396,8 @@ def run_bisect(
 
 
 def _benchmark_example_inputs(onnx_path: str) -> tuple[np.ndarray, ...]:
-    """Zero-fill every session input from its declared ONNX shape/dtype."""
-    dtype_by_type = {
+    """Synthesize deterministic non-zero session inputs from declared ONNX shapes/dtypes."""
+    dtype_by_type: dict[str, Any] = {
         "tensor(float)": np.float32,
         "tensor(double)": np.float64,
         "tensor(float16)": np.float16,
@@ -401,19 +408,34 @@ def _benchmark_example_inputs(onnx_path: str) -> tuple[np.ndarray, ...]:
         "tensor(uint8)": np.uint8,
         "tensor(bool)": np.bool_,
     }
+    rng = np.random.default_rng(0)
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     inputs: list[np.ndarray] = []
     for meta in session.get_inputs():
         shape = [
             dim if isinstance(dim, int) and dim > 0 else 1 for dim in meta.shape
         ]
+        if meta.type == "tensor(bfloat16)":
+            try:
+                import ml_dtypes
+            except ImportError as exc:
+                raise ValueError(
+                    f"cannot synthesize bfloat16 input {meta.name!r}: ml_dtypes is required"
+                ) from exc
+            inputs.append(rng.standard_normal(shape).astype(ml_dtypes.bfloat16))
+            continue
         dtype = dtype_by_type.get(meta.type)
         if dtype is None:
             raise ValueError(
-                f"cannot synthesize zero-filled input {meta.name!r}: "
+                f"cannot synthesize input {meta.name!r}: "
                 f"unsupported ONNX input type {meta.type!r}"
             )
-        inputs.append(np.zeros(shape, dtype=dtype))
+        if np.issubdtype(dtype, np.floating):
+            inputs.append(rng.standard_normal(shape).astype(dtype))
+        elif dtype is np.bool_:
+            inputs.append(rng.integers(0, 2, size=shape).astype(np.bool_))
+        else:
+            inputs.append(rng.integers(1, 5, size=shape, dtype=dtype))
     return tuple(inputs)
 
 
@@ -500,6 +522,9 @@ def run_resolve(
     cache_dir: str | None = None,
     replay_lock_path: str | None = None,
     regimes: str | None = None,
+    probe_ep: bool = False,
+    min_sqnr_db: float | None = None,
+    min_cosine: float | None = None,
 ) -> None:
     """Resolve a ``.ponnx`` model to ``.onnx`` + ``.ponnx.lock.json`` or replay a lockfile."""
     console = Console()
@@ -510,6 +535,14 @@ def run_resolve(
     if regimes is not None:
         if replay_lock_path is not None:
             raise ValueError("--regimes cannot be combined with --replay-lock")
+        if cache_dir is not None:
+            raise ValueError("--cache-dir is not supported with --regimes")
+        if probe_ep:
+            raise ValueError("--probe-ep is not supported with --regimes")
+        if min_sqnr_db is not None:
+            raise ValueError("--min-sqnr is not supported with --regimes")
+        if min_cosine is not None:
+            raise ValueError("--min-cosine is not supported with --regimes")
         if budget < 1:
             raise ValueError(f"--budget must be >= 1, got {budget}")
         regime_specs, default_regime = _parse_regimes_spec(regimes)
@@ -560,6 +593,14 @@ def run_resolve(
         resolved_out = src_path.with_name(f"{src_path.stem}.resolved.onnx")
 
     if replay_lock_path is not None:
+        if cache_dir is not None:
+            raise ValueError("--cache-dir is not supported with --replay-lock")
+        if probe_ep:
+            raise ValueError("--probe-ep is not supported with --replay-lock")
+        if min_sqnr_db is not None:
+            raise ValueError("--min-sqnr is not supported with --replay-lock")
+        if min_cosine is not None:
+            raise ValueError("--min-cosine is not supported with --replay-lock")
         lock_file = Path(replay_lock_path)
         if not lock_file.is_file():
             raise ValueError(f"Lockfile not found: {replay_lock_path}")
@@ -595,11 +636,18 @@ def run_resolve(
         cache_dir=cache_dir,
         output_path=resolved_out,
         lock_path=resolved_lock,
+        probe_ep=probe_ep,
+        min_sqnr_db=min_sqnr_db,
+        min_cosine=min_cosine,
     )
     table = Table(title="Markat PONNX Resolution")
     table.add_column("Field", style="cyan")
     table.add_column("Value", style="green")
     table.add_row("Backend", result.fingerprint.ep_name)
+    table.add_row(
+        "EP Probed",
+        "yes (--probe-ep)" if probe_ep else "no (unprobed; pass --probe-ep to probe)",
+    )
     table.add_row("Output", str(resolved_out))
     table.add_row("Lockfile", str(resolved_lock))
     table.add_row(
@@ -668,7 +716,9 @@ def run_verify_ponnx(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Markat v0.2: Robotics/AV PyTorch-to-ONNX/QDQ Simplifier")
+    parser = argparse.ArgumentParser(
+        description=f"Markat v{markat.__version__}: Robotics/AV PyTorch-to-ONNX/QDQ Simplifier"
+    )
     parser.add_argument(
         "command",
         nargs="?",
@@ -686,7 +736,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=10, help="Number of denoising steps for Robotics demo")
     parser.add_argument("--min-sqnr", type=float, default=None, help="Minimum target SQNR in dB")
     parser.add_argument("--max-abs", type=float, default=1e-3, help="Maximum allowed absolute error for verify-ponnx")
-    parser.add_argument("--min-cosine", type=float, default=0.999, help="Minimum allowed cosine similarity for verify-ponnx")
+    parser.add_argument("--min-cosine", type=float, default=None, help="Minimum allowed cosine similarity (default 0.999 for verify-ponnx)")
     parser.add_argument("--json", action="store_true", help="Emit JSON output for verify-ponnx")
     parser.add_argument("--threshold", type=float, default=26.0, help="Fault-bisect SQNR threshold in dB")
     parser.add_argument(
@@ -755,6 +805,11 @@ def main() -> None:
         default=None,
         help="JSON file path or inline JSON specifying multi-regime shape buckets for resolve",
     )
+    parser.add_argument(
+        "--probe-ep",
+        action="store_true",
+        help="Run live Execution Provider capability micro-probe during resolve",
+    )
     args = parser.parse_args()
 
     if args.command == "bisect":
@@ -772,14 +827,14 @@ def main() -> None:
                 example_inputs,
                 max_evaluations=args.max_evaluations,
             )
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             parser.error(str(exc))
     elif args.command == "benchmark":
         if not args.model_path:
             parser.error("benchmark requires an ONNX artifact path")
         try:
             run_benchmark(args.model_path, args.warmup, args.iters)
-        except (ValueError, FileNotFoundError) as exc:
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
             parser.error(str(exc))
     elif args.command == "resolve":
         if not args.model_path:
@@ -794,19 +849,25 @@ def main() -> None:
                 cache_dir=args.cache_dir,
                 replay_lock_path=args.replay_lock,
                 regimes=args.regimes,
+                probe_ep=args.probe_ep,
+                min_sqnr_db=args.min_sqnr,
+                min_cosine=args.min_cosine,
             )
-        except (ValueError, FileNotFoundError, KeyError) as exc:
+        except (ValueError, FileNotFoundError, KeyError, RuntimeError) as exc:
             parser.error(str(exc))
     elif args.command == "verify-ponnx":
         if not args.model_path:
             parser.error("verify-ponnx requires a .ponnx artifact path")
-        passed = run_verify_ponnx(
-            args.model_path,
-            min_sqnr_db=45.0 if args.min_sqnr is None else args.min_sqnr,
-            max_abs_err=args.max_abs,
-            min_cosine=args.min_cosine,
-            json_output=args.json,
-        )
+        try:
+            passed = run_verify_ponnx(
+                args.model_path,
+                min_sqnr_db=45.0 if args.min_sqnr is None else args.min_sqnr,
+                max_abs_err=args.max_abs,
+                min_cosine=0.999 if args.min_cosine is None else args.min_cosine,
+                json_output=args.json,
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
+            parser.error(str(exc))
         raise SystemExit(0 if passed else 1)
     elif args.demo_robotics:
         run_robotics_demo(num_steps=args.steps)

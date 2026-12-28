@@ -5,8 +5,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import sys
+import types
+from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
@@ -17,8 +22,10 @@ from markat.backends import (
     clear_ep_probe_cache,
     list_builtin_target_yamls,
     load_target_capability_yaml,
+    maybe_add_openvino_win_libs,
     probe_ep_capabilities,
 )
+from markat.backends import probe as probe_mod
 from markat.config import QuantScheme
 
 
@@ -37,6 +44,12 @@ def test_builtin_target_yamls_load_and_validate() -> None:
         assert profile.name == name
         assert profile.ponnx_precision_candidates
         assert profile.ep_name
+        assert profile.hardware.peak_tflops_fp32 > 0.0
+        assert profile.hardware.memory_bandwidth_gbps > 0.0
+        assert profile.epilogue_producers
+        assert profile.epilogue_consumers
+        assert profile.reformat_producers
+        assert profile.reformat_consumers
 
     mlas = TargetBackendProfile.mlas_cpu()
     assert mlas.ep_name == "CPUExecutionProvider"
@@ -44,6 +57,8 @@ def test_builtin_target_yamls_load_and_validate() -> None:
     assert mlas.conv_dtypes == frozenset({torch.float32})
 
     ov = TargetBackendProfile.openvino_ep_cpu()
+    ov_alias = TargetBackendProfile.openvino_cpu()
+    assert ov == ov_alias
     assert ov.ep_name == "OpenVINOExecutionProvider"
     assert ov.ponnx_precision_candidates == ("int8_static_qdq", "int8_dynamic")
     assert ov.qdq_symmetry == "symmetric_weight_asymmetric_act"
@@ -51,16 +66,25 @@ def test_builtin_target_yamls_load_and_validate() -> None:
     cuda = TargetBackendProfile.cuda_gpu()
     assert cuda.ep_name == "CUDAExecutionProvider"
     assert cuda.ponnx_precision_candidates == ("fp16",)
+    assert cuda.allow_dynamic_quant is False
+
+    trt = TargetBackendProfile.tensorrt_gpu()
+    assert trt.ep_name == "TensorrtExecutionProvider"
+    assert trt.reformat_edge_copies == 2.0
 
     tpu = TargetBackendProfile.tpu_xla()
-    assert tpu.ep_name == "XlaExecutionProvider"
+    assert tpu.ep_name == "JaxXlaExecutionProvider"
     assert tpu.ponnx_precision_candidates == ("bf16",)
     assert tpu.matmul_dtypes == frozenset({torch.float32, torch.bfloat16})
+    assert tpu.int8_kernels is False
 
-    qnn = TargetBackendProfile.from_yaml("qnn_htp")
+    qnn = TargetBackendProfile.qnn_htp()
+    assert qnn == TargetBackendProfile.from_yaml("qnn_htp")
+    assert qnn.ep_name == "QNNExecutionProvider"
     assert qnn.qdq_dialect is QDQDialect.QNN_STATIC_ASYMMETRIC
     assert "If" not in qnn.supported_onnx_ops
     assert QuantScheme.INT8_STATIC_QDQ in qnn.allowed_schemes
+    assert qnn.hardware.name == "qualcomm_htp"
 
 
 def test_yaml_validation_errors(tmp_path: Path) -> None:
@@ -85,50 +109,70 @@ def test_yaml_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Missing required key"):
         load_target_capability_yaml(missing_key)
 
-    bad_qfmt = tmp_path / "qfmt.yaml"
-    bad_qfmt.write_text(
-        "name: x\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\nquant_format: bogus\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="Invalid quant_format"):
-        load_target_capability_yaml(bad_qfmt)
-
-    bad_sym = tmp_path / "sym.yaml"
-    bad_sym.write_text(
-        "name: x\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\nqdq_symmetry: bogus\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="Invalid qdq_symmetry"):
-        load_target_capability_yaml(bad_sym)
-
-    bad_dtype = tmp_path / "dtype.yaml"
-    bad_dtype.write_text(
-        "name: x\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\nmatmul_dtypes: [float64]\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="Invalid dtype"):
-        load_target_capability_yaml(bad_dtype)
-
-    bf16_conv = tmp_path / "bf16_conv.yaml"
-    bf16_conv.write_text(
-        "name: x\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\nconv_dtypes: [bfloat16]\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="ONNX Conv does not admit bfloat16"):
-        load_target_capability_yaml(bf16_conv)
-
-    bad_prec = tmp_path / "prec.yaml"
-    bad_prec.write_text(
-        "name: x\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\nponnx_precision_candidates: [int2]\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="Invalid ponnx precision candidate"):
-        load_target_capability_yaml(bad_prec)
+    cases: list[tuple[str, str, str]] = [
+        ("qfmt.yaml", "quant_format: bogus\n", "Invalid quant_format"),
+        ("sym.yaml", "qdq_symmetry: bogus\n", "Invalid qdq_symmetry"),
+        ("dtype.yaml", "matmul_dtypes: [float64]\n", "Invalid dtype"),
+        ("bf16_conv.yaml", "conv_dtypes: [bfloat16]\n", "ONNX Conv does not admit bfloat16"),
+        ("prec.yaml", "ponnx_precision_candidates: [int2]\n", "Invalid ponnx precision candidate"),
+        ("bool_for_int.yaml", "tile_alignment: true\n", "must be an int"),
+        ("tile_zero.yaml", "tile_alignment: 0\n", "must be >= 1"),
+        ("opset_zero.yaml", "opset_version: 0\n", "must be >= 1"),
+        ("bool_for_float.yaml", "fmha_min_block_sparsity: true\n", "must be a float"),
+        ("sparsity_oob.yaml", "fmha_min_block_sparsity: 1.5\n", "must be <= 1.0"),
+        ("non_bool.yaml", "allow_dynamic_quant: 'yes'\n", "must be a bool"),
+        ("empty_schemes.yaml", "allowed_schemes: []\n", "non-empty list"),
+        ("empty_conv.yaml", "conv_dtypes: []\n", "non-empty list"),
+        ("neg_mem.yaml", "max_peak_memory_bytes: -1.0\n", "must be > 0"),
+        (
+            "bad_hw_type.yaml",
+            "hardware: [1, 2, 3]\n",
+            "must be a mapping",
+        ),
+        (
+            "bad_hw_key.yaml",
+            "hardware: {name: gpu, bogus: 1.0}\n",
+            "Unknown hardware key",
+        ),
+        (
+            "dyn_mismatch_true.yaml",
+            "allow_dynamic_quant: true\nallowed_schemes: [fp32]\n",
+            "allow_dynamic_quant=True requires",
+        ),
+        (
+            "dyn_mismatch_false.yaml",
+            "allow_dynamic_quant: false\nallowed_schemes: [fp32, int8_dynamic]\n",
+            "allow_dynamic_quant=False conflicts",
+        ),
+        (
+            "int8_mismatch.yaml",
+            "int8_kernels: false\nallowed_schemes: [fp32, int8_static_qdq]\n",
+            "int8_kernels=False conflicts",
+        ),
+        (
+            "fp16_no_dtype.yaml",
+            "conv_dtypes: [float32]\nmatmul_dtypes: [float32]\nponnx_precision_candidates: [fp16]\n",
+            "'fp16' in ponnx_precision_candidates requires",
+        ),
+        (
+            "bf16_no_dtype.yaml",
+            "matmul_dtypes: [float32]\nponnx_precision_candidates: [bf16]\n",
+            "'bf16' in ponnx_precision_candidates requires",
+        ),
+    ]
+    base = "name: x\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\n"
+    for fname, extra, pattern in cases:
+        p = tmp_path / fname
+        p.write_text(base + extra, encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            load_target_capability_yaml(p)
 
     custom = tmp_path / "custom.yaml"
     custom.write_text(
         "name: custom_cpu\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\n"
-        "ponnx_precision_candidates: [int8_dynamic, int8_static_qdq]\n",
+        "ponnx_precision_candidates: [int8_dynamic, int8_static_qdq]\n"
+        "allowed_schemes: [fp32, int8_dynamic, int8_static_qdq]\n"
+        "int8_kernels: true\n",
         encoding="utf-8",
     )
     prof = TargetBackendProfile.from_yaml(custom)
@@ -142,17 +186,31 @@ def test_probe_ep_capabilities_cpu_unavailable_and_cache() -> None:
     assert res.active is True
     assert res.supports_int8_dynamic is True
     assert res.supports_int8_static_qdq is True
+    assert res.supports_int8_per_channel is True
+    assert res.supports_int8_asymmetric_qdq is True
     assert "int8_dynamic" in res.supported_precision_candidates
     assert "int8_static_qdq" in res.supported_precision_candidates
 
-    # Cache hit returns identical object.
+    # Cache hit returns identical object for same opset/options.
     assert probe_ep_capabilities("CPUExecutionProvider") is res
+    # Different opset version uses distinct cache entry.
+    res_op18 = probe_ep_capabilities("CPUExecutionProvider", opset_version=18)
+    assert res_op18 is not res
+    assert res_op18.active is True
 
-    # Unavailable EP returns active=False cleanly and is cached.
-    miss = probe_ep_capabilities("NonExistentFakeExecutionProvider")
-    assert miss.active is False
-    assert miss.supported_precision_candidates == ()
-    assert probe_ep_capabilities("NonExistentFakeExecutionProvider") is miss
+    # Invalid opset rejected.
+    with pytest.raises(ValueError, match="opset_version"):
+        probe_ep_capabilities("CPUExecutionProvider", opset_version=0)
+    with pytest.raises(ValueError, match="opset_version"):
+        probe_ep_capabilities("CPUExecutionProvider", opset_version=True)
+
+    # Unavailable EP returns active=False with diagnostics and is NOT cached indefinitely.
+    miss1 = probe_ep_capabilities("NonExistentFakeExecutionProvider")
+    miss2 = probe_ep_capabilities("NonExistentFakeExecutionProvider")
+    assert miss1.active is False
+    assert miss1.supported_precision_candidates == ()
+    assert miss1.diagnostics
+    assert miss1 is not miss2
 
     all_true = EpProbeResult(
         ep_name="TestEP",
@@ -174,9 +232,7 @@ def test_probe_ep_capabilities_cpu_unavailable_and_cache() -> None:
     assert uncached.active is True
 
     # Verify _run_probe rejects mismatched provider and catches runtime exceptions.
-    from markat.backends import probe as probe_mod
     from onnx import TensorProto, helper
-    import numpy as np
 
     bad_graph = helper.make_graph(
         [helper.make_node("NonExistentOpXYZ", ["a"], ["y"])],
@@ -185,7 +241,15 @@ def test_probe_ep_capabilities_cpu_unavailable_and_cache() -> None:
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
     )
     bad_model = probe_mod._make_probe_model(bad_graph)
-    assert probe_mod._run_probe(bad_model, {"a": np.ones((1, 4), dtype=np.float32)}, "CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"}) is False
+    assert (
+        probe_mod._run_probe(
+            bad_model,
+            {"a": np.ones((1, 4), dtype=np.float32)},
+            "CPUExecutionProvider",
+            {"arena_extend_strategy": "kSameAsRequested"},
+        )
+        is False
+    )
 
     ok_graph = helper.make_graph(
         [helper.make_node("Identity", ["a"], ["y"])],
@@ -194,9 +258,118 @@ def test_probe_ep_capabilities_cpu_unavailable_and_cache() -> None:
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
     )
     ok_model = probe_mod._make_probe_model(ok_graph)
-    assert probe_mod._run_probe(ok_model, {"a": np.ones((1, 4), dtype=np.float32)}, "NotActiveProvider", None) is False
+    assert (
+        probe_mod._run_probe(
+            ok_model,
+            {"a": np.ones((1, 4), dtype=np.float32)},
+            "NotActiveProvider",
+            None,
+        )
+        is False
+    )
 
-    # Verify probe_ep_capabilities handles provider_options and missing bf16 cleanly.
+    # Verify probe_ep_capabilities handles provider_options cleanly.
     clear_ep_probe_cache()
-    res_opts = probe_ep_capabilities("CPUExecutionProvider", provider_options={"arena_extend_strategy": "kSameAsRequested"}, use_cache=False)
+    res_opts = probe_ep_capabilities(
+        "CPUExecutionProvider",
+        provider_options={"arena_extend_strategy": "kSameAsRequested"},
+        use_cache=False,
+    )
     assert res_opts.active is True
+    assert callable(maybe_add_openvino_win_libs)
+
+
+def test_run_probe_rejects_silent_cpu_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import onnxruntime as ort
+    from onnx import TensorProto, helper
+
+    recorded_configs: list[tuple[str, str]] = []
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.enable_profiling = False
+            self.profile_file_prefix = ""
+
+        def add_session_config_entry(self, key: str, value: str) -> None:
+            recorded_configs.append((key, value))
+
+    class _FallbackSession:
+        def __init__(self, model_bytes: bytes, sess_options: Any = None, providers: Any = None) -> None:
+            self._prefix = sess_options.profile_file_prefix
+
+        def get_providers(self) -> list[str]:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def run(self, outputs: Any, feed: Any) -> list[np.ndarray]:
+            return [np.ones((1, 4), dtype=np.float32)]
+
+        def end_profiling(self) -> str:
+            prof = Path(f"{self._prefix}_out.json")
+            prof.write_text(
+                json.dumps(
+                    [
+                        {
+                            "cat": "Node",
+                            "name": "MatMul_0",
+                            "args": {"provider": "CPUExecutionProvider", "op_name": "MatMul"},
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            return str(prof)
+
+    monkeypatch.setattr(ort, "SessionOptions", _FakeSessionOptions)
+    monkeypatch.setattr(ort, "InferenceSession", _FallbackSession)
+
+    g = helper.make_graph(
+        [helper.make_node("Identity", ["a"], ["y"])],
+        "fb_probe",
+        [helper.make_tensor_value_info("a", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    model = probe_mod._make_probe_model(g)
+    ok, err = probe_mod._run_probe_checked(
+        model,
+        {"a": np.ones((1, 4), dtype=np.float32)},
+        "CUDAExecutionProvider",
+        None,
+    )
+    assert ok is False
+    assert err is not None and "EP fallback" in err
+    assert ("session.disable_cpu_ep_fallback", "1") in recorded_configs
+
+
+def test_probe_bf16_without_np_bfloat16_and_without_ml_dtypes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_models: list[bytes] = []
+
+    def _capture_probe(
+        model: Any,
+        feed: dict[str, np.ndarray],
+        ep_name: str,
+        provider_options: dict[str, Any] | None,
+    ) -> tuple[bool, str | None]:
+        seen_models.append(model.SerializeToString())
+        return True, None
+
+    monkeypatch.setattr(probe_mod, "_run_probe_checked", _capture_probe)
+    # Force fallback path when ml_dtypes is absent (and stock NumPy has no np.bfloat16).
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    ok_cast, err_cast = probe_mod._probe_matmul_bf16("FakeAccelEP", None, opset_version=19)
+    assert ok_cast is True
+    assert err_cast is None
+    assert len(seen_models) == 1
+
+    # Also test ml_dtypes path explicitly when ml_dtypes.bfloat16 exists.
+    fake_ml_dtypes = types.ModuleType("ml_dtypes")
+    fake_ml_dtypes.bfloat16 = np.float32
+    monkeypatch.setitem(sys.modules, "ml_dtypes", fake_ml_dtypes)
+    ok_direct, err_direct = probe_mod._probe_matmul_bf16("FakeAccelEP", None, opset_version=19)
+    assert ok_direct is True
+    assert err_direct is None
+    assert len(seen_models) == 2

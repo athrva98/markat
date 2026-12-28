@@ -198,7 +198,7 @@ def test_probe_ep_capabilities_xla_without_and_with_tpu(
     clear_ep_probe_cache()
     monkeypatch.setitem(sys.modules, "jax", None)
     monkeypatch.setitem(sys.modules, "jax.numpy", None)
-    res_no_jax = probe_ep_capabilities("XlaExecutionProvider", use_cache=False)
+    res_no_jax = probe_ep_capabilities("JaxXlaExecutionProvider", use_cache=False)
     assert not res_no_jax.active
     assert res_no_jax.supported_precision_candidates == ()
 
@@ -227,10 +227,11 @@ def test_probe_ep_capabilities_xla_without_and_with_tpu(
     fake_jax.numpy = fake_jnp
     fake_jax.devices = lambda backend: ["TPU_0"] if backend == "tpu" else []
     fake_jax.device_put = lambda x, device=None: x
+    fake_jax.jit = lambda fn: fn
 
     monkeypatch.setitem(sys.modules, "jax", fake_jax)
     monkeypatch.setitem(sys.modules, "jax.numpy", fake_jnp)
-    res_tpu = probe_ep_capabilities("XlaExecutionProvider", use_cache=False)
+    res_tpu = probe_ep_capabilities("JaxXlaExecutionProvider", use_cache=False)
     assert res_tpu.active
     assert res_tpu.supports_bf16
     assert res_tpu.supports_fp16

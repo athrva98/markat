@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from math import prod
 import re
 from string import Template
+import struct
 from typing import Any
 
 from markat.resolve.regimes import RegimeManifest
@@ -116,8 +117,8 @@ public:
         return RunnerStatus::kOk;
     }
 
-    void UpdateSceneConditioning(const void* const* sensor_inputs, void* const* scene_cache_arena) {
-        static_cast<void>(TryUpdateSceneConditioning(sensor_inputs, scene_cache_arena));
+    [[nodiscard]] RunnerStatus UpdateSceneConditioning(const void* const* sensor_inputs, void* const* scene_cache_arena) {
+        return TryUpdateSceneConditioning(sensor_inputs, scene_cache_arena);
     }
 
     // Runs at actuator/planner rate (e.g., 50-100 Hz K-step ODE rollout)
@@ -148,15 +149,13 @@ public:
         return RunnerStatus::kOk;
     }
 
-    void RolloutActionTrajectory(
+    [[nodiscard]] RunnerStatus RolloutActionTrajectory(
         float* action_buffer,
         std::size_t action_numel,
         const void* const* scene_cache_arena,
         float* velocity_scratch
     ) {
-        static_cast<void>(
-            TryRolloutActionTrajectory(action_buffer, action_numel, scene_cache_arena, velocity_scratch)
-        );
+        return TryRolloutActionTrajectory(action_buffer, action_numel, scene_cache_arena, velocity_scratch);
     }
 
 private:
@@ -242,15 +241,14 @@ def _resolve_cache_layout(schedule: Mapping[str, Any]) -> tuple[int, int, list[i
             raise ValueError("each scene_cache_tensors entry must be a mapping")
         shape = entry.get("shape")
         if shape is None:
-            elem_count = 0
-        else:
-            if not isinstance(shape, Sequence) or isinstance(shape, (str, bytes)):
-                raise ValueError(f"scene_cache_tensors shape must be a sequence, got {shape!r}")
-            elem_count = 1
-            for dim in shape:
-                if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
-                    raise ValueError(f"scene_cache_tensors shape dims must be positive ints, got {shape!r}")
-                elem_count *= dim
+            raise ValueError("scene_cache_tensors entry must define a non-None 'shape'")
+        if not isinstance(shape, Sequence) or isinstance(shape, (str, bytes)):
+            raise ValueError(f"scene_cache_tensors shape must be a sequence, got {shape!r}")
+        elem_count = 1
+        for dim in shape:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise ValueError(f"scene_cache_tensors shape dims must be positive ints, got {shape!r}")
+            elem_count *= dim
         aligned_sizes.append(_align_up(elem_count * elem_bytes))
 
     return elem_bytes, len(aligned_sizes), aligned_sizes, sum(aligned_sizes)
@@ -273,6 +271,18 @@ def emit_cpp20_runner_header(schedule: Mapping[str, Any]) -> str:
     if not isinstance(scene_inputs, Sequence) or isinstance(scene_inputs, (str, bytes)):
         raise ValueError("schedule scene_inputs must be a sequence")
 
+    try:
+        dt_f32 = struct.unpack("f", struct.pack("f", float(dt)))[0]
+    except OverflowError as exc:
+        raise ValueError(f"schedule dt={dt!r} overflows IEEE-754 float32") from exc
+    if not math.isfinite(dt_f32):
+        raise ValueError(f"schedule dt={dt!r} overflows IEEE-754 float32")
+    if dt_f32 == 0.0:
+        raise ValueError(f"schedule dt={dt!r} underflows to 0.0f in IEEE-754 float32")
+    dt_literal = f"{dt:.9g}f"
+    if float(dt_literal[:-1]) == 0.0:
+        raise ValueError(f"schedule dt={dt!r} rounds to 0.0f")
+
     import markat
 
     cache_buffer_bytes_init = (
@@ -285,9 +295,9 @@ def emit_cpp20_runner_header(schedule: Mapping[str, Any]) -> str:
         t_end=t_end,
         dt=dt,
         num_steps=num_steps,
-        t_start_f=f"{t_start:.8f}f",
-        t_end_f=f"{t_end:.8f}f",
-        dt_f=f"{dt:.8f}f",
+        t_start_f=f"{t_start:.9g}f",
+        t_end_f=f"{t_end:.9g}f",
+        dt_f=dt_literal,
         is_noise_at_one="true" if convention == "noise_at_one" else "false",
         num_scene_inputs=len(scene_inputs),
         cache_count=cache_count,
@@ -524,6 +534,10 @@ def generate_regime_dispatch_header(
         flat_nom = [d for name in input_names for d in spec.input_shapes[name]]
         flat_max = [d for name in input_names for d in spec.max_bounds[name]]
         vol = prod(hi - lo + 1 for lo, hi in zip(flat_min, flat_max))
+        if vol > (1 << 64) - 1:
+            raise ValueError(
+                f"Regime {spec.name!r} bounding volume {vol} exceeds uint64 max {(1 << 64) - 1}"
+            )
         bounds_lines.append(
             f"    {{{enum_name}::{member}, "
             f"{{{', '.join(str(x) for x in flat_min)}}}, "

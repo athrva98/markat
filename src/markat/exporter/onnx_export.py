@@ -23,6 +23,7 @@ import onnxscript
 import torch
 import torch.nn as nn
 
+import markat
 from markat.backends.profiles import TargetBackendProfile
 from markat.exporter.dtype_gating import assert_exportable_dtypes
 from markat.ir.regions import unroll_scan_regions
@@ -393,6 +394,9 @@ class ONNXExportReport:
     #: here forces the affected per-output (and therefore aggregate)
     #: fidelity to the failing sentinel.
     ort_fidelity_mismatches: tuple[str, ...] = ()
+    #: Exact ONNX checker error that triggered an ``optimize=False`` retry
+    #: during export, or ``None`` when no fallback occurred.
+    optimize_fallback_reason: str | None = None
 
     @property
     def is_zero_fallback_single_partition(self) -> bool:
@@ -1698,12 +1702,28 @@ def export_onnx(
     )
     assert onnx_prog is not None
     proto = onnx_prog.model_proto
+    optimize_fallback_reason: str | None = None
     if not use_plugin and _proto_byte_size(proto) < EXTERNAL_DATA_THRESHOLD_BYTES:
         try:
             onnx.checker.check_model(proto)
-        except onnx.checker.ValidationError:
+        except onnx.checker.ValidationError as val_err:
+            err_msg = str(val_err)
+            lower_msg = err_msg.lower()
+            is_missing_initializer = any(
+                tok in lower_msg
+                for tok in ("not in graph", "initializer", "not a graph input", "does not exist")
+            )
+            if not is_missing_initializer:
+                raise
             # onnxscript's optimizer can drop shared-weight initializers when
-            # fusing repeated Conv+BN pairs; retry without optimize=True.
+            # fusing repeated Conv+BN pairs; warn loudly and retry with optimize=False.
+            optimize_fallback_reason = err_msg
+            warnings.warn(
+                "ONNX export with optimize=True failed validation due to a missing "
+                f"initializer ({err_msg}); retrying with optimize=False.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             onnx_prog = torch.onnx.export(
                 onnx_model,
                 onnx_export_inputs,
@@ -1920,6 +1940,7 @@ def export_onnx(
         ort_fidelity_per_output=ort_per_output,
         ort_fidelity_worst_output_index=ort_worst_index,
         ort_fidelity_mismatches=ort_mismatches,
+        optimize_fallback_reason=optimize_fallback_reason,
     )
     return proto, report
 
@@ -2363,7 +2384,7 @@ def export_hoisted_bundle(
         step_rep.num_dequantize_nodes += cache_quantization.cache_count
 
     schedule = {
-        "markat_version": "0.2.0",
+        "markat_version": markat.__version__,
         "target_backend": target_backend.name if target_backend is not None else "generic_onnx",
         "num_steps": rollout_model.num_steps,
         "dt": dt_signed,

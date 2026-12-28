@@ -8,11 +8,25 @@ fmha_min_block_sparsity: 0.25
 allow_dynamic_quant: true
 prefer_custom_sparse_plugin: false
 unroll_fixed_scan: false
+enable_nvdla_stem_checks: false
 opset_version: 19
 quant_format: qdq
 qdq_symmetry: symmetric_weight_asymmetric_act
 int8_kernels: true
 conv_dtypes: [float32]
 matmul_dtypes: [float32]
+supports_fp64_trig: true
 ponnx_precision_candidates: [int8_dynamic]
 allowed_schemes: [fp32, int8_static_qdq, int8_dynamic]
+hardware:
+  name: cpu_avx512
+  peak_tflops_fp32: 1.2
+  memory_bandwidth_gbps: 80.0
+  kernel_launch_overhead_us: 1.5
+epilogue_producers: [matmul, conv2d]
+epilogue_consumers: [add, sub, relu, gelu, silu, sigmoid]
+epilogue_rebate_copies: 2.0
+reformat_producers: [layout, permute, transpose, contiguous, clone]
+reformat_consumers: [matmul, conv2d, sdpa]
+reformat_edge_copies: 0.0
+max_peak_memory_bytes: null

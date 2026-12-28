@@ -822,7 +822,7 @@ def test_bf16_linear_refused_on_generic_ort_cpu_before_export(
 
 
 def test_bf16_linear_refused_on_profile_without_bf16_matmul() -> None:
-    with pytest.raises(ValueError, match="QnnExecutionProvider"):
+    with pytest.raises(ValueError, match="QNNExecutionProvider"):
         assert_exportable_dtypes(_Bf16LinearModel(), TargetBackendProfile.qnn_htp())
 
 
@@ -1084,10 +1084,10 @@ def test_bf16_linear_refused_on_openvino_cpu() -> None:
     model = _Bf16LinearModel().eval()
     openvino = TargetBackendProfile.openvino_cpu()
 
-    with pytest.raises(ValueError, match="CPUExecutionProvider"):
+    with pytest.raises(ValueError, match="OpenVINOExecutionProvider"):
         assert_exportable_dtypes(model, openvino)
 
-    with pytest.raises(ValueError, match="CPUExecutionProvider"):
+    with pytest.raises(ValueError, match="OpenVINOExecutionProvider"):
         export_onnx(
             model,
             torch.randn(2, 8),

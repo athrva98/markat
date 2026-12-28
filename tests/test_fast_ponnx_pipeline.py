@@ -278,15 +278,11 @@ def test_warm_start_wiring_in_simplifier_and_export_ponnx() -> None:
         algebraic=AlgebraicConfig(enable_egraph=True),
         quantization=QuantizationConfig(enabled=False),
         verify_numerics=False,
-        timing_cache=cache,
         cost_surrogate=surrogate,
-        fingerprint=fp,
     )
     simp = MarkatSimplifier(cfg)
-    assert simp.timing_cache is cache
     assert simp.cost_surrogate is surrogate
-    assert simp.fingerprint is fp
-    gm_out, _ = simplify(model, x, config=cfg, timing_cache=cache, cost_surrogate=surrogate, fingerprint=fp)
+    gm_out, _ = simplify(model, x, config=cfg, cost_surrogate=surrogate)
     assert isinstance(gm_out, torch.fx.GraphModule)
 
     # Verify _is_metadata_annotated_fx returns False for unannotated FX and nn.Module.

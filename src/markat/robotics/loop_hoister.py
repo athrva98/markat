@@ -1254,7 +1254,11 @@ def _expression_structural_key(
                     return None
                 if isinstance(resolved, nn.Module) or callable(resolved):
                     return None
-                if key_buffers_by_value and isinstance(resolved, torch.Tensor):
+                if (
+                    key_buffers_by_value
+                    and isinstance(resolved, torch.Tensor)
+                    and not isinstance(resolved, nn.Parameter)
+                ):
                     tensor_key = _constant_tensor_key(resolved)
                     if tensor_key is not None:
                         keys[node] = ("get_attr_value", tensor_key)
@@ -1647,6 +1651,7 @@ def _dedupe_identical_expression_cuts(
     mutated = _mutated_cache_indices(step_gm, varying_count, before)
     mutated = _expand_mutation_through_scene_views(scene_gm, scene_outputs, mutated)
     scene_tainted = _scene_tainted_nodes(scene_gm)
+    scene_modules = dict(scene_gm.named_modules())
     survivors: dict[tuple[Any, ...], int] = {}
     same_node_survivors: dict[int, int] = {}
     kept: list[int] = []
@@ -1670,8 +1675,16 @@ def _dedupe_identical_expression_cuts(
         node_id = id(producer)
         producer_tree = _producer_tree_nodes(producer)
         has_impure = any(
-            node.op in ("call_function", "call_method")
-            and _node_target_name(node.target) in _IMPURE_CONSTANT_NODE_NAMES
+            (
+                node.op in ("call_function", "call_method")
+                and _node_target_name(node.target) in _IMPURE_CONSTANT_NODE_NAMES
+            )
+            or (
+                node.op == "call_module"
+                and not isinstance(
+                    scene_modules.get(str(node.target)), _PURE_STEP_MODULE_TYPES
+                )
+            )
             for node in producer_tree
         )
         if not has_impure and node_id in same_node_survivors:

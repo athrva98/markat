@@ -8,14 +8,13 @@ from __future__ import annotations
 import copy
 import time
 from typing import Any, Sequence
-import warnings
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
 
 from markat.calibration.profiler import CalibrationProfiler, _output_reference_tensor
-from markat.config import _LEGACY_MODE_DEPRECATION_MSG, SimplificationConfig
+from markat.config import SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import (
     ALLOCATOR_META,
@@ -162,9 +161,7 @@ class MarkatSimplifier:
         config: SimplificationConfig | None = None,
         *,
         calibration_cache: dict[tuple[Any, ...], Any] | None = None,
-        timing_cache: Any | None = None,
         cost_surrogate: Any | None = None,
-        fingerprint: Any | None = None,
     ) -> None:
         self.config = config or SimplificationConfig()
         self.cost_model = RooflineCostModel(self.config.hardware)
@@ -174,14 +171,8 @@ class MarkatSimplifier:
             sensitivity_estimator=self.config.quantization.sensitivity_estimator,
         )
         self._calibration_cache = calibration_cache
-        self.timing_cache = (
-            timing_cache if timing_cache is not None else self.config.timing_cache
-        )
         self.cost_surrogate = (
             cost_surrogate if cost_surrogate is not None else self.config.cost_surrogate
-        )
-        self.fingerprint = (
-            fingerprint if fingerprint is not None else self.config.fingerprint
         )
 
     def _calibration_cache_key(
@@ -375,13 +366,6 @@ class MarkatSimplifier:
             getattr(bisect_selection, "force_fp32_layers", None) or ()
         )
         allocator = RewriteKeyAllocator()
-
-        if not self.config.unified_egraph_mode or not self.config.algebraic.unified_egraph_mode:
-            warnings.warn(
-                _LEGACY_MODE_DEPRECATION_MSG,
-                DeprecationWarning,
-                stacklevel=2,
-            )
 
         # 1. Frontend ingestion & baseline telemetry
         frontend_timer = _phase_timer_start(
@@ -760,16 +744,12 @@ def simplify(
     dynamic_shapes: Any | None = None,
     bisect_selection: Any | None = None,
     *,
-    timing_cache: Any | None = None,
     cost_surrogate: Any | None = None,
-    fingerprint: Any | None = None,
 ) -> tuple[fx.GraphModule, SimplificationReport]:
     """Simplify a PyTorch model algebraically, structurally, and with mixed-precision quantization."""
     return MarkatSimplifier(
         config=config,
-        timing_cache=timing_cache,
         cost_surrogate=cost_surrogate,
-        fingerprint=fingerprint,
     ).simplify(
         model,
         example_inputs=example_inputs,

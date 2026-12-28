@@ -158,7 +158,17 @@ def _translate_torchscript_static(script_mod: torch.jit.ScriptModule) -> fx.Grap
             val_map[outs[0]] = fx_graph.call_function(operator.mul, (a, b))
         elif kind in ("aten::div", "aten::div_"):
             a, b = val_map[ins[0]], val_map[ins[1]]
-            val_map[outs[0]] = fx_graph.call_function(operator.truediv, (a, b))
+            rounding_mode = val_map.get(ins[2]) if len(ins) > 2 else None
+            if rounding_mode is None:
+                val_map[outs[0]] = fx_graph.call_function(operator.truediv, (a, b))
+            elif rounding_mode in ("trunc", "floor"):
+                val_map[outs[0]] = fx_graph.call_function(
+                    torch.div, (a, b), {"rounding_mode": rounding_mode}
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported rounding_mode {rounding_mode!r} on TorchScript node {kind!r}"
+                )
         elif kind == "aten::addmm":
             bias, mat1, mat2 = val_map[ins[0]], val_map[ins[1]], val_map[ins[2]]
             val_map[outs[0]] = fx_graph.call_function(torch.addmm, (bias, mat1, mat2))
@@ -313,6 +323,11 @@ def _unwrap_exported_program(ep: torch.export.ExportedProgram) -> fx.GraphModule
         if node.op == "call_module" and str(node.target) == "_guards_fn":
             continue
         if node.op == "call_function" and _is_export_guard_assert(node.target):
+            if node.users:
+                raise RuntimeError(
+                    f"Cannot skip data-dependent assertion node {node.name!r} "
+                    f"({node.target}) with downstream users {[u.name for u in node.users]}"
+                )
             continue
         if (
             node.op == "output"
@@ -444,8 +459,13 @@ def ingest_model(
                     gm = make_fx(model)(*example_inputs)
                 gm.eval()
                 return gm
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, NotImplementedError, AttributeError) as make_fx_err:
+                warnings.warn(
+                    f"make_fx failed for ScriptModule ({type(make_fx_err).__name__}: "
+                    f"{_shorten_trace_error(make_fx_err)}); falling back to static TorchScript translation.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         return _translate_torchscript_static(model)
 
     # 3. Clone regular nn.Module / fx.GraphModule so caller's model is untouched.
@@ -468,7 +488,8 @@ def ingest_model(
         )
         return _unwrap_exported_program(ep)
 
-    # 5. Default ("auto" or "fx"): try module-preserving MarkatTracer first, fall back to torch.export
+    # 5. Default ("auto" or "fx"): try module-preserving MarkatTracer first;
+    #    only fall back to torch.export when frontend="auto".
     try:
         tracer = MarkatTracer()
         graph = tracer.trace(cloned)
@@ -476,6 +497,10 @@ def ingest_model(
         gm.eval()
         return gm
     except Exception as trace_err:
+        if frontend == "fx":
+            raise RuntimeError(
+                f"Symbolic tracing failed with frontend='fx' ({type(trace_err).__name__}: {trace_err})."
+            ) from trace_err
         if example_inputs is not None:
             ep = torch.export.export(
                 cloned, example_inputs, strict=False, dynamic_shapes=dynamic_shapes

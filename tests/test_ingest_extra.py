@@ -107,9 +107,33 @@ def test_torchscript_with_inputs_falls_back_when_make_fx_fails(
     torch.manual_seed(183)
     scripted = torch.jit.script(_NestedScript().eval())
     x = torch.randn(2, 4)
-    gm = ingest_model(scripted, example_inputs=(x,))
+    with pytest.warns(RuntimeWarning, match="make_fx failed"):
+        gm = ingest_model(scripted, example_inputs=(x,))
     with torch.no_grad():
         assert torch.allclose(scripted(x), gm(x), atol=1e-6)
+
+
+def test_frontend_fx_fails_loudly_without_export_fallback() -> None:
+    class _DataDep(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.sum().item() > 0:
+                return x + 1.0
+            return x - 1.0
+
+    with pytest.raises(RuntimeError, match="frontend='fx'"):
+        ingest_model(_DataDep().eval(), example_inputs=(torch.randn(2, 4),), frontend="fx")
+
+
+def test_script_div_rounding_mode_and_invalid_mode() -> None:
+    class _FloorDiv(nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.div(x, y, rounding_mode="floor")
+
+    scripted = torch.jit.script(_FloorDiv().eval())
+    gm = _translate_torchscript_static(scripted)
+    x = torch.tensor([5.0, -5.0, 7.0])
+    y = torch.tensor([2.0, 2.0, 3.0])
+    assert torch.equal(scripted(x, y), gm(x, y))
 
 
 class _NestedOnlyBuffer(nn.Module):
