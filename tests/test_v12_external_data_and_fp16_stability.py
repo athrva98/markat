@@ -376,7 +376,7 @@ def test_resolve_cache_stream_hash_for_large_proto(monkeypatch, tmp_path: Path) 
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
         initializer=[w_raw, w_float],
     )
-    m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+    m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
 
     h_stream_1 = _stream_model_hash(m)
     h_stream_2 = _stream_model_hash(m)
@@ -420,7 +420,7 @@ def test_ort_ep_oracle_spills_large_proto_to_external_data(monkeypatch) -> None:
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
         initializer=[w],
     )
-    m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+    m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
 
     monkeypatch.setattr(mat_mod, "EXTERNAL_DATA_THRESHOLD_BYTES", 1)
     oracle = OrtEpOracle(providers=["CPUExecutionProvider"])
@@ -557,6 +557,7 @@ def test_stage2_baseline_prec_seed_and_noisy_init_rejection() -> None:
 
     pm = helper.make_model(
         g,
+        ir_version=10,
         opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
     )
 
