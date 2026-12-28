@@ -266,9 +266,9 @@ def _run_ort_outputs(
     primary_ep = _provider_name(eps[0])
     strict_eps = [eps[0]] if primary_ep != "CPUExecutionProvider" else eps
     if primary_ep == "OpenVINOExecutionProvider":
-        from markat.benchmark.oracle import _maybe_add_openvino_win_libs
+        from markat.backends.probe import maybe_add_openvino_win_libs
 
-        _maybe_add_openvino_win_libs([primary_ep])
+        maybe_add_openvino_win_libs([primary_ep])
     try:
         import onnxruntime as ort
     except Exception as exc:

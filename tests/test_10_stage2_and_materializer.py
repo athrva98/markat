@@ -1,7 +1,7 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for Stage-2 parity fail-closed + CPU fallback and materializer cast guards."""
+"""Regression tests for Stage-2 parity fail-closed without CPU fallback and materializer cast guards."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper
 import onnxruntime as ort
+import pytest
 
 from markat.benchmark.oracle import LatencyStats
 from markat.ponnx.materializer import _eliminate_redundant_cast_pairs
@@ -93,8 +94,8 @@ def test_run_ort_outputs_falls_back_to_cpu_when_custom_provider_fails(monkeypatc
 
     monkeypatch.setattr(ort, "InferenceSession", _flaky_session)
     x = np.array([3.0, 4.0], dtype=np.float32)
-    out = _run_ort_outputs(model, {"x": x}, providers=["FakeBrokenExecutionProvider"])
-    assert out is None
+    with pytest.raises(RuntimeError, match="FakeBrokenExecutionProvider"):
+        _run_ort_outputs(model, {"x": x}, providers=["FakeBrokenExecutionProvider"])
     assert seen_providers == [["FakeBrokenExecutionProvider"]]
 
 
@@ -111,7 +112,7 @@ def test_resolve_whole_graph_fails_closed_when_candidate_unverifiable(monkeypatc
             is_bad = any(n.op_type == "Div" for n in model.graph.node)
             return _stats(1.0 if is_bad else 10.0)
 
-    def _fake_run(model: onnx.ModelProto, input_feed: object, providers=None):
+    def _fake_run(model: onnx.ModelProto, input_feed: object, providers=None, *, is_baseline: bool = False):
         if any(n.op_type == "Div" for n in model.graph.node):
             return None
         return [np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)]

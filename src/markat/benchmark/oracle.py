@@ -425,21 +425,9 @@ def _provider_name(entry: str | tuple[str, dict[str, Any]]) -> str:
 def _maybe_add_openvino_win_libs(
     providers: Sequence[str | tuple[str, dict[str, Any]]],
 ) -> None:
-    if sys.platform != "win32":
-        return
-    if not any(_provider_name(entry) == "OpenVINOExecutionProvider" for entry in providers):
-        return
-    try:
-        from onnxruntime.tools import add_openvino_win_libs as ov_libs
+    from markat.backends.probe import maybe_add_openvino_win_libs
 
-        ov_libs.add_openvino_libs_to_path()
-    except (ImportError, AttributeError) as exc:
-        warnings.warn(
-            "Failed to register OpenVINO Windows runtime libraries via "
-            f"onnxruntime.tools.add_openvino_win_libs: {exc}",
-            RuntimeWarning,
-            stacklevel=2,
-        )
+    maybe_add_openvino_win_libs(providers)
 
 
 def _normalize_providers(
