@@ -12,8 +12,8 @@ using :data:`markat.benchmark.oracle.ORACLE_PRESETS` (``cpu_mlas``,
 Supports:
 * Local execution on CPU/GPU/TPU backends via :func:`create_oracle` (or
   :class:`MockRuntimeOracle` with ``--oracle mock`` for deterministic smoke runs).
-* Headless ``google-colab-cli`` dispatch (``--dispatch colab --gpu T4|L4|A100``
-  or ``--dispatch colab --tpu v5e1``) with ``colab usage`` preflight,
+* Headless ``google-colab-cli`` dispatch (``--dispatch colab --gpu T4|L4|G4|A100|H100``
+  or ``--dispatch colab --tpu v5e1|v6e1``) with ``colab usage`` preflight,
   ``colab new`` / ``colab upload`` / ``colab exec`` / ``colab download`` /
   ``colab stop`` (or ``colab run``) and automatic VM teardown.
 * Emitting a structured ``markat-hw-speedup-proof/v1`` JSON proof + Markdown
