@@ -236,6 +236,7 @@ def resolve_ponnx(
     disk_backed_threshold_bytes: int = DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
     target_profile: TargetBackendProfile | None = None,
     probe_ep: bool = False,
+    max_parity_bisect_probes: int = 24,
 ) -> ResolvePipelineResult:
     """Resolve a ``.ponnx`` model end-to-end and emit ``.onnx`` + ``.ponnx.lock.json``."""
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
@@ -394,6 +395,7 @@ def resolve_ponnx(
                     check_output_finite=check_output_finite,
                     min_sqnr_db=min_sqnr_db,
                     min_cosine=min_cosine,
+                    max_parity_bisect_probes=max_parity_bisect_probes,
                     extra_seeds=extra_seeds or None,
                     allowed_candidates_by_group=allowed_candidates_by_group,
                     base_dir=workspace.work_dir,
@@ -471,6 +473,7 @@ def resolve_ponnx(
                 check_output_finite=check_output_finite,
                 min_sqnr_db=min_sqnr_db,
                 min_cosine=min_cosine,
+                max_parity_bisect_probes=max_parity_bisect_probes,
                 extra_seeds=extra_seeds or None,
                 allowed_candidates_by_group=allowed_candidates_by_group,
             )
@@ -484,6 +487,7 @@ def resolve_ponnx(
             "evaluations_used": stage2_result.evaluations_used,
             "fell_back_to_baseline": stage2_result.fell_back_to_baseline,
             "rejected_for_parity": stage2_result.rejected_for_parity,
+            "bisect_probes_used": stage2_result.bisect_probes_used,
             "target_profile_name": active_profile.name if active_profile is not None else None,
             "legality_candidates_filtered": legality_filtered,
             "backend_seeds_generated": backend_seed_count,
