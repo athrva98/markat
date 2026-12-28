@@ -13,6 +13,7 @@ An automated agent MUST **STOP ALL WORK**, leave the PR in **Draft** status, and
 1. **Two-strike failure limit:** Two consecutive attempts to reproduce a failure or fix a failing test do not succeed. Do not guess a third time.
 2. **External runtime dependency:** Reproducing or verifying the change requires hardware, OS, or runtime versions unavailable in the current environment (for example, Hexagon QNN HTP or Jetson Orin NVDLA). Before halting for missing GPU or TPU hardware, check whether `google-colab-cli` (`colab`) is available and authenticated locally; only halt if `colab` is unavailable, unauthenticated, out of quota, or cannot provision the required target runtime.
 3. **Protected review prompt & policy guards:** Any modification to `docs/policy/review_agent_prompt.md`, `.github/CODEOWNERS`, or `.github/workflows/governance-guard.yml` requires explicit human approval from `@athrva98`. Leave the PR in **Draft** status; never apply approval labels and never merge autonomously.
+4. **Post-`max_rounds` review failure:** A `REJECT` on the post-`max_rounds` Final Diff-Scoped Verification Pass stops autonomous remediation and escalates the PR in Draft status to a human with the full review history.
 
 When halted, post a structured **HALT Report** in the PR description containing: exact commands run, raw error output, files inspected, and the blocking reason.
 
@@ -122,7 +123,7 @@ When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_g
 - **Preflight evidence:** the reviewer verifies preflight was run — its
   log/output included in the evidence.
 - The reviewer's verdict is a hard gate: `changes` / `REJECT` means fix EVERY finding (including nits) and re-verify locally (Phase 4 again), then re-review.
-- Maximum **two** review rounds; a third blocking verdict triggers HALT condition 0.4 and the PR goes to a human with the full history.
+- Full open-ended adversarial audits are capped at **`max_rounds`**: default **2** for normal PRs; `@athrva98` may authorize up to **4** for a comprehensive audit (recorded in the tracking issue or PR description). After the `max_rounds` fixer commit passes the full Phase 4 verification gate, run **1 Final Diff-Scoped Verification Pass** per `docs/policy/review_agent_prompt.md` verifying only that (a) every finding from round `max_rounds` is completely fixed (with real behavioral tests for code/behavior changes, and verified text/evidence checks for doc-only or comment-only findings) and (b) `git diff <round_max_rounds_reviewed_sha>..HEAD` and its direct callers/callees introduced zero new defects (`BLOCKER` or `NIT`) and zero regressions (no speculative new nits on untouched code outside the fix diff). Round count, `max_rounds`, and pass mode are recorded under `Review comments` in the PR's `## Phase 5 Review` section (reviewer-record enforced, not currently validated by `scripts/policy_check.py`). A `REJECT` on the post-`max_rounds` verification pass triggers Hard HALT #4 and the PR goes to a human with the full history.
 - **Exit gate:** A recorded reviewer verdict of **approve** with `0` open blockers and `0` open nits on the final tree.
 
 ### Phase 6: Pull Request & Evidence Submission

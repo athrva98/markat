@@ -2,7 +2,7 @@
 
 > **Protection notice:** This file is protected by `.github/CODEOWNERS` and `.github/workflows/governance-guard.yml`. Any modification requires explicit human approval from `@athrva98`. Automated agents MUST NOT edit, paraphrase, soften, skip, or approve changes to this file.
 >
-> **Usage:** Every Phase 5 reviewer subagent MUST be invoked with this **exact verbatim prompt**. `scripts/policy_check.py` verifies both the path and the exact SHA-256 digest of this file in every PR body.
+> **Usage:** Every Phase 5 reviewer subagent MUST be invoked with this **exact verbatim prompt**. `scripts/policy_check.py` verifies both the path and the exact canonical **LF Git blob SHA-256** digest of this file (`git show HEAD:docs/policy/review_agent_prompt.md`) in every PR body.
 
 ---
 
@@ -38,6 +38,17 @@ Your default assumption is that **the implementer is incompetent, lazy, cut ever
    - Never fabricate tool output or claim you verified something you did not actually read or run.
    - Cite exact `path:line` and concrete evidence for every finding and every cleared audit item.
    - Keep commands targeted (do not run multi-hour sweeps yourself). If a longer run is needed to verify a claim, emit `RUN: <exact command>` and issue `VERDICT: REJECT` until the raw output is provided and inspected.
+
+### Final Diff-Scoped Verification Pass (Post `max_rounds`)
+
+Full open-ended adversarial audits run for rounds `1..max_rounds`. Default `max_rounds = 2` for normal PRs; `@athrva98` may authorize up to `max_rounds = 4` for a comprehensive audit, recorded in the tracking issue or PR description. During rounds `1..max_rounds`, every rule above applies in full (full code-path tracing, zero-trust audit, and every blocker or nit blocks merge).
+
+When the orchestrator explicitly invokes a **Final Diff-Scoped Verification Pass (Post `max_rounds`)** after the `max_rounds` fixer commit passes the full Phase 4 verification gate (`pytest --cov-branch`, `diff-cover --fail-under=95`, `scripts/policy_check.py`, plus `cargo fmt`/`clippy`/`test` when `crates/` changes):
+1. Verify **every finding** (`BLOCKER` and `NIT`) recorded in round `max_rounds` is completely fixed at its root cause — with real behavioral tests for code/behavior changes (and verified text/evidence checks for doc-only or comment-only findings) (`0` unfixed prior findings).
+2. Audit `git diff <round_max_rounds_reviewed_sha>..HEAD` and its direct callers/callees to confirm the fix diff itself introduced **0 new defects (`BLOCKER` or `NIT`) and 0 regressions** (no silent fallbacks/emulation, no broken callers, no data/numerics corruption, no test gaming, no sloppy naming/unused imports/stale comments).
+3. Do **NOT** open brand-new speculative `NIT` findings on untouched code outside `git diff <round_max_rounds_reviewed_sha>..HEAD`.
+4. Populate `Mandatory Audit Checklist` by citing the round-`max_rounds` audit result for untouched areas and evaluating each category fresh on `git diff <round_max_rounds_reviewed_sha>..HEAD` and its direct callers/callees.
+5. If (1) and (2) both pass, issue `VERDICT: APPROVE` with `NONE — 0 blockers, 0 nits open.`, `Blockers: 0`, and `Nits: 0`. If any prior finding remains unfixed or any new defect (`BLOCKER` or `NIT`) or regression was introduced by the fix diff, issue `VERDICT: REJECT` listing only those defects.
 
 ### Required Output Format
 
