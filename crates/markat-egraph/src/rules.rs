@@ -173,8 +173,8 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
     "multistream_zipper_unbatch",
 ];
 
-/// Ported external pass rules for unified e-graph mode (MKT-1826, MKT-1850).
-pub const UNIFIED_PORTED_RULE_NAMES: [&str; 44] = [
+/// Ported external pass rules for unified e-graph mode (MKT-1826, MKT-1850, MKT-1703).
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 50] = [
     "detach_elision",
     "decomposed_silu_to_silu_left",
     "decomposed_silu_to_silu_right",
@@ -191,7 +191,13 @@ pub const UNIFIED_PORTED_RULE_NAMES: [&str; 44] = [
     "neg_sub_swap",
     "sqrt_square_to_abs",
     "add_sub_cancel_right",
+    "add_sub_cancel_left",
     "sub_add_cancel_right",
+    "sub_add_cancel_left",
+    "add_mul_factor_left",
+    "add_mul_factor_right",
+    "add_mul_factor_left_right",
+    "add_mul_factor_right_left",
     "decomposed_hardswish_to_hardswish",
     "linear_bias_add_fold",
     "conv1d_bias_add_fold",
@@ -643,9 +649,43 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
         "add_sub_cancel_right" => {
             Pattern::op("sub", vec![Pattern::op("add", vec![x, y.clone()]), y])
         }
+        "add_sub_cancel_left" => {
+            Pattern::op("sub", vec![Pattern::op("add", vec![y.clone(), x]), y])
+        }
         "sub_add_cancel_right" => {
             Pattern::op("add", vec![Pattern::op("sub", vec![x, y.clone()]), y])
         }
+        "sub_add_cancel_left" => {
+            Pattern::op("add", vec![x.clone(), Pattern::op("sub", vec![y, x])])
+        }
+        "add_mul_factor_left" => Pattern::op(
+            "add",
+            vec![
+                Pattern::op("mul", vec![Pattern::var("c"), x]),
+                Pattern::op("mul", vec![Pattern::var("c"), y]),
+            ],
+        ),
+        "add_mul_factor_right" => Pattern::op(
+            "add",
+            vec![
+                Pattern::op("mul", vec![x, Pattern::var("c")]),
+                Pattern::op("mul", vec![y, Pattern::var("c")]),
+            ],
+        ),
+        "add_mul_factor_left_right" => Pattern::op(
+            "add",
+            vec![
+                Pattern::op("mul", vec![Pattern::var("c"), x]),
+                Pattern::op("mul", vec![y, Pattern::var("c")]),
+            ],
+        ),
+        "add_mul_factor_right_left" => Pattern::op(
+            "add",
+            vec![
+                Pattern::op("mul", vec![x, Pattern::var("c")]),
+                Pattern::op("mul", vec![Pattern::var("c"), y]),
+            ],
+        ),
         "decomposed_hardswish_to_hardswish" => Pattern::op(
             "mul",
             vec![
@@ -3553,12 +3593,73 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             }
             return None;
         }
-        "add_sub_cancel_right" | "sub_add_cancel_right" => {
-            let m = meta(eg, cid);
-            if is_float_dtype_tag(dtype_tag_of(&m.dtype)) || is_complex_meta(&m) {
-                return None;
-            }
-            return Some(x);
+        "add_sub_cancel_right" => {
+            return apply_add_sub_cancel(eg, cid, x, y?, CancelForm::AddSubRight);
+        }
+        "add_sub_cancel_left" => {
+            return apply_add_sub_cancel(eg, cid, x, y?, CancelForm::AddSubLeft);
+        }
+        "sub_add_cancel_right" => {
+            return apply_add_sub_cancel(eg, cid, x, y?, CancelForm::SubAddRight);
+        }
+        "sub_add_cancel_left" => {
+            return apply_add_sub_cancel(eg, cid, y?, x, CancelForm::SubAddLeft);
+        }
+        "add_mul_factor_left" => {
+            return apply_add_mul_factor(
+                eg,
+                cid,
+                subst_get(subst, "c")?,
+                x,
+                y?,
+                FactorForm {
+                    lhs_c_left: true,
+                    rhs_c_left: true,
+                    emit_c_left: true,
+                },
+            );
+        }
+        "add_mul_factor_right" => {
+            return apply_add_mul_factor(
+                eg,
+                cid,
+                subst_get(subst, "c")?,
+                x,
+                y?,
+                FactorForm {
+                    lhs_c_left: false,
+                    rhs_c_left: false,
+                    emit_c_left: false,
+                },
+            );
+        }
+        "add_mul_factor_left_right" => {
+            return apply_add_mul_factor(
+                eg,
+                cid,
+                subst_get(subst, "c")?,
+                x,
+                y?,
+                FactorForm {
+                    lhs_c_left: true,
+                    rhs_c_left: false,
+                    emit_c_left: true,
+                },
+            );
+        }
+        "add_mul_factor_right_left" => {
+            return apply_add_mul_factor(
+                eg,
+                cid,
+                subst_get(subst, "c")?,
+                x,
+                y?,
+                FactorForm {
+                    lhs_c_left: false,
+                    rhs_c_left: true,
+                    emit_c_left: true,
+                },
+            );
         }
         "decomposed_hardswish_to_hardswish" => {
             let is_close = |v_name: &str, target: f64| -> bool {
@@ -6297,6 +6398,306 @@ fn same_float_dtype(a: &Option<String>, b: &Option<String>) -> bool {
 
 fn is_scalar_shape(shape: &Option<Vec<Dim>>) -> bool {
     matches!(shape.as_deref(), Some([]) | Some([Dim::Int(1)]))
+}
+
+#[derive(Clone, Copy)]
+enum CancelForm {
+    AddSubRight,
+    AddSubLeft,
+    SubAddRight,
+    SubAddLeft,
+}
+
+#[derive(Clone, Copy)]
+struct FactorForm {
+    lhs_c_left: bool,
+    rhs_c_left: bool,
+    emit_c_left: bool,
+}
+
+/// Shared dtype, shape, and NaN/Inf/interval soundness guard for exact-shape
+/// elementwise algebraic rules on float and integer tensors (MKT-1703).
+fn exact_dtype_and_shape_guard(
+    cid_meta: &ClassMeta,
+    inner_metas: &[&ClassMeta],
+    operand_metas: &[&ClassMeta],
+) -> Option<String> {
+    let outer_tag = dtype_tag_of(&cid_meta.dtype);
+    if outer_tag.is_empty() || outer_tag == "bool" || is_complex_meta(cid_meta) {
+        return None;
+    }
+    let outer_shape = cid_meta.shape.as_ref()?;
+    for im in inner_metas {
+        if dtype_tag_of(&im.dtype) != outer_tag || im.shape.as_ref() != Some(outer_shape) {
+            return None;
+        }
+    }
+    for om in operand_metas {
+        if dtype_tag_of(&om.dtype) != outer_tag || om.shape.as_ref() != Some(outer_shape) {
+            return None;
+        }
+        if om.scalar_val.is_some_and(|v| !v.is_finite()) {
+            return None;
+        }
+        if om
+            .const_bounds
+            .is_some_and(|(max_abs, _, _)| !max_abs.is_finite())
+        {
+            return None;
+        }
+        if om
+            .interval
+            .is_some_and(|iv| interval_has_nan(iv) || !interval_is_finite_valid(iv))
+        {
+            return None;
+        }
+    }
+    Some(outer_tag.to_string())
+}
+
+/// Apply `add`/`sub` cancellation rules with strict dtype, shape, and
+/// NaN/Inf/interval safety guards (MKT-1703):
+/// - `add_sub_cancel_right`: `sub(add(x, y), y) -> x`
+/// - `add_sub_cancel_left`:  `sub(add(y, x), y) -> x`
+/// - `sub_add_cancel_right`: `add(sub(x, y), y) -> x`
+/// - `sub_add_cancel_left`:  `add(x, sub(y, x)) -> y`
+fn apply_add_sub_cancel(
+    eg: &mut EGraph,
+    cid: usize,
+    surviving: usize,
+    cancelled: usize,
+    form: CancelForm,
+) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    let surv_root = eg.find(surviving);
+    let canc_root = eg.find(cancelled);
+    if surv_root == cid_root {
+        return None;
+    }
+    let (outer_op, inner_op, outer_canc_left, inner_canc_left) = match form {
+        CancelForm::AddSubRight => ("sub", "add", false, false),
+        CancelForm::AddSubLeft => ("sub", "add", false, true),
+        CancelForm::SubAddRight => ("add", "sub", false, false),
+        CancelForm::SubAddLeft => ("add", "sub", true, false),
+    };
+    let cid_meta = meta(eg, cid_root);
+    let surv_meta = meta(eg, surv_root);
+    let canc_meta = meta(eg, canc_root);
+
+    let inner_root = nodes_of(eg, cid_root).into_iter().find_map(|outer| {
+        if outer.op != outer_op || outer.args.len() != 2 {
+            return None;
+        }
+        let (outer_canc, outer_inner) = if outer_canc_left {
+            (eg.find(outer.args[0]), eg.find(outer.args[1]))
+        } else {
+            (eg.find(outer.args[1]), eg.find(outer.args[0]))
+        };
+        if outer_canc != canc_root {
+            return None;
+        }
+        let matched_inner = nodes_of(eg, outer_inner).into_iter().any(|inner| {
+            if inner.op != inner_op || inner.args.len() != 2 {
+                return false;
+            }
+            let (inner_canc, inner_surv) = if inner_canc_left {
+                (eg.find(inner.args[0]), eg.find(inner.args[1]))
+            } else {
+                (eg.find(inner.args[1]), eg.find(inner.args[0]))
+            };
+            inner_canc == canc_root && inner_surv == surv_root
+        });
+        if matched_inner {
+            Some(outer_inner)
+        } else {
+            None
+        }
+    })?;
+
+    let inner_meta = meta(eg, inner_root);
+    let outer_tag =
+        exact_dtype_and_shape_guard(&cid_meta, &[&inner_meta], &[&surv_meta, &canc_meta])?;
+
+    if is_float_dtype_tag(&outer_tag) {
+        let max_finite = float_extremes(&outer_tag).map_or(f64::MAX, |e| e.0);
+        let unit_roundoff = float_unit_roundoff(&outer_tag);
+        if surv_meta
+            .const_bounds
+            .is_some_and(|(max_abs, _, _)| max_abs > max_finite)
+            || canc_meta
+                .const_bounds
+                .is_some_and(|(max_abs, _, _)| max_abs > max_finite)
+        {
+            return None;
+        }
+        if surv_meta.interval.is_some() || canc_meta.interval.is_some() {
+            let is = derived_interval(&surv_meta)?;
+            let ic = derived_interval(&canc_meta)?;
+            if interval_max_abs(is) > max_finite || interval_max_abs(ic) > max_finite {
+                return None;
+            }
+            let inner_iv = if inner_op == "add" {
+                interval_add(is, ic)
+            } else {
+                (is.0 - ic.1, is.1 - ic.0)
+            };
+            if !interval_is_finite_valid(inner_iv) || interval_max_abs(inner_iv) > max_finite {
+                return None;
+            }
+            let sum_mag = interval_max_abs(is) + interval_max_abs(ic);
+            let err_bound = 2.0 * unit_roundoff * sum_mag;
+            let res_mag = interval_max_abs(is);
+            if (res_mag > 0.0 && err_bound / res_mag > 0.05) || (res_mag == 0.0 && err_bound > 0.05)
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(surviving)
+}
+
+/// Factor an identical finite scalar constant out of a sum of products
+/// (MKT-1703):
+/// - `add_mul_factor_left`:       `add(mul(c, x), mul(c, y)) -> mul(c, add(x, y))`
+/// - `add_mul_factor_right`:      `add(mul(x, c), mul(y, c)) -> mul(add(x, y), c)`
+/// - `add_mul_factor_left_right`: `add(mul(c, x), mul(y, c)) -> mul(c, add(x, y))`
+/// - `add_mul_factor_right_left`: `add(mul(x, c), mul(c, y)) -> mul(c, add(x, y))`
+fn apply_add_mul_factor(
+    eg: &mut EGraph,
+    cid: usize,
+    c: usize,
+    x: usize,
+    y: usize,
+    form: FactorForm,
+) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    let c_root = eg.find(c);
+    let x_root = eg.find(x);
+    let y_root = eg.find(y);
+    if x_root == cid_root || y_root == cid_root {
+        return None;
+    }
+
+    let c_meta = meta(eg, c_root);
+    let c_val = c_meta.scalar_val?;
+    if !c_meta.is_const || !c_val.is_finite() || !is_scalar_shape(&c_meta.shape) {
+        return None;
+    }
+
+    let cid_meta = meta(eg, cid_root);
+    let x_meta = meta(eg, x_root);
+    let y_meta = meta(eg, y_root);
+
+    let (lhs_root, rhs_root) = nodes_of(eg, cid_root).into_iter().find_map(|outer| {
+        if outer.op != "add" || outer.args.len() != 2 {
+            return None;
+        }
+        let lhs = eg.find(outer.args[0]);
+        let rhs = eg.find(outer.args[1]);
+        let lhs_ok = nodes_of(eg, lhs).into_iter().any(|n| {
+            n.op == "mul"
+                && n.args.len() == 2
+                && if form.lhs_c_left {
+                    eg.find(n.args[0]) == c_root && eg.find(n.args[1]) == x_root
+                } else {
+                    eg.find(n.args[0]) == x_root && eg.find(n.args[1]) == c_root
+                }
+        });
+        let rhs_ok = nodes_of(eg, rhs).into_iter().any(|n| {
+            n.op == "mul"
+                && n.args.len() == 2
+                && if form.rhs_c_left {
+                    eg.find(n.args[0]) == c_root && eg.find(n.args[1]) == y_root
+                } else {
+                    eg.find(n.args[0]) == y_root && eg.find(n.args[1]) == c_root
+                }
+        });
+        if lhs_ok && rhs_ok {
+            Some((lhs, rhs))
+        } else {
+            None
+        }
+    })?;
+
+    let lhs_meta = meta(eg, lhs_root);
+    let rhs_meta = meta(eg, rhs_root);
+    let outer_tag =
+        exact_dtype_and_shape_guard(&cid_meta, &[&lhs_meta, &rhs_meta], &[&x_meta, &y_meta])?;
+
+    let c_tag = dtype_tag_of(&c_meta.dtype);
+    if is_float_dtype_tag(&outer_tag) {
+        if !is_float_dtype_tag(c_tag) || scalar_operand_refused(&c_meta, &outer_tag) {
+            return None;
+        }
+        let (max_finite, _, min_normal) = float_extremes(&outer_tag)?;
+        if x_meta
+            .const_bounds
+            .is_some_and(|(max_abs, _, _)| max_abs > max_finite)
+            || y_meta
+                .const_bounds
+                .is_some_and(|(max_abs, _, _)| max_abs > max_finite)
+        {
+            return None;
+        }
+        if x_meta.interval.is_some() || y_meta.interval.is_some() {
+            let ix = derived_interval(&x_meta)?;
+            let iy = derived_interval(&y_meta)?;
+            let ic = (c_val, c_val);
+            let sum_iv = interval_add(ix, iy);
+            let out_iv = interval_mul(ic, sum_iv);
+            let cx_iv = interval_mul(ic, ix);
+            let cy_iv = interval_mul(ic, iy);
+            for stage in [ix, iy, sum_iv, cx_iv, cy_iv, out_iv] {
+                if !interval_is_finite_valid(stage) || interval_max_abs(stage) > max_finite {
+                    return None;
+                }
+                if let Some(min_nz) = interval_min_nonzero_abs(stage) {
+                    if min_nz < min_normal {
+                        return None;
+                    }
+                }
+            }
+        }
+    } else if c_tag != outer_tag || c_val.fract() != 0.0 || c_val.abs() > 9_007_199_254_740_992.0 {
+        return None;
+    }
+
+    let sum_interval = if x_meta.interval.is_some() && y_meta.interval.is_some() {
+        match (derived_interval(&x_meta), derived_interval(&y_meta)) {
+            (Some(ix), Some(iy)) => {
+                let s = interval_add(ix, iy);
+                if interval_is_finite_valid(s) {
+                    Some(s)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let sum_meta = ClassMeta {
+        conflict: None,
+        shape: cid_meta.shape.clone(),
+        dtype: cid_meta.dtype.clone(),
+        is_const: x_meta.is_const && y_meta.is_const,
+        scalar_val: None,
+        const_bounds: None,
+        interval: sum_interval,
+        contiguity: None,
+        fanout: 0,
+        error_bound: None,
+    };
+    let sum_cid = add_node(eg, "add", vec![x, y], sum_meta);
+    let mul_args = if form.emit_c_left {
+        vec![c, sum_cid]
+    } else {
+        vec![sum_cid, c]
+    };
+    Some(add_node(eg, "mul", mul_args, cid_meta))
 }
 
 fn is_channel_or_scalar_shape(shape: &Option<Vec<Dim>>, out_c: &Dim) -> bool {
@@ -10817,10 +11218,10 @@ mod tests {
         assert_eq!(rule_tier("decomposed_silu_to_silu_left"), RuleTier::Tier1);
         assert_eq!(rule_tier("decomposed_silu_to_silu_right"), RuleTier::Tier1);
         assert_eq!(rule_tier("decomposed_gelu_to_gelu"), RuleTier::Tier1);
-        for &name in &UNIFIED_PORTED_RULE_NAMES[..29] {
+        for &name in &UNIFIED_PORTED_RULE_NAMES[..35] {
             assert_eq!(rule_tier(name), RuleTier::Tier1);
         }
-        for &name in &UNIFIED_PORTED_RULE_NAMES[29..] {
+        for &name in &UNIFIED_PORTED_RULE_NAMES[35..] {
             assert_eq!(rule_tier(name), RuleTier::Tier2);
         }
 
@@ -11857,17 +12258,29 @@ mod tests {
             ENode::new("sqrt", vec![x3], vec![]),
             Some(ClassMeta::default()),
         );
-        let x_add_y = eg.add(
-            ENode::new("add", vec![x, y], vec![]),
-            Some(ClassMeta::default()),
+        let xt_c = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xt_c".into())]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let yt_c = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("yt_c".into())]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let x_sub_yt = eg.add(
+            ENode::new("sub", vec![xt_c, yt_c], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let x_add_yt = eg.add(
+            ENode::new("add", vec![xt_c, yt_c], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
         );
         let add_sub = eg.add(
-            ENode::new("sub", vec![x_add_y, y], vec![]),
-            Some(ClassMeta::default()),
+            ENode::new("sub", vec![x_add_yt, yt_c], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
         );
         let sub_add = eg.add(
-            ENode::new("add", vec![x_sub_y, y], vec![]),
-            Some(ClassMeta::default()),
+            ENode::new("add", vec![x_sub_yt, yt_c], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
         );
         let _pow3 = eg.add(
             ENode::new("pow", vec![x, c_three], vec![]),
@@ -11928,8 +12341,8 @@ mod tests {
         assert!(has_op(&mut eg, div_n1, "neg"));
         assert!(has_op(&mut eg, neg_sub, "sub"));
         assert!(has_op(&mut eg, sqrt_sq, "abs"));
-        assert_eq!(eg.find(add_sub), eg.find(x));
-        assert_eq!(eg.find(sub_add), eg.find(x));
+        assert_eq!(eg.find(add_sub), eg.find(xt_c));
+        assert_eq!(eg.find(sub_add), eg.find(xt_c));
     }
 
     #[test]
@@ -12893,5 +13306,600 @@ mod tests {
             200,
         )
         .is_empty());
+    }
+
+    #[test]
+    fn mkt1703_cancel_and_factor_rules_fire_and_decline() {
+        let cancel_rules: Vec<String> = [
+            "add_sub_cancel_right",
+            "add_sub_cancel_left",
+            "sub_add_cancel_right",
+            "sub_add_cancel_left",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let factor_rules: Vec<String> = [
+            "add_mul_factor_left",
+            "add_mul_factor_right",
+            "add_mul_factor_left_right",
+            "add_mul_factor_right_left",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        for name in cancel_rules.iter().chain(factor_rules.iter()) {
+            assert_eq!(rule_tier(name), RuleTier::Tier1, "{name} must be Tier1");
+            assert!(UNIFIED_PORTED_RULE_NAMES.contains(&name.as_str()));
+        }
+
+        let tm = |s: &[i64], dt: &str| Some(tensor_meta(s, dt, false));
+        let sc = |g: &mut EGraph, v: f64, dt: &str, shape: &[i64], is_const: bool| {
+            g.add(
+                ENode::new("scalar", vec![], vec![Attr::float(v)]),
+                Some(ClassMeta {
+                    scalar_val: Some(v),
+                    is_const,
+                    dtype: Some(dt.into()),
+                    shape: Some(shape.iter().copied().map(Dim::Int).collect()),
+                    ..ClassMeta::default()
+                }),
+            )
+        };
+        let has_mul_add = |g: &mut EGraph, root: usize, c: usize, c_left: bool| {
+            let r = g.find(root);
+            let cr = g.find(c);
+            nodes_of(g, r).into_iter().any(|n| {
+                if n.op != "mul" || n.args.len() != 2 {
+                    return false;
+                }
+                let (ca, sa) = if c_left {
+                    (g.find(n.args[0]), g.find(n.args[1]))
+                } else {
+                    (g.find(n.args[1]), g.find(n.args[0]))
+                };
+                ca == cr && nodes_of(g, sa).into_iter().any(|sn| sn.op == "add")
+            })
+        };
+
+        // --- Happy paths: all 4 cancel forms on float32 (arch34_poolformer_meta shape) ---
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let y = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let xy = eg.add(
+            ENode::new("add", vec![x, y], vec![]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let yx = eg.add(
+            ENode::new("add", vec![y, x], vec![]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let xmy = eg.add(
+            ENode::new("sub", vec![x, y], vec![]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let ymx = eg.add(
+            ENode::new("sub", vec![y, x], vec![]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let c_asr = eg.add(
+            ENode::new("sub", vec![xy, y], vec![]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let c_asl = eg.add(
+            ENode::new("sub", vec![yx, y], vec![]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let c_sar = eg.add(
+            ENode::new("add", vec![xmy, y], vec![]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let c_sal = eg.add(
+            ENode::new("add", vec![x, ymx], vec![]),
+            tm(&[1, 16, 8, 8], "torch.float32"),
+        );
+        let fired = saturate(&mut eg, &cancel_rules, 2, 200);
+        for name in &cancel_rules {
+            assert!(fired.contains(name), "expected {name} to fire");
+        }
+        assert_eq!(eg.find(c_asr), eg.find(x));
+        assert_eq!(eg.find(c_asl), eg.find(x));
+        assert_eq!(eg.find(c_sar), eg.find(x));
+        assert_eq!(eg.find(c_sal), eg.find(y));
+
+        // --- Cancel happy path on int64 + safe bounded float32 interval ---
+        let mut eg_ci = EGraph::new();
+        let xi = eg_ci.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xi".into())]),
+            tm(&[4], "torch.int64"),
+        );
+        let yi = eg_ci.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("yi".into())]),
+            tm(&[4], "torch.int64"),
+        );
+        let yi_m_xi = eg_ci.add(
+            ENode::new("sub", vec![yi, xi], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let i_sal = eg_ci.add(
+            ENode::new("add", vec![xi, yi_m_xi], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let iv_m = |lo: f64, hi: f64| {
+            Some(ClassMeta {
+                interval: Some((lo, hi)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            })
+        };
+        let xb = eg_ci.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xb".into())]),
+            iv_m(-2.0, 2.0),
+        );
+        let yb = eg_ci.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("yb".into())]),
+            iv_m(-1.0, 3.0),
+        );
+        let yb_m_xb = eg_ci.add(ENode::new("sub", vec![yb, xb], vec![]), iv_m(-3.0, 5.0));
+        let b_sal = eg_ci.add(
+            ENode::new("add", vec![xb, yb_m_xb], vec![]),
+            iv_m(-1.0, 3.0),
+        );
+        let fired_ci = saturate(&mut eg_ci, &cancel_rules, 2, 200);
+        assert!(fired_ci.contains(&"sub_add_cancel_left".to_string()));
+        assert_eq!(eg_ci.find(i_sal), eg_ci.find(yi));
+        assert_eq!(eg_ci.find(b_sal), eg_ci.find(yb));
+
+        // --- Cancel decline guards ---
+        let mut eg_cd = EGraph::new();
+        let make_cancel_case = |g: &mut EGraph,
+                                tag: &str,
+                                mx: ClassMeta,
+                                my: ClassMeta,
+                                mi: ClassMeta,
+                                mo: ClassMeta| {
+            let lx = g.add(
+                ENode::new("leaf", vec![], vec![Attr::Str(format!("cx_{tag}"))]),
+                Some(mx),
+            );
+            let ly = g.add(
+                ENode::new("leaf", vec![], vec![Attr::Str(format!("cy_{tag}"))]),
+                Some(my),
+            );
+            let inner = g.add(ENode::new("sub", vec![ly, lx], vec![]), Some(mi));
+            let outer = g.add(ENode::new("add", vec![lx, inner], vec![]), Some(mo));
+            (ly, outer)
+        };
+        let f32_4 = tensor_meta(&[4], "torch.float32", false);
+        let cases = [
+            // Broadcast / shape mismatch
+            make_cancel_case(
+                &mut eg_cd,
+                "shape",
+                tensor_meta(&[1], "torch.float32", false),
+                f32_4.clone(),
+                f32_4.clone(),
+                f32_4.clone(),
+            ),
+            // Inner shape mismatch
+            make_cancel_case(
+                &mut eg_cd,
+                "inshape",
+                f32_4.clone(),
+                f32_4.clone(),
+                tensor_meta(&[2, 4], "torch.float32", false),
+                f32_4.clone(),
+            ),
+            // Dtype mismatch
+            make_cancel_case(
+                &mut eg_cd,
+                "dtype",
+                tensor_meta(&[4], "torch.float64", false),
+                f32_4.clone(),
+                f32_4.clone(),
+                f32_4.clone(),
+            ),
+            // Unknown / empty dtype
+            make_cancel_case(
+                &mut eg_cd,
+                "nodtype",
+                ClassMeta {
+                    shape: Some(vec![Dim::Int(4)]),
+                    ..ClassMeta::default()
+                },
+                ClassMeta {
+                    shape: Some(vec![Dim::Int(4)]),
+                    ..ClassMeta::default()
+                },
+                ClassMeta {
+                    shape: Some(vec![Dim::Int(4)]),
+                    ..ClassMeta::default()
+                },
+                ClassMeta {
+                    shape: Some(vec![Dim::Int(4)]),
+                    ..ClassMeta::default()
+                },
+            ),
+            // Missing shape
+            make_cancel_case(
+                &mut eg_cd,
+                "noshape",
+                ClassMeta {
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                },
+                ClassMeta {
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                },
+                ClassMeta {
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                },
+                ClassMeta {
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                },
+            ),
+            // Bool and complex
+            make_cancel_case(
+                &mut eg_cd,
+                "bool",
+                tensor_meta(&[4], "torch.bool", false),
+                tensor_meta(&[4], "torch.bool", false),
+                tensor_meta(&[4], "torch.bool", false),
+                tensor_meta(&[4], "torch.bool", false),
+            ),
+            make_cancel_case(
+                &mut eg_cd,
+                "complex",
+                tensor_meta(&[4], "torch.complex64", false),
+                tensor_meta(&[4], "torch.complex64", false),
+                tensor_meta(&[4], "torch.complex64", false),
+                tensor_meta(&[4], "torch.complex64", false),
+            ),
+            // Non-finite scalar_val (NaN / Inf)
+            make_cancel_case(
+                &mut eg_cd,
+                "nan_sv",
+                ClassMeta {
+                    scalar_val: Some(f64::NAN),
+                    ..f32_4.clone()
+                },
+                f32_4.clone(),
+                f32_4.clone(),
+                f32_4.clone(),
+            ),
+            // Non-finite const_bounds and exceeding max_finite (float16)
+            make_cancel_case(
+                &mut eg_cd,
+                "inf_cb",
+                ClassMeta {
+                    const_bounds: Some((f64::INFINITY, 0.0, false)),
+                    ..f32_4.clone()
+                },
+                f32_4.clone(),
+                f32_4.clone(),
+                f32_4.clone(),
+            ),
+            make_cancel_case(
+                &mut eg_cd,
+                "ovf_cb",
+                ClassMeta {
+                    const_bounds: Some((70000.0, 1.0, false)),
+                    ..tensor_meta(&[4], "torch.float16", false)
+                },
+                tensor_meta(&[4], "torch.float16", false),
+                tensor_meta(&[4], "torch.float16", false),
+                tensor_meta(&[4], "torch.float16", false),
+            ),
+            // NaN/Inf interval, missing sibling interval, overflow interval, cancellation interval
+            make_cancel_case(
+                &mut eg_cd,
+                "nan_iv",
+                ClassMeta {
+                    interval: Some((f64::NAN, 1.0)),
+                    ..f32_4.clone()
+                },
+                f32_4.clone(),
+                f32_4.clone(),
+                f32_4.clone(),
+            ),
+            make_cancel_case(
+                &mut eg_cd,
+                "one_iv",
+                ClassMeta {
+                    interval: Some((-1.0, 1.0)),
+                    ..f32_4.clone()
+                },
+                f32_4.clone(),
+                f32_4.clone(),
+                f32_4.clone(),
+            ),
+            make_cancel_case(
+                &mut eg_cd,
+                "ovf_iv",
+                ClassMeta {
+                    interval: Some((-50000.0, -50000.0)),
+                    ..tensor_meta(&[4], "torch.float16", false)
+                },
+                ClassMeta {
+                    interval: Some((50000.0, 50000.0)),
+                    ..tensor_meta(&[4], "torch.float16", false)
+                },
+                tensor_meta(&[4], "torch.float16", false),
+                tensor_meta(&[4], "torch.float16", false),
+            ),
+            make_cancel_case(
+                &mut eg_cd,
+                "cancel_iv",
+                ClassMeta {
+                    interval: Some((1e10, 1e10)),
+                    ..f32_4.clone()
+                },
+                ClassMeta {
+                    interval: Some((1.0, 1.0)),
+                    ..f32_4.clone()
+                },
+                f32_4.clone(),
+                f32_4.clone(),
+            ),
+        ];
+        assert!(saturate(&mut eg_cd, &cancel_rules, 2, 300).is_empty());
+        for (ly, outer) in cases {
+            assert_ne!(eg_cd.find(ly), eg_cd.find(outer));
+        }
+
+        // --- Happy paths: all 4 factor forms on float32 (arch64_rwkv6_wkv shape) ---
+        let mut eg_f = EGraph::new();
+        let fx = eg_f.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("fx".into())]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let fy = eg_f.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("fy".into())]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let half = sc(&mut eg_f, 0.5, "torch.float32", &[], true);
+        let m_cx = eg_f.add(
+            ENode::new("mul", vec![half, fx], vec![]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let m_cy = eg_f.add(
+            ENode::new("mul", vec![half, fy], vec![]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let m_xc = eg_f.add(
+            ENode::new("mul", vec![fx, half], vec![]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let m_yc = eg_f.add(
+            ENode::new("mul", vec![fy, half], vec![]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let f_ll = eg_f.add(
+            ENode::new("add", vec![m_cx, m_cy], vec![]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let f_rr = eg_f.add(
+            ENode::new("add", vec![m_xc, m_yc], vec![]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let f_lr = eg_f.add(
+            ENode::new("add", vec![m_cx, m_yc], vec![]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let f_rl = eg_f.add(
+            ENode::new("add", vec![m_xc, m_cy], vec![]),
+            tm(&[1, 6, 16], "torch.float32"),
+        );
+        let fired_f = saturate(&mut eg_f, &factor_rules, 2, 200);
+        for name in &factor_rules {
+            assert!(fired_f.contains(name), "expected {name} to fire");
+        }
+        assert!(has_mul_add(&mut eg_f, f_ll, half, true));
+        assert!(has_mul_add(&mut eg_f, f_rr, half, false));
+        assert!(has_mul_add(&mut eg_f, f_lr, half, true));
+        assert!(has_mul_add(&mut eg_f, f_rl, half, true));
+
+        // --- Factor happy path: int64 exact integer c + bounded float32 interval ---
+        let mut eg_fi = EGraph::new();
+        let ix = eg_fi.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ix".into())]),
+            tm(&[4], "torch.int64"),
+        );
+        let iy = eg_fi.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("iy".into())]),
+            tm(&[4], "torch.int64"),
+        );
+        let two_i = sc(&mut eg_fi, 2.0, "torch.int64", &[], true);
+        let im1 = eg_fi.add(
+            ENode::new("mul", vec![two_i, ix], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let im2 = eg_fi.add(
+            ENode::new("mul", vec![two_i, iy], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let i_sum = eg_fi.add(
+            ENode::new("add", vec![im1, im2], vec![]),
+            tm(&[4], "torch.int64"),
+        );
+        let bx = eg_fi.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("bx".into())]),
+            Some(ClassMeta {
+                interval: Some((-2.0, 2.0)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let by = eg_fi.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("by".into())]),
+            Some(ClassMeta {
+                interval: Some((-1.0, 3.0)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let bh = sc(&mut eg_fi, 0.5, "torch.float32", &[], true);
+        let bm1 = eg_fi.add(
+            ENode::new("mul", vec![bh, bx], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let bm2 = eg_fi.add(
+            ENode::new("mul", vec![bh, by], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let b_sum = eg_fi.add(
+            ENode::new("add", vec![bm1, bm2], vec![]),
+            tm(&[4], "torch.float32"),
+        );
+        let fired_fi = saturate(&mut eg_fi, &factor_rules, 2, 200);
+        assert!(fired_fi.contains(&"add_mul_factor_left".to_string()));
+        assert!(has_mul_add(&mut eg_fi, i_sum, two_i, true));
+        assert!(has_mul_add(&mut eg_fi, b_sum, bh, true));
+
+        // --- Factor decline guards ---
+        let mut eg_fd = EGraph::new();
+        let fx_d = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("fxd".into())]),
+            tm(&[4], "torch.float32"),
+        );
+        let fy_d = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("fyd".into())]),
+            tm(&[4], "torch.float32"),
+        );
+        let fy_b = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("fyb".into())]),
+            tm(&[1], "torch.float32"),
+        );
+        let c_nan = sc(&mut eg_fd, f64::NAN, "torch.float32", &[], true);
+        let c_inf = sc(&mut eg_fd, f64::INFINITY, "torch.float32", &[], true);
+        let c_nonconst = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("c_nc".into())]),
+            Some(ClassMeta {
+                scalar_val: Some(0.5),
+                is_const: false,
+                dtype: Some("torch.float32".into()),
+                shape: Some(vec![]),
+                ..ClassMeta::default()
+            }),
+        );
+        let c_vec = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("c_vec".into())]),
+            Some(ClassMeta {
+                scalar_val: Some(0.5),
+                is_const: true,
+                dtype: Some("torch.float32".into()),
+                shape: Some(vec![Dim::Int(4)]),
+                ..ClassMeta::default()
+            }),
+        );
+        let c_half = sc(&mut eg_fd, 0.5, "torch.float32", &[], true);
+        let c_qtr = sc(&mut eg_fd, 0.25, "torch.float32", &[], true);
+        let c_int = sc(&mut eg_fd, 2.0, "torch.int64", &[], true);
+        let c_subn = sc(&mut eg_fd, 1e-6, "torch.float16", &[], true);
+        let add_pair =
+            |g: &mut EGraph, c1: usize, c2: usize, a: usize, b: usize, dt: &str, s: &[i64]| {
+                let l = g.add(ENode::new("mul", vec![c1, a], vec![]), tm(s, dt));
+                let r = g.add(ENode::new("mul", vec![c2, b], vec![]), tm(s, dt));
+                g.add(ENode::new("add", vec![l, r], vec![]), tm(s, dt))
+            };
+        let _ = add_pair(&mut eg_fd, c_nan, c_nan, fx_d, fy_d, "torch.float32", &[4]);
+        let _ = add_pair(&mut eg_fd, c_inf, c_inf, fx_d, fy_d, "torch.float32", &[4]);
+        let _ = add_pair(
+            &mut eg_fd,
+            c_nonconst,
+            c_nonconst,
+            fx_d,
+            fy_d,
+            "torch.float32",
+            &[4],
+        );
+        let _ = add_pair(&mut eg_fd, c_vec, c_vec, fx_d, fy_d, "torch.float32", &[4]);
+        let _ = add_pair(&mut eg_fd, c_half, c_qtr, fx_d, fy_d, "torch.float32", &[4]);
+        let _ = add_pair(
+            &mut eg_fd,
+            c_half,
+            c_half,
+            fx_d,
+            fy_b,
+            "torch.float32",
+            &[4],
+        );
+        let _ = add_pair(&mut eg_fd, c_int, c_int, fx_d, fy_d, "torch.float32", &[4]);
+        let hx = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("hx".into())]),
+            tm(&[4], "torch.float16"),
+        );
+        let hy = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("hy".into())]),
+            tm(&[4], "torch.float16"),
+        );
+        let _ = add_pair(&mut eg_fd, c_subn, c_subn, hx, hy, "torch.float16", &[4]);
+        let ix_d = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ixd".into())]),
+            tm(&[4], "torch.int64"),
+        );
+        let iy_d = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("iyd".into())]),
+            tm(&[4], "torch.int64"),
+        );
+        let _ = add_pair(&mut eg_fd, c_half, c_half, ix_d, iy_d, "torch.int64", &[4]);
+        let ox = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ox".into())]),
+            Some(ClassMeta {
+                interval: Some((2e38, 2e38)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let oy = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("oy".into())]),
+            Some(ClassMeta {
+                interval: Some((2e38, 2e38)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let _ = add_pair(&mut eg_fd, c_half, c_half, ox, oy, "torch.float32", &[4]);
+        let sx = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("sx".into())]),
+            Some(ClassMeta {
+                interval: Some((1e-40, 2e-40)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let sy = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("sy".into())]),
+            Some(ClassMeta {
+                interval: Some((1e-40, 2e-40)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let _ = add_pair(&mut eg_fd, c_half, c_half, sx, sy, "torch.float32", &[4]);
+        let cx_b = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("cxb".into())]),
+            Some(ClassMeta {
+                const_bounds: Some((70000.0, 1.0, false)),
+                ..tensor_meta(&[4], "torch.float16", false)
+            }),
+        );
+        let c_h16 = eg_fd.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("c_h16".into())]),
+            Some(ClassMeta {
+                scalar_val: Some(0.5),
+                is_const: true,
+                dtype: Some("torch.float16".into()),
+                shape: Some(vec![]),
+                ..ClassMeta::default()
+            }),
+        );
+        let _ = add_pair(&mut eg_fd, c_h16, c_h16, cx_b, hy, "torch.float16", &[4]);
+        assert_eq!(
+            saturate(&mut eg_fd, &factor_rules, 2, 300),
+            Vec::<String>::new()
+        );
     }
 }

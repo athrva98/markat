@@ -1870,21 +1870,23 @@ MANIFESTS: dict[str, Manifest] = {
     "arch34_poolformer_meta": _manifest(
         "arch34_poolformer_meta",
         "vision_cnn",
-        # MKT-1707 re-pin (measured): _fold_group_or_instance_norms absorbs
-        # norm2 (GroupNorm(1, C)) affine weight/bias into mlp.0 (1x1 Conv2d),
-        # saving 128 parameter bytes.
+        # MKT-1703 re-pin (measured): sub_add_cancel_left cancels
+        # x + (pool(norm1(x)) - x) -> pool(norm1(x)), removing both sub and add
+        # (-2 nodes, -2048 FLOPs). Also retains MKT-1707 norm2 absorption.
         rule_multiset={
             'algebraic_egraph:conv2d_1x1_bias_to_matmul+film_linear_bias_offset_fold+layout_canonical_permute+layout_canonical_transpose+layout_canonical_reshape': 1,
+            'algebraic_egraph:sub_add_cancel_left+conv2d_1x1_bias_to_matmul+film_linear_bias_offset_fold+layout_canonical_permute+layout_canonical_transpose': 1,
         },
         egraph_rule_multiset={
-            'conv2d_1x1_bias_to_matmul': 1,
-            'film_linear_bias_offset_fold': 1,
-            'layout_canonical_permute': 1,
-            'layout_canonical_reshape': 1,
-            'layout_canonical_transpose': 1,
+            'conv2d_1x1_bias_to_matmul': 2,
+            'film_linear_bias_offset_fold': 2,
+            'layout_canonical_permute': 2,
+            'layout_canonical_reshape': 2,
+            'layout_canonical_transpose': 2,
+            'sub_add_cancel_left': 1,
         },
-        node_delta=0,
-        flops_delta=0.0,
+        node_delta=-2,
+        flops_delta=-2048.0,
         param_byte_delta=0.0,
     ),
     "arch35_crossvit_dual": _manifest(
@@ -2373,12 +2375,21 @@ MANIFESTS: dict[str, Manifest] = {
     "arch64_rwkv6_wkv": _manifest(
         "arch64_rwkv6_wkv",
         "sequence_1d",
+        # MKT-1703 re-pin (measured): add_mul_factor_left factors
+        # 0.5 * x + 0.5 * prev -> 0.5 * (x + prev), saving 1 mul node and
+        # 96 FLOPs, unlocking horizontal matmul fusion inside the same island.
         rule_multiset={
+            'algebraic_egraph:add_mul_factor_left+matmul_horizontal_fuse+film_linear_bias_offset_fold+slice_matmul+horizontal_fusion': 1,
             'horizontal_fusion:sibling_linear_fusion': 1,
         },
-        egraph_rule_multiset={},
-        node_delta=2,
-        flops_delta=0.0,
+        egraph_rule_multiset={
+            'add_mul_factor_left': 1,
+            'film_linear_bias_offset_fold': 1,
+            'matmul_horizontal_fuse': 1,
+            'slice_matmul': 1,
+        },
+        node_delta=1,
+        flops_delta=-96.0,
         param_byte_delta=0.0,
     ),
     "arch65_retnet_decay": _manifest(
