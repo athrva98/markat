@@ -443,8 +443,10 @@ def _maybe_add_openvino_win_libs(
 
 
 def _normalize_providers(
-    providers: Sequence[str | tuple[str, dict[str, Any]]],
+    providers: str | Sequence[str | tuple[str, dict[str, Any]]],
 ) -> list[str | tuple[str, dict[str, Any]]]:
+    if isinstance(providers, str):
+        providers = (providers,)
     if not providers:
         raise ValueError("at least one execution provider is required")
     normalized: list[str | tuple[str, dict[str, Any]]] = []
@@ -456,6 +458,50 @@ def _normalize_providers(
         else:
             normalized.append(_EP_ALIASES.get(entry.lower(), entry))
     return normalized
+
+
+def _clone_session_options(src: ort.SessionOptions | None) -> ort.SessionOptions:
+    """Create a fresh ``ort.SessionOptions`` copying readable fields from *src*."""
+    cloned = ort.SessionOptions()
+    if src is None:
+        return cloned
+    for attr in (
+        "graph_optimization_level",
+        "execution_mode",
+        "inter_op_num_threads",
+        "intra_op_num_threads",
+        "log_severity_level",
+        "log_verbosity_level",
+        "enable_mem_pattern",
+        "enable_cpu_mem_arena",
+        "enable_profiling",
+        "profile_file_prefix",
+        "optimized_model_filepath",
+        "use_deterministic_compute",
+    ):
+        try:
+            if hasattr(src, attr):
+                setattr(cloned, attr, getattr(src, attr))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return cloned
+
+
+def _collect_external_data_files(model_path: Path) -> list[str]:
+    """Return resolved external-data sidecar file paths referenced by *model_path*."""
+    proto = onnx.load(str(model_path), load_external_data=False)
+    seen: set[str] = set()
+    files: list[str] = []
+    for init in proto.graph.initializer:
+        if init.data_location != onnx.TensorProto.EXTERNAL:
+            continue
+        for entry in init.external_data:
+            if entry.key == "location" and entry.value:
+                candidate = str((model_path.parent / entry.value).resolve())
+                if candidate not in seen:
+                    seen.add(candidate)
+                    files.append(candidate)
+    return files
 
 
 class OrtEpOracle:
@@ -490,6 +536,11 @@ class OrtEpOracle:
         has_non_cpu = any(
             _provider_name(entry) != "CPUExecutionProvider" for entry in self.providers
         )
+        if has_non_cpu and _provider_name(self.providers[0]) == "CPUExecutionProvider":
+            raise ValueError(
+                "Mixed CPU-first provider list with non-CPU execution provider is forbidden: "
+                f"{[_provider_name(e) for e in self.providers]}"
+            )
         self.require_provider = bool(require_provider or has_non_cpu)
 
     def _validate_available_providers(self) -> None:
@@ -550,11 +601,14 @@ class OrtEpOracle:
         else:
             session_source = _session_source(model_path_or_proto)
 
-        sess_opts = self.session_options
+        sess_opts = (
+            _clone_session_options(self.session_options)
+            if enable_profiling
+            else self.session_options
+        )
         temp_profile_dir: tempfile.TemporaryDirectory[str] | None = None
         if enable_profiling:
-            if sess_opts is None:
-                sess_opts = ort.SessionOptions()
+            assert sess_opts is not None
             sess_opts.enable_profiling = True
             if self.profile_dir is not None:
                 self.profile_dir.mkdir(parents=True, exist_ok=True)
@@ -605,9 +659,16 @@ class OrtEpOracle:
                 if gc_was_enabled:
                     gc.enable()
 
-            profile_trace_opt: str | None = None
+            profile_trace_opt: Any | None = None
             if enable_profiling:
-                profile_trace_opt = session.end_profiling()
+                prof_path_str = session.end_profiling()
+                if temp_profile_dir is not None:
+                    # Inline parsed trace before temp_profile_dir is removed.
+                    prof_file = Path(prof_path_str)
+                    if prof_file.is_file():
+                        profile_trace_opt = json.loads(prof_file.read_text(encoding="utf-8"))
+                else:
+                    profile_trace_opt = prof_path_str
 
             return compute_latency_stats(
                 latencies_ms,
@@ -752,8 +813,30 @@ class TrtexecOracle:
         with tempfile.TemporaryDirectory(prefix="markat_trtexec_") as tmp:
             work_dir = Path(tmp)
             if isinstance(model_path_or_proto, onnx.ModelProto):
+                if _has_external_data(model_path_or_proto):
+                    raise ValueError(
+                        "this ModelProto stores weights in external data; pass the "
+                        "artifact path instead so trtexec can resolve the sidecar"
+                    )
                 onnx_path = work_dir / "model.onnx"
-                onnx_path.write_bytes(model_path_or_proto.SerializeToString())
+                from markat.ponnx.materializer import (
+                    EXTERNAL_DATA_THRESHOLD_BYTES,
+                    estimate_proto_bytes,
+                )
+
+                if estimate_proto_bytes(model_path_or_proto) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+                    clone = onnx.ModelProto()
+                    clone.CopyFrom(model_path_or_proto)
+                    onnx.save_model(
+                        clone,
+                        str(onnx_path),
+                        save_as_external_data=True,
+                        all_tensors_to_one_file=True,
+                        location="model.onnx.data",
+                        size_threshold=1024,
+                    )
+                else:
+                    onnx_path.write_bytes(model_path_or_proto.SerializeToString())
             else:
                 onnx_path = Path(model_path_or_proto)
                 if not onnx_path.exists():
@@ -844,25 +927,64 @@ class RemoteHilOracle:
         enable_profiling: bool = False,
     ) -> LatencyStats:
         _validate_iters(warmup_iters, timed_iters)
-        if isinstance(model_path_or_proto, onnx.ModelProto):
-            model_payload: dict[str, Any] = {
-                "model_bytes": model_path_or_proto.SerializeToString()
-            }
-        else:
-            path = Path(model_path_or_proto)
-            if not path.exists():
-                raise FileNotFoundError(f"ONNX artifact not found: {path}")
-            model_payload = {"model_path": str(path)}
+        temp_model_dir: tempfile.TemporaryDirectory[str] | None = None
+        try:
+            if isinstance(model_path_or_proto, onnx.ModelProto):
+                if _has_external_data(model_path_or_proto):
+                    raise ValueError(
+                        "this ModelProto stores weights in external data; pass the "
+                        "artifact path instead so RemoteHilOracle can attach sidecars"
+                    )
+                from markat.ponnx.materializer import (
+                    EXTERNAL_DATA_THRESHOLD_BYTES,
+                    estimate_proto_bytes,
+                )
 
-        request: dict[str, Any] = {
-            **model_payload,
-            "input_feed": input_feed,
-            "warmup_iters": warmup_iters,
-            "timed_iters": timed_iters,
-            "enable_profiling": enable_profiling,
-            "target": self.target,
-        }
-        response = self.transport(request)
+                if estimate_proto_bytes(model_path_or_proto) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+                    temp_model_dir = tempfile.TemporaryDirectory(
+                        prefix="markat_hil_ext_",
+                        ignore_cleanup_errors=True,
+                    )
+                    tmp_onnx = Path(temp_model_dir.name) / "model.onnx"
+                    clone = onnx.ModelProto()
+                    clone.CopyFrom(model_path_or_proto)
+                    onnx.save_model(
+                        clone,
+                        str(tmp_onnx),
+                        save_as_external_data=True,
+                        all_tensors_to_one_file=True,
+                        location="model.onnx.data",
+                        size_threshold=1024,
+                    )
+                    model_payload: dict[str, Any] = {
+                        "model_path": str(tmp_onnx),
+                        "external_data_paths": [str(Path(temp_model_dir.name) / "model.onnx.data")],
+                    }
+                else:
+                    model_payload = {
+                        "model_bytes": model_path_or_proto.SerializeToString()
+                    }
+            else:
+                path = Path(model_path_or_proto)
+                if not path.exists():
+                    raise FileNotFoundError(f"ONNX artifact not found: {path}")
+                model_payload = {"model_path": str(path)}
+                ext_files = _collect_external_data_files(path)
+                if ext_files:
+                    model_payload["external_data_paths"] = ext_files
+
+            request: dict[str, Any] = {
+                **model_payload,
+                "input_feed": input_feed,
+                "warmup_iters": warmup_iters,
+                "timed_iters": timed_iters,
+                "enable_profiling": enable_profiling,
+                "target": self.target,
+            }
+            response = self.transport(request)
+        finally:
+            if temp_model_dir is not None:
+                temp_model_dir.cleanup()
         if isinstance(response, LatencyStats):
             return response
         if not isinstance(response, dict):
@@ -1192,6 +1314,59 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
         onnx.TensorProto.FLOAT16,
         onnx.TensorProto.BFLOAT16,
     )
+    _BOOL_OUT_OPS = frozenset(
+        {"Equal", "Less", "Greater", "LessOrEqual", "GreaterOrEqual", "IsNaN", "IsInf", "Not", "And", "Or", "Xor"}
+    )
+    _INT64_OUT_OPS = frozenset({"ArgMax", "ArgMin", "Shape", "Size"})
+    _SAME_DTYPE_OPS = frozenset(
+        {
+            "Identity",
+            "Relu",
+            "Sigmoid",
+            "Tanh",
+            "Gelu",
+            "LeakyRelu",
+            "Clip",
+            "Abs",
+            "Neg",
+            "Sqrt",
+            "Exp",
+            "Log",
+            "Erf",
+            "Sin",
+            "Cos",
+            "Softmax",
+            "Reshape",
+            "Transpose",
+            "Flatten",
+            "Squeeze",
+            "Unsqueeze",
+            "Slice",
+            "Pad",
+            "Expand",
+            "Concat",
+            "Add",
+            "Sub",
+            "Mul",
+            "Div",
+            "Max",
+            "Min",
+            "Pow",
+            "Tile",
+            "MatMul",
+            "Gemm",
+            "BatchNormalization",
+            "InstanceNormalization",
+            "GroupNormalization",
+            "MaxPool",
+            "AveragePool",
+            "GlobalAveragePool",
+            "Resize",
+            "ReduceMean",
+            "ReduceSum",
+            "ReduceMax",
+        }
+    )
     new_nodes: list[onnx.NodeProto] = []
     eps_counter = 0
 
@@ -1211,9 +1386,25 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             prefix = f"{node.name or f'ln_{eps_counter}'}_decomp"
             eps_name = f"{prefix}_eps"
             eps_counter += 1
-            patched.graph.initializer.append(
-                onnx.numpy_helper.from_array(np.array(eps, dtype=np.float32), name=eps_name)
-            )
+            x_dt = tensor_dtypes.get(x_in, onnx.TensorProto.FLOAT)
+            if x_dt == onnx.TensorProto.FLOAT16:
+                eps_tensor = onnx.numpy_helper.from_array(np.array(eps, dtype=np.float16), name=eps_name)
+            elif x_dt == onnx.TensorProto.DOUBLE:
+                eps_tensor = onnx.numpy_helper.from_array(np.array(eps, dtype=np.float64), name=eps_name)
+            elif x_dt == onnx.TensorProto.BFLOAT16:
+                eps_f32_name = f"{eps_name}_f32"
+                patched.graph.initializer.append(
+                    onnx.numpy_helper.from_array(np.array(eps, dtype=np.float32), name=eps_f32_name)
+                )
+                new_nodes.append(
+                    onnx.helper.make_node("Cast", [eps_f32_name], [eps_name], name=f"{prefix}_eps_cast", to=onnx.TensorProto.BFLOAT16)
+                )
+                eps_tensor = None
+            else:
+                eps_tensor = onnx.numpy_helper.from_array(np.array(eps, dtype=np.float32), name=eps_name)
+            if eps_tensor is not None:
+                patched.graph.initializer.append(eps_tensor)
+            tensor_dtypes[out_name] = x_dt
             mean_out = f"{prefix}_mean"
             diff_out = f"{prefix}_diff"
             sq_out = f"{prefix}_sq"
@@ -1383,7 +1574,11 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                 for attr in node.attribute:
                     if attr.name == "value" and attr.t.data_type:
                         tensor_dtypes[node.output[0]] = int(attr.t.data_type)
-            elif node.input and node.output:
+            elif node.op_type in _BOOL_OUT_OPS and node.output:
+                tensor_dtypes[node.output[0]] = onnx.TensorProto.BOOL
+            elif node.op_type in _INT64_OUT_OPS and node.output:
+                tensor_dtypes[node.output[0]] = onnx.TensorProto.INT64
+            elif node.op_type in _SAME_DTYPE_OPS and node.input and node.output:
                 in_dt = tensor_dtypes.get(node.input[0])
                 if in_dt is not None and node.output[0] not in tensor_dtypes:
                     tensor_dtypes[node.output[0]] = in_dt
@@ -1443,6 +1638,7 @@ class JaxXlaOracle:
         self._converter_module = converter_module
         self.profile_dir = Path(profile_dir) if profile_dir is not None else None
         self.alpha = alpha
+        self._compiled_cache: dict[tuple[Any, ...], Callable[..., Any]] = {}
 
     def _load_jax(self) -> Any:
         if self._jax_module is not None:
@@ -1549,6 +1745,51 @@ class JaxXlaOracle:
             return [jax_mod.device_put(arr) for arr in arrays]
         return [jax_mod.asarray(arr) for arr in arrays]
 
+    def _load_model_proto(self, model_path_or_proto: Path | str | onnx.ModelProto) -> onnx.ModelProto:
+        if isinstance(model_path_or_proto, onnx.ModelProto):
+            if _has_external_data(model_path_or_proto):
+                raise ValueError(
+                    "ModelProto stores weights in external data; pass the .onnx file path "
+                    "so JaxXlaOracle can resolve its sidecar files."
+                )
+            return model_path_or_proto
+        path = Path(model_path_or_proto)
+        if not path.exists():
+            raise FileNotFoundError(f"ONNX artifact not found: {path}")
+        return onnx.load(str(path), load_external_data=True)
+
+    def _get_compiled_callable(
+        self,
+        model_proto: onnx.ModelProto,
+        jax_mod: Any,
+        conv_name: str,
+        conv_mod: Any,
+        jax_args: list[Any],
+        device: Any | None,
+    ) -> Callable[..., Any]:
+        import hashlib
+
+        sig_shapes = tuple(
+            (tuple(int(d) for d in getattr(a, "shape", ())), str(getattr(a, "dtype", "")))
+            for a in jax_args
+        )
+        try:
+            model_digest = hashlib.sha256(
+                model_proto.SerializeToString(deterministic=True)
+            ).hexdigest()
+        except Exception:
+            model_digest = str(id(model_proto))
+        cache_key = (model_digest, sig_shapes, str(device), conv_name)
+        cached = self._compiled_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
+        jitted_fn = jax_mod.jit(forward_fn)
+        if len(self._compiled_cache) >= 16:
+            self._compiled_cache.pop(next(iter(self._compiled_cache)))
+        self._compiled_cache[cache_key] = jitted_fn
+        return jitted_fn
+
     def _lower_onnx_to_jax(
         self,
         model_proto: onnx.ModelProto,
@@ -1572,10 +1813,23 @@ class JaxXlaOracle:
             )
         call_onnx_model = _resolve_jaxonnxruntime_call(conv_mod)
         cfg_obj = getattr(conv_mod, "config", None)
+        cfg_key = "jaxort_only_allow_initializers_as_static_args"
+        had_prev = False
+        prev_val: Any = None
         if cfg_obj is not None and hasattr(cfg_obj, "update"):
-            cfg_obj.update("jaxort_only_allow_initializers_as_static_args", False)
-        lowered_proto = _lower_unsupported_ops_for_jaxort(model_proto)
-        jax_fn, model_params = call_onnx_model(lowered_proto, jax_args)
+            if hasattr(cfg_obj, cfg_key):
+                had_prev = True
+                prev_val = getattr(cfg_obj, cfg_key)
+            elif hasattr(cfg_obj, "values") and isinstance(cfg_obj.values, dict) and cfg_key in cfg_obj.values:
+                had_prev = True
+                prev_val = cfg_obj.values[cfg_key]
+            cfg_obj.update(cfg_key, False)
+        try:
+            lowered_proto = _lower_unsupported_ops_for_jaxort(model_proto)
+            jax_fn, model_params = call_onnx_model(lowered_proto, jax_args)
+        finally:
+            if cfg_obj is not None and hasattr(cfg_obj, "update") and had_prev:
+                cfg_obj.update(cfg_key, prev_val)
         return lambda *args: jax_fn(model_params, list(args))
 
     def run_outputs(
@@ -1586,17 +1840,12 @@ class JaxXlaOracle:
         """Execute *model_path_or_proto* once on the target JAX device and return outputs."""
         jax_mod = self._load_jax()
         conv_name, conv_mod = self._load_converter()
-        if isinstance(model_path_or_proto, onnx.ModelProto):
-            model_proto = model_path_or_proto
-        else:
-            path = Path(model_path_or_proto)
-            if not path.exists():
-                raise FileNotFoundError(f"ONNX artifact not found: {path}")
-            model_proto = onnx.load(str(path))
+        model_proto = self._load_model_proto(model_path_or_proto)
         device = self._select_device(jax_mod)
         jax_args = self._prepare_inputs(model_proto, input_feed, jax_mod, device)
-        forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
-        jitted_fn = jax_mod.jit(forward_fn)
+        jitted_fn = self._get_compiled_callable(
+            model_proto, jax_mod, conv_name, conv_mod, jax_args, device
+        )
         out = jitted_fn(*jax_args)
         _block_until_ready(out, jax_mod)
         if isinstance(out, (tuple, list)):
@@ -1615,18 +1864,13 @@ class JaxXlaOracle:
         jax_mod = self._load_jax()
         conv_name, conv_mod = self._load_converter()
 
-        if isinstance(model_path_or_proto, onnx.ModelProto):
-            model_proto = model_path_or_proto
-        else:
-            path = Path(model_path_or_proto)
-            if not path.exists():
-                raise FileNotFoundError(f"ONNX artifact not found: {path}")
-            model_proto = onnx.load(str(path))
+        model_proto = self._load_model_proto(model_path_or_proto)
 
         device = self._select_device(jax_mod)
         jax_args = self._prepare_inputs(model_proto, input_feed, jax_mod, device)
-        forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
-        jitted_fn = jax_mod.jit(forward_fn)
+        jitted_fn = self._get_compiled_callable(
+            model_proto, jax_mod, conv_name, conv_mod, jax_args, device
+        )
 
         for _ in range(warmup_iters):
             _block_until_ready(jitted_fn(*jax_args), jax_mod)
@@ -1672,7 +1916,7 @@ class JaxXlaOracle:
                 "backend": self.backend,
                 "converter": conv_name,
             }
-            if trace_dir is not None:
+            if trace_dir is not None and temp_trace_dir is None:
                 profile_trace_opt["trace_dir"] = trace_dir
 
         return compute_latency_stats(
@@ -1756,9 +2000,13 @@ def create_oracle(
 
     canonical = _EP_ALIASES.get(key, cleaned)
     if canonical == "JaxXlaExecutionProvider":
-        jax_backend = "tpu" if key in ("tpu", "tpu_xla") else None
+        if key not in ("tpu", "tpu_xla"):
+            raise ValueError(
+                f"Ambiguous JAX/XLA backend alias {backend_or_preset!r} risks silent CPU fallback; "
+                "use explicit preset 'tpu_xla' (or instantiate JaxXlaOracle with an explicit hardware backend)."
+            )
         return JaxXlaOracle(
-            backend=jax_backend,
+            backend="tpu",
             profile_dir=profile_dir,
             alpha=alpha,
         )

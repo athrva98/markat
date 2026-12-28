@@ -51,8 +51,9 @@ DEFAULT_DOCS_PATH = ROOT / "docs" / "model_registry.md"
 PROOF_SCHEMA = "markat-release-registry-proof/v1"
 MANIFEST_SCHEMA = "markat-registry-manifest/v1"
 VALID_BACKENDS: frozenset[str] = frozenset({"cuda", "trt", "openvino", "cpu", "tpu"})
-VALID_COLAB_GPUS: tuple[str, ...] = ("T4", "L4", "A100")
+VALID_COLAB_GPUS: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
 VALID_COLAB_TPUS: tuple[str, ...] = ("v5e1", "v6e1")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 EXACT_NATIVE_EPS: dict[str, str] = {
     "cuda": "CUDAExecutionProvider",
@@ -274,6 +275,12 @@ def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
     if not isinstance(data, Mapping):
         raise ReleaseProofValidationError("Manifest root must be a YAML mapping")
 
+    schema = data.get("schema")
+    if schema != MANIFEST_SCHEMA:
+        raise ReleaseProofValidationError(
+            f"Invalid or missing manifest schema {schema!r}; expected {MANIFEST_SCHEMA!r}"
+        )
+
     models = data.get("models")
     if not isinstance(models, list) or not models:
         raise ReleaseProofValidationError("Manifest 'models' must be a non-empty list")
@@ -392,7 +399,7 @@ def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
         )
 
     return {
-        "schema": data.get("schema", MANIFEST_SCHEMA),
+        "schema": schema,
         "models": validated_models,
         "excluded_known_blockers": validated_blockers,
     }
@@ -400,9 +407,16 @@ def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
 
 def _ep_matches_backend(backend: str, eps_active: Sequence[str]) -> bool:
     if backend == "tpu":
-        return any(ep.startswith(TPU_EP_PREFIX) for ep in eps_active)
+        return (
+            any(ep.startswith(TPU_EP_PREFIX) for ep in eps_active)
+            and "CPUExecutionProvider" not in eps_active
+        )
     expected = EXACT_NATIVE_EPS.get(backend)
-    return expected is not None and expected in eps_active
+    if expected is None or expected not in eps_active:
+        return False
+    if backend != "cpu" and "CPUExecutionProvider" in eps_active:
+        return False
+    return True
 
 
 def verify_release_registry_proof(
@@ -452,8 +466,10 @@ def verify_release_registry_proof(
         )
 
     git_sha = payload.get("git_sha")
-    if not isinstance(git_sha, str) or not git_sha.strip():
-        raise ReleaseProofValidationError("Release proof missing non-empty 'git_sha'")
+    if not isinstance(git_sha, str) or not _GIT_SHA_RE.fullmatch(git_sha.strip()):
+        raise ReleaseProofValidationError(
+            f"Release proof 'git_sha' must be a 40-character hex SHA, got {git_sha!r}"
+        )
     if expected_sha is not None and git_sha != expected_sha:
         raise ReleaseProofValidationError(
             f"Release proof git_sha {git_sha!r} does not match expected {expected_sha!r}"
@@ -481,6 +497,10 @@ def verify_release_registry_proof(
         if not isinstance(model_key, str) or not model_key.strip():
             raise ReleaseProofValidationError(
                 f"results[{idx}].model must be a non-empty string"
+            )
+        if model_key not in manifest_by_key:
+            raise ReleaseProofValidationError(
+                f"results[{idx}].model {model_key!r} is not listed in manifest"
             )
         if not isinstance(backend, str) or backend not in VALID_BACKENDS:
             raise ReleaseProofValidationError(
@@ -533,10 +553,27 @@ def verify_release_registry_proof(
                 f"{label}: finite must be strictly True, got {row.get('finite')!r}"
             )
 
+        baseline_p50_ms = row.get("baseline_p50_ms")
+        resolved_p50_ms = row.get("resolved_p50_ms")
+        if not _is_real_number(baseline_p50_ms) or float(baseline_p50_ms) <= 0.0:
+            raise ReleaseProofValidationError(
+                f"{label}: baseline_p50_ms must be finite and > 0, got {baseline_p50_ms!r}"
+            )
+        if not _is_real_number(resolved_p50_ms) or float(resolved_p50_ms) <= 0.0:
+            raise ReleaseProofValidationError(
+                f"{label}: resolved_p50_ms must be finite and > 0, got {resolved_p50_ms!r}"
+            )
+
         speedup = row.get("speedup")
         if not _is_real_number(speedup):
             raise ReleaseProofValidationError(
                 f"{label}: speedup must be a finite number, got {speedup!r}"
+            )
+        expected_speedup = float(baseline_p50_ms) / float(resolved_p50_ms)
+        if not math.isclose(float(speedup), expected_speedup, rel_tol=1e-3, abs_tol=1e-4):
+            raise ReleaseProofValidationError(
+                f"{label}: speedup {float(speedup):.6f} does not match "
+                f"baseline_p50_ms/resolved_p50_ms ({expected_speedup:.6f})"
             )
         if strict and float(speedup) < 1.0:
             raise ReleaseProofValidationError(
@@ -549,23 +586,22 @@ def verify_release_registry_proof(
                 f"{label}: sqnr_db must be a finite number, got {sqnr_db!r}"
             )
         cos = row.get("cos")
-        if not _is_real_number(cos):
+        if not _is_real_number(cos) or not (-1.0 <= float(cos) <= 1.0 + 1e-6):
             raise ReleaseProofValidationError(
-                f"{label}: cos must be a finite number, got {cos!r}"
+                f"{label}: cos must be a finite number in [-1.0, 1.0 + 1e-6], got {cos!r}"
             )
 
-        entry = manifest_by_key.get(model_key)
-        if entry is not None:
-            if float(sqnr_db) < entry["min_sqnr_db"]:
-                raise ReleaseProofValidationError(
-                    f"{label}: sqnr_db {float(sqnr_db):.2f} dB below manifest floor "
-                    f"{entry['min_sqnr_db']:.2f} dB"
-                )
-            if float(cos) < entry["min_cosine"]:
-                raise ReleaseProofValidationError(
-                    f"{label}: cos {float(cos):.6f} below manifest floor "
-                    f"{entry['min_cosine']:.6f}"
-                )
+        entry = manifest_by_key[model_key]
+        if float(sqnr_db) < entry["min_sqnr_db"]:
+            raise ReleaseProofValidationError(
+                f"{label}: sqnr_db {float(sqnr_db):.2f} dB below manifest floor "
+                f"{entry['min_sqnr_db']:.2f} dB"
+            )
+        if float(cos) < entry["min_cosine"]:
+            raise ReleaseProofValidationError(
+                f"{label}: cos {float(cos):.6f} below manifest floor "
+                f"{entry['min_cosine']:.6f}"
+            )
 
     missing_pairs: list[str] = []
     for entry in manifest["models"]:
@@ -771,15 +807,19 @@ def render_docs(
         out_path.write_text(table_md + "\n", encoding="utf-8")
         return table_md
 
-    if docs_path.is_file():
-        doc_text = docs_path.read_text(encoding="utf-8")
-        start_idx = doc_text.find(DOCS_START_MARKER)
-        end_idx = doc_text.find(DOCS_END_MARKER)
-        if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
-            before = doc_text[: start_idx + len(DOCS_START_MARKER)]
-            after = doc_text[end_idx:]
-            updated = f"{before}\n\n{table_md}\n\n{after}"
-            docs_path.write_text(updated, encoding="utf-8")
+    if not docs_path.is_file():
+        raise ReleaseProofValidationError(f"Registry docs file not found: {docs_path}")
+    doc_text = docs_path.read_text(encoding="utf-8")
+    start_idx = doc_text.find(DOCS_START_MARKER)
+    end_idx = doc_text.find(DOCS_END_MARKER)
+    if start_idx == -1 or end_idx == -1 or start_idx >= end_idx:
+        raise ReleaseProofValidationError(
+            f"Docs file {docs_path} missing valid {DOCS_START_MARKER!r} / {DOCS_END_MARKER!r} markers"
+        )
+    before = doc_text[: start_idx + len(DOCS_START_MARKER)]
+    after = doc_text[end_idx:]
+    updated = f"{before}\n\n{table_md}\n\n{after}"
+    docs_path.write_text(updated, encoding="utf-8")
     return table_md
 
 
@@ -847,12 +887,31 @@ def build_colab_commands(
     }
 
 
-def _render_colab_runner_script(target_kind: str, gate_cmd: Sequence[str]) -> str:
+def _render_colab_runner_script(
+    target_kind: str,
+    gate_cmd: Sequence[str],
+    *,
+    export_cmd: Sequence[str] | None = None,
+) -> str:
     """Render a self-contained runner script for ``colab exec -f``."""
     extra_pkgs = (
-        ["onnx", "onnxscript", "onnxruntime-gpu", "pyyaml", "maturin"]
+        ["onnx", "onnxscript", "onnxruntime-gpu", "pyyaml", "maturin", "timm", "transformers"]
         if target_kind == "gpu"
-        else ["onnx", "onnxscript", "onnxruntime", "jaxonnxruntime", "pyyaml", "maturin"]
+        else [
+            "onnx",
+            "onnxscript",
+            "onnxruntime",
+            "jaxonnxruntime",
+            "pyyaml",
+            "maturin",
+            "timm",
+            "transformers",
+        ]
+    )
+    export_args = (
+        [arg if arg != "python" else "__SYS_EXECUTABLE__" for arg in export_cmd]
+        if export_cmd is not None
+        else None
     )
     gate_args = [arg if arg != "python" else "__SYS_EXECUTABLE__" for arg in gate_cmd]
     return f"""import os
@@ -868,7 +927,51 @@ repo_dir.mkdir(parents=True)
 
 subprocess.run(["tar", "-xzf", "/content/markat_src.tar.gz", "-C", str(repo_dir)], check=True)
 env = os.environ.copy()
+cargo_bin = Path.home() / ".cargo" / "bin"
+if cargo_bin.exists():
+    env["PATH"] = f"{{cargo_bin}}:{{env['PATH']}}"
+if shutil.which("cargo", path=env["PATH"]) is None:
+    subprocess.run(
+        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
+        shell=True,
+        check=True,
+        env=env,
+    )
+    env["PATH"] = f"{{cargo_bin}}:{{env['PATH']}}"
+
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", *{extra_pkgs!r}], check=True, env=env)
+subprocess.run(
+    ["maturin", "build", "--release", "--out", str(repo_dir / "dist")],
+    cwd=str(repo_dir),
+    check=True,
+    env=env,
+)
+wheels = sorted((repo_dir / "dist").glob("*.whl"))
+if not wheels:
+    raise RuntimeError("maturin build produced no wheel under dist/")
+subprocess.run(
+    [sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", str(wheels[0])],
+    check=True,
+    env=env,
+)
+subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        "from markat.egraph import rust_extension_available; assert rust_extension_available(), 'Rust extension unavailable'",
+    ],
+    cwd=str(repo_dir),
+    check=True,
+    env=env,
+)
+
+export_spec = {export_args!r}
+if export_spec is not None:
+    exp_cmd = [sys.executable if a == "__SYS_EXECUTABLE__" else a for a in export_spec]
+    exp_res = subprocess.run(exp_cmd, cwd=str(repo_dir), env=env)
+    if exp_res.returncode != 0:
+        raise SystemExit(exp_res.returncode)
+
 cmd = [sys.executable if a == "__SYS_EXECUTABLE__" else a for a in {gate_args!r}]
 res = subprocess.run(cmd, cwd=str(repo_dir), env=env)
 if res.returncode != 0:
@@ -933,8 +1036,18 @@ def dispatch_colab(
             runner_script=runner_script,
             timeout_seconds=timeout_seconds,
         )
+        export_cmd = [
+            "python",
+            "scripts/release_registry_gate.py",
+            "--mode",
+            "export",
+        ]
+        if models:
+            export_cmd.extend(["--models", *models])
+        if shard is not None:
+            export_cmd.extend(["--shard", shard])
         runner_script.write_text(
-            _render_colab_runner_script(target_kind, plan["gate_cmd"]),
+            _render_colab_runner_script(target_kind, plan["gate_cmd"], export_cmd=export_cmd),
             encoding="utf-8",
         )
         if runner is None:
@@ -969,6 +1082,30 @@ def dispatch_colab(
         return plan
 
 
+def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
+    """Explicit adapter for external ONNX AV repos (requires ``huggingface_hub``)."""
+    import onnx
+
+    repo = entry["repo"]
+    try:
+        from huggingface_hub import hf_hub_download, list_repo_files  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Adapter 'av_onnx' for {entry['key']!r} ({repo}) requires huggingface_hub. "
+            "Install with: pip install huggingface_hub"
+        ) from exc
+    onnx_files = [f for f in list_repo_files(repo) if f.endswith(".onnx")]
+    if not onnx_files:
+        raise RuntimeError(f"No .onnx file found in Hugging Face repo {repo!r} for {entry['key']!r}")
+    key_stem = entry["key"].lower()
+    chosen = next(
+        (f for f in onnx_files if key_stem in Path(f).stem.lower()),
+        onnx_files[0],
+    )
+    local_path = hf_hub_download(repo_id=repo, filename=chosen)
+    return onnx.load(local_path, load_external_data=True), ()
+
+
 def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
     """Load real pretrained weights and deterministic inputs for a manifest entry."""
     import torch
@@ -976,6 +1113,7 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
     torch.manual_seed(42)
     loader = entry["loader"]
     repo = entry["repo"]
+    key = entry["key"]
     shape = tuple(int(d) for d in entry["input_shape"])
 
     if loader == "timm":
@@ -984,42 +1122,118 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
         model = timm.create_model(repo.removeprefix("timm/"), pretrained=True).eval()
         return model, (torch.randn(*shape, dtype=torch.float32),)
 
-    if loader in ("hf_image", "hf_seg", "hf_depth", "hf_pose", "hf_det"):
+    if loader == "hf_image":
         from transformers import AutoModel  # type: ignore[import-not-found]
 
         model = AutoModel.from_pretrained(repo).eval()
         return model, (torch.randn(*shape, dtype=torch.float32),)
 
-    if loader in ("hf_clip_vis", "hf_vlm_vision"):
+    if loader == "hf_det":
+        from transformers import AutoModelForObjectDetection  # type: ignore[import-not-found]
+
+        model = AutoModelForObjectDetection.from_pretrained(repo).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "hf_seg":
+        from transformers import AutoModelForSemanticSegmentation  # type: ignore[import-not-found]
+
+        model = AutoModelForSemanticSegmentation.from_pretrained(repo).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "hf_depth":
+        from transformers import AutoModelForDepthEstimation  # type: ignore[import-not-found]
+
+        model = AutoModelForDepthEstimation.from_pretrained(repo).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "hf_pose":
+        from transformers import VitPoseForPoseEstimation  # type: ignore[import-not-found]
+
+        model = VitPoseForPoseEstimation.from_pretrained(repo).eval()
+        pixel_values = torch.randn(*shape, dtype=torch.float32)
+        if "plus" in key.lower() or "dataset_index=0" in str(entry.get("notes", "")):
+            return model, (pixel_values, torch.tensor([0], dtype=torch.long))
+        return model, (pixel_values,)
+
+    if loader == "hf_clip_vis":
+        from transformers import CLIPVisionModel  # type: ignore[import-not-found]
+
+        model = CLIPVisionModel.from_pretrained(repo).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "hf_vlm_vision":
         from transformers import AutoModel  # type: ignore[import-not-found]
 
         full = AutoModel.from_pretrained(repo).eval()
         model = getattr(full, "vision_model", full).eval()
         return model, (torch.randn(*shape, dtype=torch.float32),)
 
-    if loader == "hf_audio":
-        from transformers import AutoModel  # type: ignore[import-not-found]
+    if loader == "hf_sam_vision":
+        from transformers import Sam2Model  # type: ignore[import-not-found]
 
-        full = AutoModel.from_pretrained(repo).eval()
-        model = getattr(full, "encoder", getattr(full, "audio_model", full)).eval()
+        full = Sam2Model.from_pretrained(repo).eval()
+        model = getattr(full, "vision_encoder", full).eval()
         return model, (torch.randn(*shape, dtype=torch.float32),)
 
-    if loader in ("hf_slm", "hf_timeseries"):
+    if loader == "hf_audio":
+        if "whisper" in repo.lower():
+            from transformers import WhisperModel  # type: ignore[import-not-found]
+
+            model = WhisperModel.from_pretrained(repo).encoder.eval()
+        else:
+            from transformers import AutoModel  # type: ignore[import-not-found]
+
+            full = AutoModel.from_pretrained(repo).eval()
+            model = getattr(full, "encoder", getattr(full, "audio_model", full)).eval()
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "hf_slm":
+        from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+
+        model = AutoModelForCausalLM.from_pretrained(repo).eval()
+        return model, (torch.randint(0, 1000, shape, dtype=torch.long),)
+
+    if loader == "hf_timeseries":
         from transformers import AutoModel  # type: ignore[import-not-found]
 
         full = AutoModel.from_pretrained(repo).eval()
         model = getattr(full, "encoder", full).eval()
-        return model, (torch.randint(0, 1000, shape, dtype=torch.long),)
+        return model, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "av_onnx":
+        return _load_external_onnx_adapter(entry)
+
+    if loader in ("av_wayformer", "av_hivt_decoder", "av_hivt_temporal", "av_qcnet_mlp"):
+        raise RuntimeError(
+            f"External AV checkpoint adapter {loader!r} for {key!r} ({repo}) requires "
+            "upstream repository weights in the runtime environment."
+        )
+
+    if loader in ("slam_matcher", "slam_keypoint"):
+        raise RuntimeError(
+            f"External SLAM adapter {loader!r} for {key!r} ({repo}) requires "
+            "upstream lightglue/superpoint package and checkpoint weights."
+        )
+
+    if loader == "lerobot":
+        raise RuntimeError(
+            f"External LeRobot adapter {loader!r} for {key!r} ({repo}) requires "
+            "the 'lerobot' package and policy weights in the runtime environment."
+        )
 
     raise ValueError(
-        f"Loader {loader!r} for model {entry['key']!r} ({repo}) requires its dedicated "
-        f"export adapter in the runtime environment"
+        f"Unsupported loader {loader!r} for model {key!r} ({repo})"
     )
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
     import numpy as np
+    import onnx
     from markat.ponnx import export_ponnx, materialize_onnx, validate_ponnx
+    from markat.ponnx.materializer import (
+        EXTERNAL_DATA_THRESHOLD_BYTES,
+        estimate_proto_bytes,
+    )
 
     manifest = load_manifest(args.manifest)
     entries = select_models(manifest, models=args.models, shard=args.shard)
@@ -1028,43 +1242,161 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     for entry in entries:
         model, inputs = _load_real_model_and_inputs(entry)
-        ponnx_model, _ = export_ponnx(model, inputs)
+        if isinstance(model, onnx.ModelProto):
+            ponnx_model, _ = export_ponnx(model, inputs or None)
+        else:
+            ponnx_model, _ = export_ponnx(model, inputs)
         report = validate_ponnx(ponnx_model)
         if not report.valid:
             raise ValueError(f"Export validation failed for {entry['key']}: {report.issues}")
         ponnx_path = out_dir / f"{entry['key']}.ponnx"
-        ponnx_path.write_bytes(ponnx_model.SerializeToString())
+        if estimate_proto_bytes(ponnx_model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+            clone = onnx.ModelProto()
+            clone.CopyFrom(ponnx_model)
+            onnx.save_model(
+                clone,
+                str(ponnx_path),
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location=f"{ponnx_path.name}.data",
+                size_threshold=1024,
+            )
+        else:
+            ponnx_path.write_bytes(ponnx_model.SerializeToString())
 
         base_onnx, _ = materialize_onnx(ponnx_model, {})
         init_names = {init.name for init in base_onnx.graph.initializer if init.name}
         graph_inputs = [vi.name for vi in base_onnx.graph.input if vi.name not in init_names]
-        feed = {
-            name: t.detach().cpu().numpy()
-            for name, t in zip(graph_inputs, inputs)
-        }
+        if inputs:
+            feed = {
+                name: t.detach().cpu().numpy()
+                for name, t in zip(graph_inputs, inputs)
+            }
+        else:
+            rng = np.random.default_rng(42)
+            feed = {}
+            for vi in base_onnx.graph.input:
+                if vi.name in init_names:
+                    continue
+                dims = [
+                    int(d.dim_value) if d.HasField("dim_value") and d.dim_value > 0 else 1
+                    for d in vi.type.tensor_type.shape.dim
+                ]
+                feed[vi.name] = rng.standard_normal(size=dims).astype(np.float32)
         np.savez(out_dir / f"{entry['key']}_feed.npz", **feed)
         print(f"exported {entry['key']} -> {ponnx_path}")
     return 0
 
 
 def _compute_parity(ref: Sequence[Any], got: Sequence[Any]) -> tuple[float, float, bool]:
+    """Compute strict per-output parity floors without flat cross-head concatenation."""
     import numpy as np
 
     if not ref or len(ref) != len(got):
         return (float("-inf"), 0.0, False)
-    ref_flat = np.concatenate([np.asarray(r, dtype=np.float64).ravel() for r in ref])
-    got_flat = np.concatenate([np.asarray(g, dtype=np.float64).ravel() for g in got])
-    if ref_flat.shape != got_flat.shape or not (
-        np.all(np.isfinite(ref_flat)) and np.all(np.isfinite(got_flat))
-    ):
-        return (float("-inf"), 0.0, False)
-    diff = ref_flat - got_flat
-    sig_pow = float(np.dot(ref_flat, ref_flat))
-    noise_pow = float(np.dot(diff, diff))
-    sqnr = 150.0 if noise_pow == 0.0 else float(10.0 * math.log10(max(sig_pow, 1e-30) / noise_pow))
-    denom = float(np.linalg.norm(ref_flat) * np.linalg.norm(got_flat))
-    cos = 1.0 if denom == 0.0 else float(np.dot(ref_flat, got_flat) / denom)
-    return (sqnr, cos, True)
+    min_sqnr = 150.0
+    min_cos = 1.0
+    for ref_item, got_item in zip(ref, got):
+        r_arr = np.asarray(ref_item)
+        g_arr = np.asarray(got_item)
+        r_is_float = bool(np.issubdtype(r_arr.dtype, np.floating))
+        g_is_float = bool(np.issubdtype(g_arr.dtype, np.floating))
+        if r_is_float != g_is_float:
+            return (float("-inf"), 0.0, False)
+        if not r_is_float:
+            if r_arr.dtype != g_arr.dtype or r_arr.shape != g_arr.shape or not bool(
+                np.array_equal(r_arr, g_arr)
+            ):
+                return (float("-inf"), 0.0, False)
+            continue
+        r_flat = r_arr.astype(np.float64, copy=False).ravel()
+        g_flat = g_arr.astype(np.float64, copy=False).ravel()
+        if r_flat.shape != g_flat.shape or not (
+            bool(np.all(np.isfinite(r_flat))) and bool(np.all(np.isfinite(g_flat)))
+        ):
+            return (float("-inf"), 0.0, False)
+        diff = r_flat - g_flat
+        sig_pow = float(np.dot(r_flat, r_flat))
+        noise_pow = float(np.dot(diff, diff))
+        sqnr = (
+            150.0
+            if noise_pow == 0.0
+            else float(10.0 * math.log10(max(sig_pow, 1e-30) / noise_pow))
+        )
+        denom = float(np.linalg.norm(r_flat) * np.linalg.norm(g_flat))
+        cos = 1.0 if denom == 0.0 else float(np.dot(r_flat, g_flat) / denom)
+        min_sqnr = min(min_sqnr, sqnr)
+        min_cos = min(min_cos, cos)
+    return (min_sqnr, min_cos, True)
+
+
+def _save_or_bytes_source(model: Any, tmp_dir: Path, stem: str) -> tuple[str | bytes, int]:
+    """Return ``(session_source, artifact_bytes)`` handling >2 GiB external-data models."""
+    import onnx
+    from markat.ponnx.materializer import (
+        EXTERNAL_DATA_THRESHOLD_BYTES,
+        estimate_proto_bytes,
+    )
+
+    est = estimate_proto_bytes(model)
+    if est >= EXTERNAL_DATA_THRESHOLD_BYTES:
+        out_path = tmp_dir / f"{stem}.onnx"
+        data_name = f"{stem}.onnx.data"
+        clone = onnx.ModelProto()
+        clone.CopyFrom(model)
+        onnx.save_model(
+            clone,
+            str(out_path),
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location=data_name,
+            size_threshold=1024,
+        )
+        total = out_path.stat().st_size
+        sidecar = tmp_dir / data_name
+        if sidecar.exists():
+            total += sidecar.stat().st_size
+        return str(out_path), total
+    raw = model.SerializeToString()
+    return raw, len(raw)
+
+
+def _paired_interleaved_p50(
+    oracle: Any,
+    base_src: Any,
+    win_src: Any,
+    feed: dict[str, Any],
+    *,
+    pairs: int = 5,
+    warmup_iters: int = 2,
+    timed_iters: int = 5,
+) -> tuple[float, float]:
+    """Run paired interleaved ``(base, resolved)`` timing returning ``(base_p50, win_p50)``."""
+    base_samples: list[float] = []
+    win_samples: list[float] = []
+    for idx in range(max(1, pairs)):
+        w = warmup_iters if idx == 0 else 0
+        if idx % 2 == 0:
+            bs = oracle.benchmark(
+                base_src, feed, warmup_iters=w, timed_iters=timed_iters, enable_profiling=False
+            )
+            ws = oracle.benchmark(
+                win_src, feed, warmup_iters=w, timed_iters=timed_iters, enable_profiling=False
+            )
+        else:
+            ws = oracle.benchmark(
+                win_src, feed, warmup_iters=w, timed_iters=timed_iters, enable_profiling=False
+            )
+            bs = oracle.benchmark(
+                base_src, feed, warmup_iters=w, timed_iters=timed_iters, enable_profiling=False
+            )
+        base_samples.extend(bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),))
+        win_samples.extend(ws.samples_ms if ws.samples_ms else (float(ws.p50_ms),))
+    base_samples.sort()
+    win_samples.sort()
+    b_mid = base_samples[len(base_samples) // 2]
+    w_mid = win_samples[len(win_samples) // 2]
+    return float(b_mid), float(w_mid)
 
 
 def _cmd_local(args: argparse.Namespace) -> int:
@@ -1083,82 +1415,109 @@ def _cmd_local(args: argparse.Namespace) -> int:
             raise ValueError(f"Unsupported backend {be!r}; expected one of {sorted(VALID_BACKENDS)}")
 
     rows: list[dict[str, Any]] = []
-    for entry in entries:
-        key = entry["key"]
-        ponnx_path = args.ponnx_dir / f"{key}.ponnx"
-        feed_path = args.ponnx_dir / f"{key}_feed.npz"
-        if not ponnx_path.is_file() or not feed_path.is_file():
-            raise FileNotFoundError(
-                f"Missing exported artifact for {key!r} under {args.ponnx_dir}; run --mode export first"
-            )
-        ponnx_model = onnx.load(str(ponnx_path))
-        npz = np.load(str(feed_path))
-        feed = {name: npz[name] for name in npz.files}
-        base_onnx, _ = materialize_onnx(ponnx_model, {})
+    any_failure = False
+    out_path = args.out if args.out is not None else Path("registry_shard.json")
+    trt_cache_root = args.ponnx_dir / "trt_cache"
 
-        cpu_sess = ort.InferenceSession(
-            base_onnx.SerializeToString(), providers=["CPUExecutionProvider"]
-        )
-        ref_outputs = cpu_sess.run(None, feed)
-
-        for backend in backends:
-            preset_name = BACKEND_TO_ORACLE_PRESET[backend]
-            oracle = create_oracle(preset_name, fallback_to_cpu=False)
-            result = resolve_ponnx(
-                ponnx_model,
-                backend=preset_name,
-                input_feed=feed,
-                oracle=oracle,
-                min_sqnr_db=entry["min_sqnr_db"],
-                min_cosine=entry["min_cosine"],
-            )
-            win_bytes = result.winning_model.SerializeToString()
-            if backend == "tpu":
-                import jax  # type: ignore[import-not-found]
-
-                devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
-                if not devices:
-                    raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
-                eps_active = [f"TPU:{devices[0].id}"]
-                got_outputs = oracle.run_outputs(result.winning_model, feed)
-            else:
-                primary_provider = oracle.providers[0]
-                win_sess = ort.InferenceSession(
-                    win_bytes,
-                    providers=[primary_provider],
+    with tempfile.TemporaryDirectory(prefix="markat_reg_local_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        for entry in entries:
+            key = entry["key"]
+            ponnx_path = args.ponnx_dir / f"{key}.ponnx"
+            feed_path = args.ponnx_dir / f"{key}_feed.npz"
+            if not ponnx_path.is_file() or not feed_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing exported artifact for {key!r} under {args.ponnx_dir}; run --mode export first"
                 )
-                eps_active = list(win_sess.get_providers())
-                if not _ep_matches_backend(backend, eps_active):
-                    raise RuntimeError(
-                        f"{key}@{backend}: requested native EP not active; got providers={eps_active}"
-                    )
-                got_outputs = win_sess.run(None, feed)
-            sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
-            base_stats = oracle.benchmark(base_onnx, feed)
-            win_stats = oracle.benchmark(result.winning_model, feed)
-            speedup = float(base_stats.p50_ms) / max(float(win_stats.p50_ms), 1e-12)
-            rows.append(
-                {
-                    "model": key,
-                    "backend": backend,
-                    "status": "ok",
-                    "emulated": False,
-                    "fallback_to_cpu": False,
-                    "eps_active": eps_active,
-                    "baseline_p50_ms": float(base_stats.p50_ms),
-                    "resolved_p50_ms": float(win_stats.p50_ms),
-                    "speedup": speedup,
-                    "sqnr_db": sqnr_db,
-                    "cos": cos,
-                    "finite": finite,
-                    "artifact_bytes": len(win_bytes),
-                }
-            )
+            ponnx_model = onnx.load(str(ponnx_path), load_external_data=False)
+            npz = np.load(str(feed_path))
+            feed = {name: npz[name] for name in npz.files}
+            base_onnx, _ = materialize_onnx(ponnx_model, {}, base_dir=args.ponnx_dir)
+            base_src, _ = _save_or_bytes_source(base_onnx, tmp_path, f"{key}_base")
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps({"results": rows}, indent=2) + "\n", encoding="utf-8")
-    print(f"wrote {len(rows)} rows to {args.out}")
-    return 0
+            cpu_sess = ort.InferenceSession(base_src, providers=["CPUExecutionProvider"])
+            ref_outputs = cpu_sess.run(None, feed)
+
+            for backend in backends:
+                preset_name = BACKEND_TO_ORACLE_PRESET[backend]
+                trt_dir = trt_cache_root if backend == "trt" else None
+                oracle = create_oracle(
+                    preset_name,
+                    fallback_to_cpu=False,
+                    trt_cache_dir=trt_dir,
+                )
+                result = resolve_ponnx(
+                    ponnx_path,
+                    backend=preset_name,
+                    input_feed=feed,
+                    oracle=oracle,
+                    base_dir=args.ponnx_dir,
+                    min_sqnr_db=entry["min_sqnr_db"],
+                    min_cosine=entry["min_cosine"],
+                    trt_cache_dir=trt_dir,
+                    probe_ep=True,
+                    fallback_to_cpu=False,
+                )
+                win_src, win_bytes_len = _save_or_bytes_source(
+                    result.winning_model, tmp_path, f"{key}_{backend}_win"
+                )
+                if backend == "tpu":
+                    import jax  # type: ignore[import-not-found]
+
+                    devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
+                    if not devices:
+                        raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
+                    eps_active = [f"TPU:{devices[0].id}"]
+                    got_outputs = oracle.run_outputs(win_src, feed)
+                else:
+                    primary_provider = oracle.providers[0]
+                    win_sess = ort.InferenceSession(
+                        win_src,
+                        providers=[primary_provider],
+                    )
+                    eps_active = list(win_sess.get_providers())
+                    if not _ep_matches_backend(backend, eps_active):
+                        raise RuntimeError(
+                            f"{key}@{backend}: requested native EP not active or hybrid CPU EP "
+                            f"detected; got providers={eps_active}"
+                        )
+                    got_outputs = win_sess.run(None, feed)
+                sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
+                base_p50_ms, win_p50_ms = _paired_interleaved_p50(
+                    oracle, base_src, win_src, feed
+                )
+                speedup = float(base_p50_ms) / max(float(win_p50_ms), 1e-12)
+                ok = (
+                    finite
+                    and speedup >= 1.0
+                    and sqnr_db >= float(entry["min_sqnr_db"])
+                    and cos >= float(entry["min_cosine"])
+                )
+                status = "ok" if ok else "failed"
+                if not ok:
+                    any_failure = True
+                rows.append(
+                    {
+                        "model": key,
+                        "backend": backend,
+                        "status": status,
+                        "emulated": False,
+                        "fallback_to_cpu": False,
+                        "eps_active": eps_active,
+                        "baseline_p50_ms": base_p50_ms,
+                        "resolved_p50_ms": win_p50_ms,
+                        "speedup": speedup,
+                        "sqnr_db": sqnr_db,
+                        "cos": cos,
+                        "finite": finite,
+                        "artifact_bytes": win_bytes_len,
+                    }
+                )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps({"results": rows}, indent=2) + "\n", encoding="utf-8")
+    print(f"wrote {len(rows)} rows to {out_path}")
+    return 1 if any_failure else 0
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -1187,7 +1546,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--out-dir", type=Path, default=Path("artifacts/registry_ponnx"))
     parser.add_argument("--ponnx-dir", type=Path, default=Path("artifacts/registry_ponnx"))
-    parser.add_argument("--out", type=Path, default=Path("registry_shard.json"))
+    parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--shards", nargs="+", type=Path, default=[])
     parser.add_argument("--proof", type=Path, default=DEFAULT_PROOF_PATH)
     parser.add_argument("--docs", type=Path, default=DEFAULT_DOCS_PATH)
@@ -1239,7 +1598,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             backends=args.backends,
             models=args.models,
             shard=args.shard,
-            local_json=args.out,
+            local_json=args.out if args.out is not None else Path("registry_shard.json"),
             timeout_seconds=args.timeout,
         )
         return 0
@@ -1247,14 +1606,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = merge_shards(
             args.shards,
             manifest_path=args.manifest,
-            out_path=args.out if args.out != Path("registry_shard.json") else DEFAULT_PROOF_PATH,
+            out_path=args.out if args.out is not None else DEFAULT_PROOF_PATH,
             markat_version=args.expected_version,
             git_sha=args.expected_sha,
         )
         print(f"merged {len(payload['results'])} rows (v{payload['markat_version']})")
         return 0
     if args.mode == "render-docs":
-        out_path = None if args.out == Path("registry_shard.json") else args.out
+        out_path = args.out
         md = render_docs(
             args.proof,
             manifest_path=args.manifest,

@@ -16,7 +16,7 @@ import onnx
 from onnx import ModelProto, TensorProto
 
 from markat.backends.profiles import TargetBackendProfile, resolve_profile
-from markat.benchmark.oracle import OrtEpOracle, RuntimeOracle, create_oracle
+from markat.benchmark.oracle import RuntimeOracle, create_oracle
 from markat.ponnx.external_data import (
     DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
     DiskBackedWorkspace,
@@ -39,6 +39,7 @@ from markat.resolve.cache import (
     canonical_ep_name,
 )
 from markat.resolve.legality import (
+    _extract_group_candidate_meta,
     extract_backend_preferred_seeds,
     filter_candidates_for_backend,
 )
@@ -88,8 +89,13 @@ class ResolvePipelineResult:
     lock_path: Path | None = None
 
 
-def synthesize_ponnx_input_feed(ponnx_model: ModelProto) -> dict[str, np.ndarray]:
-    """Synthesize zero-filled NumPy inputs from a ``.ponnx`` model's declared inputs."""
+def synthesize_ponnx_input_feed(
+    ponnx_model: ModelProto,
+    *,
+    seed: int = 0,
+) -> dict[str, np.ndarray]:
+    """Synthesize deterministic non-zero seeded NumPy inputs from declared inputs."""
+    rng = np.random.default_rng(seed)
     init_names = {init.name for init in ponnx_model.graph.initializer if init.name}
     feed: dict[str, np.ndarray] = {}
     for vi in ponnx_model.graph.input:
@@ -105,8 +111,47 @@ def synthesize_ponnx_input_feed(ponnx_model: ModelProto) -> dict[str, np.ndarray
             int(dim.dim_value) if dim.HasField("dim_value") and dim.dim_value > 0 else 1
             for dim in tt.shape.dim
         ]
-        feed[vi.name] = np.zeros(dims, dtype=dtype)
+        if np.issubdtype(dtype, np.floating):
+            feed[vi.name] = rng.standard_normal(size=dims).astype(dtype)
+        elif dtype == np.dtype(np.bool_):
+            feed[vi.name] = rng.integers(0, 2, size=dims) == 1
+        elif np.issubdtype(dtype, np.unsignedinteger):
+            feed[vi.name] = rng.integers(1, 4, size=dims, dtype=dtype)
+        else:
+            feed[vi.name] = rng.integers(1, 4, size=dims, dtype=dtype)
     return feed
+
+
+def _validate_caller_oracle_ep(oracle: Any, canonical_ep: str) -> None:
+    """Validate that a caller-provided oracle's declared EP matches *canonical_ep*."""
+    declared_ep: str | None = None
+    if isinstance(oracle, CachedRuntimeOracle):
+        declared_ep = canonical_ep_name(oracle.fingerprint.ep_name)
+    else:
+        raw_ep = getattr(oracle, "ep_name", None)
+        if isinstance(raw_ep, str) and raw_ep.strip():
+            declared_ep = canonical_ep_name(raw_ep)
+        else:
+            providers = getattr(oracle, "providers", None)
+            if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
+                first = providers[0]
+                name = first[0] if isinstance(first, (tuple, list)) and first else first
+                declared_ep = canonical_ep_name(str(name))
+    if declared_ep is not None and declared_ep != canonical_ep:
+        raise ValueError(
+            f"Caller-provided oracle targets EP {declared_ep!r}, which does not match "
+            f"requested backend EP {canonical_ep!r}"
+        )
+
+
+def _extract_provider_options(oracle: Any) -> dict[str, Any] | None:
+    target = oracle.oracle if isinstance(oracle, CachedRuntimeOracle) else oracle
+    providers = getattr(target, "providers", None)
+    if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
+        first = providers[0]
+        if isinstance(first, tuple) and len(first) == 2 and isinstance(first[1], Mapping):
+            return dict(first[1])
+    return None
 
 
 def _load_validated_ponnx(
@@ -127,12 +172,13 @@ def _apply_legality_and_trt_filters(
     canonical_ep: str,
     active_profile: TargetBackendProfile | None,
     probe_ep: bool,
+    provider_options: dict[str, Any] | None = None,
     use_trt: bool,
     trt_prune_candidates: bool,
     trt_max_candidates_per_group: int | None,
     priors: WarmStartPriors,
 ) -> tuple[dict[str, list[int]] | None, list[dict[str, int]], int, int, int, int]:
-    """Filter candidates against target YAML legality, intersect TRT pruning, and gather seeds."""
+    """Filter candidates against target YAML legality FIRST, then prune legal candidates for TRT."""
     allowed_candidates_by_group: dict[str, list[int]] | None = None
     legality_filtered = 0
     if active_profile is not None:
@@ -142,29 +188,53 @@ def _apply_legality_and_trt_filters(
             canonical_ep,
             target_profile=active_profile,
             probe_ep=probe_ep,
+            provider_options=provider_options,
         )
         legality_filtered = int(legality_report["filtered_count"])
 
     pruned_count = 0
     trt_scores: dict[str, dict[int, float]] | None = None
     if use_trt and trt_prune_candidates and trt_max_candidates_per_group is not None:
-        trt_allowed, trt_scores = prune_trt_candidates(
-            candidates_by_group,
+        meta_by_group = _extract_group_candidate_meta(model)
+        # Pass ONLY legal candidates into TRT pruning so illegal ops never take slots.
+        legal_models_by_group: dict[str, list[ModelProto]] = {}
+        legal_orig_idxs_by_group: dict[str, list[int]] = {}
+        legal_meta_by_group: dict[str, list[dict[str, Any]]] = {}
+        for gid, cand_models in candidates_by_group.items():
+            legal_idxs = (
+                list(allowed_candidates_by_group[gid])
+                if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group
+                else list(range(len(cand_models)))
+            )
+            legal_orig_idxs_by_group[gid] = legal_idxs
+            legal_models_by_group[gid] = [cand_models[i] for i in legal_idxs]
+            g_meta = meta_by_group.get(gid, [])
+            legal_meta_by_group[gid] = [
+                g_meta[i] if i < len(g_meta) else {} for i in legal_idxs
+            ]
+
+        trt_local_allowed, trt_local_scores = prune_trt_candidates(
+            legal_models_by_group,
             max_candidates_per_group=trt_max_candidates_per_group,
             warm_start_priors=priors,
+            candidate_meta_by_group=legal_meta_by_group,
         )
-        total_cands = sum(len(v) for v in candidates_by_group.values())
-        kept_cands = sum(len(v) for v in trt_allowed.values())
-        pruned_count = total_cands - kept_cands
-        if allowed_candidates_by_group is None:
-            allowed_candidates_by_group = trt_allowed
-        else:
-            intersected: dict[str, list[int]] = {}
-            for gid, legal_idxs in allowed_candidates_by_group.items():
-                trt_set = set(trt_allowed.get(gid, legal_idxs))
-                kept = [idx for idx in legal_idxs if idx == 0 or idx in trt_set]
-                intersected[gid] = kept if kept else [0]
-            allowed_candidates_by_group = intersected
+        mapped_allowed: dict[str, list[int]] = {}
+        mapped_scores: dict[str, dict[int, float]] = {}
+        for gid, legal_idxs in legal_orig_idxs_by_group.items():
+            local_kept = trt_local_allowed.get(gid, [])
+            kept = [legal_idxs[loc] for loc in local_kept if 0 <= loc < len(legal_idxs)]
+            if legal_idxs and 0 in legal_idxs and 0 not in kept:
+                kept.insert(0, 0)
+            mapped_allowed[gid] = kept if kept else ([0] if legal_idxs else [])
+            mapped_scores[gid] = {
+                legal_idxs[loc]: score
+                for loc, score in trt_local_scores.get(gid, {}).items()
+                if 0 <= loc < len(legal_idxs)
+            }
+            pruned_count += len(legal_idxs) - len(mapped_allowed[gid])
+        allowed_candidates_by_group = mapped_allowed
+        trt_scores = mapped_scores
 
     backend_seeds: list[dict[str, int]] = []
     if active_profile is not None:
@@ -222,6 +292,7 @@ def resolve_ponnx(
     max_iters: int = 12,
     halving_factor: int = 2,
     warmup_iters: int = 1,
+    timed_iters: int | None = None,
     alpha: float = 0.05,
     seed: int = 0,
     skip_stage1_with_priors: bool = False,
@@ -264,14 +335,14 @@ def resolve_ponnx(
     )
     canonical_ep = canonical_ep_name(backend)
     use_trt = is_trt_backend(canonical_ep)
-    active_profile: TargetBackendProfile | None
+    active_profile: TargetBackendProfile
     if target_profile is not None:
         active_profile = resolve_profile(target_profile)
     else:
-        try:
-            active_profile = TargetBackendProfile.for_backend(canonical_ep)
-        except ValueError:
-            active_profile = None
+        active_profile = TargetBackendProfile.for_backend(canonical_ep)
+    stage2_timed_iters = int(timed_iters) if timed_iters is not None else int(max_iters)
+    if stage2_timed_iters < 1:
+        raise ValueError(f"timed_iters must be an integer >= 1, got {stage2_timed_iters!r}")
     hw_fp = (
         fingerprint
         if fingerprint is not None
@@ -289,6 +360,7 @@ def resolve_ponnx(
                 stack.enter_context(tmp_trt_dir)
 
         if oracle is not None:
+            _validate_caller_oracle_ep(oracle, canonical_ep)
             raw_oracle: RuntimeOracle = oracle
         elif use_trt:
             raw_oracle = create_oracle(
@@ -302,13 +374,14 @@ def resolve_ponnx(
         else:
             raw_oracle = create_oracle(backend, warmup_cv_threshold=0.1, alpha=alpha)
 
+        provider_options = _extract_provider_options(raw_oracle)
         cached_oracle = (
             raw_oracle
             if isinstance(raw_oracle, CachedRuntimeOracle)
             else CachedRuntimeOracle(raw_oracle, timing_cache, fingerprint=hw_fp)
         )
 
-        feed = synthesize_ponnx_input_feed(model) if input_feed is None else input_feed
+        feed = synthesize_ponnx_input_feed(model, seed=seed) if input_feed is None else input_feed
         out_path = Path(output_path) if output_path is not None else None
         use_disk_backed = model_has_external_tensors(model) or (
             base_weights is None
@@ -351,11 +424,15 @@ def resolve_ponnx(
                     canonical_ep=canonical_ep,
                     active_profile=active_profile,
                     probe_ep=probe_ep,
+                    provider_options=provider_options,
                     use_trt=use_trt,
                     trt_prune_candidates=trt_prune_candidates,
                     trt_max_candidates_per_group=trt_max_candidates_per_group,
                     priors=priors,
                 )
+                # Drop extracted candidate graphs once filtering/priors finish so
+                # Stage-1 streams one group at a time in low-RAM disk-backed mode.
+                del candidates_by_group
                 all_groups_matched = bool(
                     priors.matched_groups
                     and all(count > 0 for count in priors.matched_groups.values())
@@ -408,6 +485,8 @@ def resolve_ponnx(
                     external_weight_store=weight_store,
                     output_path=out_path,
                     external_data_threshold_bytes=EXTERNAL_DATA_THRESHOLD_BYTES,
+                    warmup_iters=warmup_iters,
+                    timed_iters=stage2_timed_iters,
                 )
         else:
             candidates_by_group = extract_choice_group_candidates(model, base_weights)
@@ -431,6 +510,7 @@ def resolve_ponnx(
                 canonical_ep=canonical_ep,
                 active_profile=active_profile,
                 probe_ep=probe_ep,
+                provider_options=provider_options,
                 use_trt=use_trt,
                 trt_prune_candidates=trt_prune_candidates,
                 trt_max_candidates_per_group=trt_max_candidates_per_group,
@@ -481,6 +561,8 @@ def resolve_ponnx(
                 max_parity_bisect_probes=max_parity_bisect_probes,
                 extra_seeds=extra_seeds or None,
                 allowed_candidates_by_group=allowed_candidates_by_group,
+                warmup_iters=warmup_iters,
+                timed_iters=stage2_timed_iters,
             )
 
         lock_metadata: dict[str, Any] = {
@@ -570,5 +652,17 @@ def replay_lock(
     if output_path is not None:
         out_path = Path(output_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        onnx.save(model, str(out_path))
+        if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+            clone = ModelProto()
+            clone.CopyFrom(model)
+            onnx.save_model(
+                clone,
+                str(out_path),
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location=f"{out_path.name}.data",
+                size_threshold=1024,
+            )
+        else:
+            onnx.save(model, str(out_path))
     return model, report

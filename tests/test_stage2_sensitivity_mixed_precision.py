@@ -19,7 +19,7 @@ from markat.ponnx import PONNX_DOMAIN, PONNX_OPSET_VERSION, make_choice_site_nod
 from markat.ponnx.external_data import write_torch_weights_external
 from markat.resolve.screener import Stage1ScreeningResult
 from markat.resolve.stage2 import (
-    _find_parity_safe_fast_seed,
+    _find_parity_safe_fast_seed_with_site_overrides,
     _is_strictly_faster,
     _run_ort_outputs,
     _violates_monotonicity_floor,
@@ -262,73 +262,75 @@ def test_bisection_all_toxic_falls_back_without_wasting_latency_budget() -> None
 
 
 def test_bisection_helper_caching_and_budget_boundaries() -> None:
-    """Direct unit tests for _find_parity_safe_fast_seed edge cases and caching."""
+    """Direct unit tests for _find_parity_safe_fast_seed_with_site_overrides edge cases and caching."""
     gids = [f"g{i}" for i in range(8)]
     c_base = {g: 0 for g in gids}
     seed = {g: 1 for g in gids}
+    empty_sites: dict[str, list[str]] = {}
 
-    # max_probes == 0 and single active group return (None, 0).
-    assert _find_parity_safe_fast_seed(seed, c_base, gids, lambda _: True, max_probes=0) == (
-        None,
-        0,
-    )
+    # max_probes == 0 and single active group return (None, {}, 0).
+    assert _find_parity_safe_fast_seed_with_site_overrides(
+        seed, c_base, gids, empty_sites, lambda _c, _o: True, max_probes=0
+    ) == (None, {}, 0)
     single_seed = {g: (1 if g == "g0" else 0) for g in gids}
-    assert _find_parity_safe_fast_seed(single_seed, c_base, gids, lambda _: True, max_probes=5) == (
-        None,
-        0,
-    )
+    assert _find_parity_safe_fast_seed_with_site_overrides(
+        single_seed, c_base, gids, empty_sites, lambda _c, _o: True, max_probes=5
+    ) == (None, {}, 0)
 
     # Probe cache prevents re-probing identical canonical choice vectors.
     seen_calls: list[tuple[int, ...]] = []
-    cache: dict[tuple[tuple[str, int], ...], bool] = {}
+    cache: dict[tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]], bool] = {}
 
-    def _probe_outlier_7(cand: dict[str, int]) -> bool:
+    def _probe_outlier_7(cand: dict[str, int], _overrides: dict[str, int]) -> bool:
         seen_calls.append(tuple(cand[g] for g in gids))
         return cand["g7"] == 0
 
-    found1, used1 = _find_parity_safe_fast_seed(
-        seed, c_base, gids, _probe_outlier_7, max_probes=16, probe_cache=cache
+    found1, ov1, used1 = _find_parity_safe_fast_seed_with_site_overrides(
+        seed, c_base, gids, empty_sites, _probe_outlier_7, max_probes=16, probe_cache=cache
     )
     assert found1 == {g: (0 if g == "g7" else 1) for g in gids}
+    assert ov1 == {}
     assert used1 == 3
     calls_before = len(seen_calls)
-    found2, used2 = _find_parity_safe_fast_seed(
-        seed, c_base, gids, _probe_outlier_7, max_probes=16, probe_cache=cache
+    found2, ov2, used2 = _find_parity_safe_fast_seed_with_site_overrides(
+        seed, c_base, gids, empty_sites, _probe_outlier_7, max_probes=16, probe_cache=cache
     )
     assert found2 == found1
+    assert ov2 == {}
     assert used2 == 0
     assert len(seen_calls) == calls_before
 
-    # Budget exhaustion before finding any passing subset returns (None, max_probes).
-    found_none, used_cap = _find_parity_safe_fast_seed(
-        seed, c_base, gids, lambda _: False, max_probes=2
+    # Budget exhaustion before finding any passing subset returns (None, {}, max_probes).
+    found_none, _, used_cap = _find_parity_safe_fast_seed_with_site_overrides(
+        seed, c_base, gids, empty_sites, lambda _c, _o: False, max_probes=2
     )
     assert found_none is None
     assert used_cap == 2
 
     # Budget exhaustion after verifying left half keeps verified partial passing subset.
-    found_partial, used_partial = _find_parity_safe_fast_seed(
-        seed, c_base, gids, _probe_outlier_7, max_probes=1
+    found_partial, _, used_partial = _find_parity_safe_fast_seed_with_site_overrides(
+        seed, c_base, gids, empty_sites, _probe_outlier_7, max_probes=1
     )
     assert used_partial == 1
     assert found_partial == {g: (1 if g in gids[:4] else 0) for g in gids}
 
     # Budget exhaustion while probing right-side unknown subset returns verified safe subset.
-    def _probe_outliers_0_and_7(cand: dict[str, int]) -> bool:
+    def _probe_outliers_0_and_7(cand: dict[str, int], _overrides: dict[str, int]) -> bool:
         return cand["g0"] == 0 and cand["g7"] == 0
 
-    found_mid, used_mid = _find_parity_safe_fast_seed(
-        seed, c_base, gids, _probe_outliers_0_and_7, max_probes=3
+    found_mid, _, used_mid = _find_parity_safe_fast_seed_with_site_overrides(
+        seed, c_base, gids, empty_sites, _probe_outliers_0_and_7, max_probes=3
     )
     assert found_mid is None
     assert used_mid == 3
 
     # Also verify non-monotonic budget cut inside right branch with known_fails=False.
-    found_cut, used_cut = _find_parity_safe_fast_seed(
+    found_cut, _, used_cut = _find_parity_safe_fast_seed_with_site_overrides(
         seed,
         c_base,
         gids,
-        lambda c: c["g1"] == 0 and c["g6"] == 0,
+        empty_sites,
+        lambda c, _o: c["g1"] == 0 and c["g6"] == 0,
         max_probes=4,
     )
     assert found_cut is not None

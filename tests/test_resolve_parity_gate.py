@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 import onnx
 from onnx import TensorProto, helper
+import pytest
 
 from markat.benchmark.oracle import LatencyStats
 from markat.ponnx.schema import (
@@ -151,11 +152,10 @@ def test_parity_gate_edge_cases_and_ort_helper() -> None:
         winner_choices={"g0": 1},
         relative_latency_shares={"g0": 1.0},
     )
-    res_no_feed = resolve_whole_graph(
-        ponnx, stage1, _WrappedOracle(), {"other": np.ones(4, dtype=np.float32)}, max_evaluations=5
-    )
-    assert res_no_feed.rejected_for_parity == 2
-    assert res_no_feed.fell_back_to_baseline is True
+    with pytest.raises(RuntimeError, match="Baseline parity input mismatch"):
+        resolve_whole_graph(
+            ponnx, stage1, _WrappedOracle(), {"other": np.ones(4, dtype=np.float32)}, max_evaluations=5
+        )
 
     # Parity disabled path
     res_disabled = resolve_whole_graph(

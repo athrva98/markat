@@ -23,11 +23,13 @@ import onnx
 from onnx import ModelProto, TensorProto
 from onnx.external_data_helper import load_external_data_for_model
 
+from markat.backends.profiles import TargetBackendProfile
 from markat.benchmark.oracle import RuntimeOracle, create_oracle
+from markat.ponnx.external_data import DISK_BACKED_WEIGHT_THRESHOLD_BYTES
 from markat.ponnx.schema import validate_ponnx
 from markat.resolve.cache import CachedRuntimeOracle, HardwareFingerprint, TimingCache, canonical_ep_name
-from markat.resolve.screener import screen_choice_groups
-from markat.resolve.stage2 import resolve_whole_graph
+from markat.resolve.pipeline import resolve_ponnx
+from markat.resolve.trt import DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP
 
 _ONNX_ELEM_TO_NP: dict[int, np.dtype[Any]] = {
     TensorProto.FLOAT: np.dtype(np.float32),
@@ -394,8 +396,11 @@ def select_regime_for_shape(
 def _specialize_model_for_regime(
     base_model: ModelProto,
     regime: RegimeSpec,
+    *,
+    seed: int = 0,
 ) -> tuple[ModelProto, dict[str, np.ndarray]]:
-    """Clone ``base_model`` with static input shapes from ``regime`` and build feed."""
+    """Clone ``base_model`` with static input shapes from ``regime`` and build seeded feed."""
+    rng = np.random.default_rng(seed)
     specialized = ModelProto()
     specialized.CopyFrom(base_model)
 
@@ -429,13 +434,18 @@ def _specialize_model_for_regime(
             for dim_val in target_dims:
                 d = tt.shape.dim.add()
                 d.dim_value = dim_val
-            feed[name] = np.zeros(target_dims, dtype=dtype)
+            shape = target_dims
         else:
-            dims = [
+            shape = tuple(
                 int(dim.dim_value) if dim.HasField("dim_value") and dim.dim_value > 0 else 1
                 for dim in tt.shape.dim
-            ]
-            feed[name] = np.zeros(dims, dtype=dtype)
+            )
+        if np.issubdtype(dtype, np.floating):
+            feed[name] = rng.standard_normal(size=shape).astype(dtype)
+        elif dtype == np.dtype(np.bool_):
+            feed[name] = rng.integers(0, 2, size=shape) == 1
+        else:
+            feed[name] = rng.integers(1, 4, size=shape, dtype=dtype)
 
     return specialized, feed
 
@@ -457,11 +467,29 @@ def resolve_regimes(
     max_iters: int = 12,
     halving_factor: int = 2,
     warmup_iters: int = 1,
+    timed_iters: int | None = None,
     alpha: float = 0.05,
     seed: int = 0,
     manifest_path: Path | str | None = None,
+    cache_dir: Path | str | None = None,
+    check_output_finite: bool = True,
+    min_sqnr_db: float | None = None,
+    min_cosine: float | None = None,
+    trt_cache_dir: Path | str | None = None,
+    trt_fp16_enable: bool = True,
+    trt_max_candidates_per_group: int | None = DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
+    trt_prune_candidates: bool = True,
+    fallback_to_cpu: bool = False,
+    disk_backed_threshold_bytes: int = DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
+    target_profile: TargetBackendProfile | None = None,
+    probe_ep: bool = False,
 ) -> RegimeManifest:
-    """Resolve one static-shape ``.onnx`` + ``.ponnx.lock.json`` per regime bucket."""
+    """Resolve one static-shape ``.onnx`` + ``.ponnx.lock.json`` per regime via :func:`resolve_ponnx`."""
+    if fallback_to_cpu:
+        raise ValueError(
+            "Backend emulation / fallback_to_cpu=True is forbidden; "
+            "resolve .ponnx on its exact target Execution Provider."
+        )
     if not regimes:
         raise ValueError("regimes must be a non-empty sequence of RegimeSpec")
     if not isinstance(model_name, str) or not _REGIME_NAME_RE.fullmatch(model_name):
@@ -487,9 +515,16 @@ def resolve_regimes(
     raw_oracle: RuntimeOracle = (
         oracle
         if oracle is not None
-        else create_oracle(backend, warmup_cv_threshold=0.1, alpha=alpha)
+        else create_oracle(
+            backend,
+            fallback_to_cpu=fallback_to_cpu,
+            warmup_cv_threshold=0.1,
+            alpha=alpha,
+            trt_cache_dir=trt_cache_dir,
+            trt_fp16_enable=trt_fp16_enable,
+        )
     )
-    shared_cache = TimingCache()
+    shared_cache = TimingCache(cache_dir=cache_dir)
     hw_fp = HardwareFingerprint.detect(ep_name=canonical_ep_name(backend))
     active_oracle: RuntimeOracle = (
         raw_oracle
@@ -499,48 +534,58 @@ def resolve_regimes(
 
     artifacts: list[RegimeArtifact] = []
     for regime in regimes:
-        specialized_model, feed = _specialize_model_for_regime(base_model, regime)
+        specialized_model, feed = _specialize_model_for_regime(
+            base_model, regime, seed=seed
+        )
         onnx_out = out_dir / f"{model_name}.{regime.name}.onnx"
         lock_out = out_dir / f"{model_name}.{regime.name}.ponnx.lock.json"
 
-        stage1_result = screen_choice_groups(
+        pipeline_res = resolve_ponnx(
             specialized_model,
-            active_oracle,
-            None,
+            backend=backend,
+            budget=budget,
+            input_feed=feed,
+            oracle=active_oracle,
+            cache=shared_cache,
+            cache_dir=cache_dir,
+            fingerprint=hw_fp,
+            output_path=onnx_out,
+            lock_path=lock_out,
             base_weights=base_weights,
+            base_dir=base_dir,
+            adjacent_pairs=adjacent_pairs,
             initial_iters=initial_iters,
             max_iters=max_iters,
             halving_factor=halving_factor,
             warmup_iters=warmup_iters,
+            timed_iters=timed_iters,
             alpha=alpha,
             seed=seed,
-        )
-        stage2_result = resolve_whole_graph(
-            specialized_model,
-            stage1_result,
-            active_oracle,
-            feed,
-            base_weights=base_weights,
-            max_evaluations=budget,
-            adjacent_pairs=adjacent_pairs,
-            alpha=alpha,
+            check_output_finite=check_output_finite,
+            min_sqnr_db=min_sqnr_db,
+            min_cosine=min_cosine,
+            trt_cache_dir=trt_cache_dir,
+            trt_fp16_enable=trt_fp16_enable,
+            trt_max_candidates_per_group=trt_max_candidates_per_group,
+            trt_prune_candidates=trt_prune_candidates,
+            fallback_to_cpu=fallback_to_cpu,
+            disk_backed_threshold_bytes=disk_backed_threshold_bytes,
+            target_profile=target_profile,
+            probe_ep=probe_ep,
         )
 
-        if any(node.op_type == "If" for node in stage2_result.winning_model.graph.node):
+        if any(node.op_type == "If" for node in pipeline_res.winning_model.graph.node):
             raise RuntimeError(
                 f"Resolved model for regime {regime.name!r} unexpectedly contains ONNX If ops"
             )
-
-        onnx.save(stage2_result.winning_model, str(onnx_out))
-        lock_out.write_text(stage2_result.lockfile.to_json(), encoding="utf-8")
 
         artifacts.append(
             RegimeArtifact(
                 spec=regime,
                 onnx_path=str(onnx_out),
                 lock_path=str(lock_out),
-                measured_latency_ms=stage2_result.winning_stats.p50_ms,
-                hardware_fingerprint=backend,
+                measured_latency_ms=pipeline_res.stage2_result.winning_stats.p50_ms,
+                hardware_fingerprint=pipeline_res.fingerprint.fingerprint_id(),
             )
         )
 

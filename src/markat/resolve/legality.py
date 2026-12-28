@@ -21,6 +21,20 @@ _CONV_OPS: frozenset[str] = frozenset({"Conv", "ConvTranspose"})
 _MATMUL_OPS: frozenset[str] = frozenset({"MatMul", "Gemm"})
 _DYNAMIC_QUANT_OPS: frozenset[str] = frozenset({"DynamicQuantizeLinear", "MatMulInteger"})
 _QDQ_OPS: frozenset[str] = frozenset({"QuantizeLinear", "DequantizeLinear"})
+_QOPERATOR_OPS: frozenset[str] = frozenset(
+    {
+        "QLinearConv",
+        "QLinearMatMul",
+        "QLinearAdd",
+        "QLinearSigmoid",
+        "QLinearGlobalAveragePool",
+        "ConvInteger",
+    }
+)
+_BOOL_OUTPUT_OPS: frozenset[str] = frozenset(
+    {"Equal", "Less", "Greater", "LessOrEqual", "GreaterOrEqual", "IsNaN", "IsInf", "Not", "And", "Or", "Xor"}
+)
+_INT64_OUTPUT_OPS: frozenset[str] = frozenset({"ArgMax", "ArgMin", "Shape", "Size"})
 _TRIG_OPS: frozenset[str] = frozenset({"Cos", "Sin"})
 _SCAN_LOOP_OPS: frozenset[str] = frozenset({"Scan", "Loop"})
 _PASSTHROUGH_TYPE_OPS: frozenset[str] = frozenset(
@@ -50,6 +64,9 @@ _PASSTHROUGH_TYPE_OPS: frozenset[str] = frozenset(
         "Pad",
         "Expand",
         "Concat",
+        "Split",
+        "Gather",
+        "Where",
         "Add",
         "Sub",
         "Mul",
@@ -60,12 +77,20 @@ _PASSTHROUGH_TYPE_OPS: frozenset[str] = frozenset(
         "Gemm",
         "BatchNormalization",
         "LayerNormalization",
+        "SimplifiedLayerNormalization",
         "InstanceNormalization",
         "GroupNormalization",
         "MaxPool",
         "AveragePool",
         "GlobalAveragePool",
         "Resize",
+        "ReduceMean",
+        "ReduceSum",
+        "ReduceMax",
+        "Pow",
+        "Max",
+        "Min",
+        "Tile",
     }
 )
 _PRECISION_TO_SCHEME: dict[str, QuantScheme] = {
@@ -106,51 +131,98 @@ def _extract_group_candidate_meta(ponnx_model: ModelProto) -> dict[str, list[dic
     return meta_by_group
 
 
-def _infer_tensor_elem_types(cand_model: ModelProto) -> dict[str, int]:
-    """Infer ONNX element types for tensors inside a candidate subgraph."""
-    elem_types: dict[str, int] = {}
-    for init in cand_model.graph.initializer:
-        if init.name:
-            elem_types[init.name] = init.data_type
-    for vi in (*cand_model.graph.input, *cand_model.graph.value_info):
+def _infer_graph_elem_types(graph: Any, outer_types: Mapping[str, int] | None = None) -> dict[str, int]:
+    """Infer ONNX element types inside *graph* using a fixed-point pass."""
+    elem_types: dict[str, int] = dict(outer_types) if outer_types is not None else {}
+    for init in graph.initializer:
+        if init.name and init.data_type != TensorProto.UNDEFINED:
+            elem_types[init.name] = int(init.data_type)
+    for vi in (*graph.input, *graph.value_info):
         if vi.name and vi.type.tensor_type.elem_type != TensorProto.UNDEFINED:
-            elem_types[vi.name] = vi.type.tensor_type.elem_type
+            elem_types[vi.name] = int(vi.type.tensor_type.elem_type)
 
-    for node in cand_model.graph.node:
-        op = node.op_type
-        if op == "Cast":
-            to_type = next((int(attr.i) for attr in node.attribute if attr.name == "to"), TensorProto.UNDEFINED)
-            if to_type != TensorProto.UNDEFINED:
-                for out in node.output:
-                    if out:
-                        elem_types[out] = to_type
-        elif op == "Constant":
-            val_attr = next((attr for attr in node.attribute if attr.name == "value"), None)
-            if val_attr is not None and val_attr.t.data_type != TensorProto.UNDEFINED:
-                for out in node.output:
-                    if out:
-                        elem_types[out] = val_attr.t.data_type
-        elif op == "DequantizeLinear":
-            scale_t = elem_types.get(node.input[1], TensorProto.FLOAT) if len(node.input) >= 2 else TensorProto.FLOAT
-            for out in node.output:
-                if out:
-                    elem_types[out] = scale_t
-        elif op == "QuantizeLinear":
-            zp_t = elem_types.get(node.input[2], TensorProto.INT8) if len(node.input) >= 3 else TensorProto.INT8
-            for out in node.output:
-                if out:
-                    elem_types[out] = zp_t
-        elif op in _PASSTHROUGH_TYPE_OPS:
-            inferred = TensorProto.UNDEFINED
-            for inp in node.input:
-                if inp and inp in elem_types and elem_types[inp] != TensorProto.UNDEFINED:
-                    inferred = elem_types[inp]
-                    break
+    nodes = list(graph.node)
+    max_passes = max(1, len(nodes) + 1)
+    for _ in range(max_passes):
+        changed = False
+        for node in nodes:
+            op = node.op_type
+            inferred: int = TensorProto.UNDEFINED
+            if op == "Cast":
+                inferred = next(
+                    (int(attr.i) for attr in node.attribute if attr.name == "to"),
+                    TensorProto.UNDEFINED,
+                )
+            elif op == "Constant":
+                val_attr = next((attr for attr in node.attribute if attr.name == "value"), None)
+                if val_attr is not None and val_attr.t.data_type != TensorProto.UNDEFINED:
+                    inferred = int(val_attr.t.data_type)
+                elif any(a.name in ("value_int", "value_ints") for a in node.attribute):
+                    inferred = TensorProto.INT64
+                elif any(a.name in ("value_float", "value_floats") for a in node.attribute):
+                    inferred = TensorProto.FLOAT
+            elif op == "ConstantOfShape":
+                val_attr = next((attr for attr in node.attribute if attr.name == "value"), None)
+                inferred = (
+                    int(val_attr.t.data_type)
+                    if val_attr is not None and val_attr.t.data_type != TensorProto.UNDEFINED
+                    else TensorProto.FLOAT
+                )
+            elif op == "DequantizeLinear":
+                inferred = (
+                    elem_types.get(node.input[1], TensorProto.FLOAT)
+                    if len(node.input) >= 2
+                    else TensorProto.FLOAT
+                )
+            elif op == "QuantizeLinear":
+                inferred = (
+                    elem_types.get(node.input[2], TensorProto.UINT8)
+                    if len(node.input) >= 3 and node.input[2]
+                    else TensorProto.UINT8
+                )
+            elif op == "DynamicQuantizeLinear":
+                if len(node.output) >= 1 and node.output[0] and elem_types.get(node.output[0]) != TensorProto.UINT8:
+                    elem_types[node.output[0]] = TensorProto.UINT8
+                    changed = True
+                if len(node.output) >= 2 and node.output[1] and elem_types.get(node.output[1]) != TensorProto.FLOAT:
+                    elem_types[node.output[1]] = TensorProto.FLOAT
+                    changed = True
+                if len(node.output) >= 3 and node.output[2] and elem_types.get(node.output[2]) != TensorProto.UINT8:
+                    elem_types[node.output[2]] = TensorProto.UINT8
+                    changed = True
+                continue
+            elif op in ("MatMulInteger", "ConvInteger"):
+                inferred = TensorProto.INT32
+            elif op in _BOOL_OUTPUT_OPS:
+                inferred = TensorProto.BOOL
+            elif op in _INT64_OUTPUT_OPS:
+                inferred = TensorProto.INT64
+            elif op == "Where":
+                for inp in node.input[1:3]:
+                    if inp and inp in elem_types and elem_types[inp] != TensorProto.UNDEFINED:
+                        inferred = elem_types[inp]
+                        break
+            elif op == "Gather":
+                if node.input and node.input[0] in elem_types:
+                    inferred = elem_types[node.input[0]]
+            elif op in _PASSTHROUGH_TYPE_OPS:
+                for inp in node.input:
+                    if inp and inp in elem_types and elem_types[inp] != TensorProto.UNDEFINED:
+                        inferred = elem_types[inp]
+                        break
             if inferred != TensorProto.UNDEFINED:
                 for out in node.output:
-                    if out:
+                    if out and elem_types.get(out) != inferred:
                         elem_types[out] = inferred
+                        changed = True
+        if not changed:
+            break
     return elem_types
+
+
+def _infer_tensor_elem_types(cand_model: ModelProto) -> dict[str, int]:
+    """Infer ONNX element types for tensors inside a candidate subgraph."""
+    return _infer_graph_elem_types(cand_model.graph)
 
 
 def _node_input_elem_types(node: Any, elem_types: Mapping[str, int]) -> set[int]:
@@ -161,35 +233,25 @@ def _node_input_elem_types(node: Any, elem_types: Mapping[str, int]) -> set[int]
     }
 
 
-def _check_candidate_legality(
-    cand_model: ModelProto,
-    meta: Mapping[str, Any],
+def _check_graph_nodes_legality(
+    graph: Any,
     profile: TargetBackendProfile,
-    *,
-    probed_precisions: frozenset[str] | None,
+    outer_types: Mapping[str, int] | None = None,
 ) -> str | None:
-    """Return a rejection reason string if *cand_model* violates *profile*, else ``None``."""
-    raw_prec = meta.get("precision")
-    if isinstance(raw_prec, str) and raw_prec not in ("", "fp32", "base"):
-        if raw_prec not in profile.ponnx_precision_candidates:
-            return f"precision {raw_prec!r} not in ponnx_precision_candidates"
-        mapped_scheme = _PRECISION_TO_SCHEME.get(raw_prec)
-        if mapped_scheme is not None and mapped_scheme not in profile.allowed_schemes:
-            return f"precision {raw_prec!r} scheme {mapped_scheme.value!r} not in allowed_schemes"
-        if raw_prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq") and not profile.int8_kernels:
-            return f"precision {raw_prec!r} requires int8_kernels=True"
-        if raw_prec == "int8_dynamic" and not profile.allow_dynamic_quant:
-            return "precision 'int8_dynamic' disallowed by allow_dynamic_quant=False"
-        if probed_precisions is not None and raw_prec not in probed_precisions:
-            return f"precision {raw_prec!r} failed live probe_ep_capabilities"
-
-    elem_types = _infer_tensor_elem_types(cand_model)
-    for node in cand_model.graph.node:
+    elem_types = _infer_graph_elem_types(graph, outer_types)
+    for node in graph.node:
         op = node.op_type
         if op in _DYNAMIC_QUANT_OPS and not profile.allow_dynamic_quant:
             return f"op {op} disallowed by allow_dynamic_quant=False"
         if op in _QDQ_OPS and (not profile.int8_kernels or profile.quant_format not in ("qdq", "both")):
             return f"op {op} disallowed (int8_kernels={profile.int8_kernels}, quant_format={profile.quant_format!r})"
+        if op in _QOPERATOR_OPS and (
+            not profile.int8_kernels or profile.quant_format not in ("qoperator", "both")
+        ):
+            return (
+                f"op {op} disallowed (int8_kernels={profile.int8_kernels}, "
+                f"quant_format={profile.quant_format!r})"
+            )
         if op in _SCAN_LOOP_OPS and profile.unroll_fixed_scan:
             return f"op {op} disallowed by unroll_fixed_scan=True"
 
@@ -207,7 +269,54 @@ def _check_candidate_legality(
         elif op in _TRIG_OPS:
             if TensorProto.DOUBLE in in_types and not profile.supports_fp64_trig:
                 return f"DOUBLE {op} disallowed by supports_fp64_trig=False"
+
+        if op in ("If", "Loop", "Scan"):
+            for attr in node.attribute:
+                if attr.name in ("then_branch", "else_branch", "body") and attr.HasField("g"):
+                    sub_reason = _check_graph_nodes_legality(attr.g, profile, elem_types)
+                    if sub_reason is not None:
+                        return f"{op}.{attr.name}: {sub_reason}"
     return None
+
+
+def _check_candidate_legality(
+    cand_model: ModelProto,
+    meta: Mapping[str, Any],
+    profile: TargetBackendProfile,
+    *,
+    probed_precisions: frozenset[str] | None,
+) -> str | None:
+    """Return a rejection reason string if *cand_model* violates *profile*, else ``None``."""
+    for imp in cand_model.opset_import:
+        if imp.domain in ("", "ai.onnx") and imp.version > profile.opset_version:
+            return (
+                f"opset version {imp.version} exceeds profile opset_version "
+                f"{profile.opset_version}"
+            )
+
+    raw_dialect = meta.get("qdq_dialect")
+    if isinstance(raw_dialect, str) and raw_dialect and raw_dialect != profile.qdq_dialect.value:
+        return f"qdq_dialect {raw_dialect!r} incompatible with profile {profile.qdq_dialect.value!r}"
+
+    raw_sym = meta.get("qdq_symmetry")
+    if isinstance(raw_sym, str) and raw_sym and raw_sym != profile.qdq_symmetry:
+        return f"qdq_symmetry {raw_sym!r} incompatible with profile {profile.qdq_symmetry!r}"
+
+    raw_prec = meta.get("precision")
+    if isinstance(raw_prec, str) and raw_prec not in ("", "fp32", "base"):
+        if raw_prec not in profile.ponnx_precision_candidates:
+            return f"precision {raw_prec!r} not in ponnx_precision_candidates"
+        mapped_scheme = _PRECISION_TO_SCHEME.get(raw_prec)
+        if mapped_scheme is not None and mapped_scheme not in profile.allowed_schemes:
+            return f"precision {raw_prec!r} scheme {mapped_scheme.value!r} not in allowed_schemes"
+        if raw_prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq") and not profile.int8_kernels:
+            return f"precision {raw_prec!r} requires int8_kernels=True"
+        if raw_prec == "int8_dynamic" and not profile.allow_dynamic_quant:
+            return "precision 'int8_dynamic' disallowed by allow_dynamic_quant=False"
+        if probed_precisions is not None and raw_prec not in probed_precisions:
+            return f"precision {raw_prec!r} failed live probe_ep_capabilities"
+
+    return _check_graph_nodes_legality(cand_model.graph, profile)
 
 
 def filter_candidates_for_backend(
@@ -217,6 +326,7 @@ def filter_candidates_for_backend(
     *,
     target_profile: TargetBackendProfile | None = None,
     probe_ep: bool = False,
+    provider_options: dict[str, Any] | None = None,
 ) -> tuple[dict[str, list[int]], dict[str, Any]]:
     """Filter choice-group candidates against declarative target YAML legality rules.
 
@@ -230,7 +340,16 @@ def filter_candidates_for_backend(
     )
     probed_precisions: frozenset[str] | None = None
     if probe_ep:
-        probe_res = probe_ep_capabilities(profile.ep_name)
+        if provider_options is not None:
+            probe_res = probe_ep_capabilities(
+                profile.ep_name, provider_options=provider_options
+            )
+        else:
+            probe_res = probe_ep_capabilities(profile.ep_name)
+        if not probe_res.active:
+            raise RuntimeError(
+                f"Execution provider {profile.ep_name!r} is not active during live capability probe"
+            )
         probed_precisions = frozenset(probe_res.supported_precision_candidates)
 
     meta_by_group = _extract_group_candidate_meta(ponnx_model)

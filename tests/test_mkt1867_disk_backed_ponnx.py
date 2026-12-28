@@ -883,24 +883,23 @@ def test_disk_backed_stage2_seeds_pair_swap_and_floor_fallback(tmp_path: Path) -
     assert res_sqnr.rejected_for_parity >= 1
     assert res_sqnr.fell_back_to_baseline is True
 
-    # Parity gate when base_ref_outputs is unavailable + final floor rejection.
+    # Parity gate fails closed (RuntimeError) when base_ref_outputs is unavailable (U2-F-003).
     with patch("markat.resolve.stage2._run_ort_outputs", return_value=None):
-        res_noref = resolve_whole_graph(
-            pm,
-            Stage1ScreeningResult(
-                winner_choices={"ga": 1, "gb": 3},
-                rankings={"ga": [1, 0], "gb": [3, 0]},
-                relative_latency_shares={"ga": 0.5, "gb": 0.5},
-            ),
-            _PairSwapOracle(),
-            inp,
-            max_evaluations=2,
-            base_dir=tmp_path,
-            output_path=tmp_path / "noref.onnx",
-            check_output_finite=True,
-        )
-    assert res_noref.winning_choices == {"ga": 0, "gb": 0}
-    assert res_noref.rejected_for_parity >= 1
+        with pytest.raises(RuntimeError, match="Baseline model failed to execute"):
+            resolve_whole_graph(
+                pm,
+                Stage1ScreeningResult(
+                    winner_choices={"ga": 1, "gb": 3},
+                    rankings={"ga": [1, 0], "gb": [3, 0]},
+                    relative_latency_shares={"ga": 0.5, "gb": 0.5},
+                ),
+                _PairSwapOracle(),
+                inp,
+                max_evaluations=2,
+                base_dir=tmp_path,
+                output_path=tmp_path / "noref.onnx",
+                check_output_finite=True,
+            )
 
     # Floor parity check fails after accepting a fast candidate.
     call_counter = {"n": 0}
@@ -934,43 +933,43 @@ def test_disk_backed_stage2_seeds_pair_swap_and_floor_fallback(tmp_path: Path) -
     # Missing file path in _run_ort_outputs returns None cleanly.
     assert _run_ort_outputs(tmp_path / "does_not_exist.onnx", inp, providers=["CPUExecutionProvider"]) is None
 
-    # Base-ref-missing branch with non-finite candidate and min_sqnr_db set.
+    # Base-ref-missing branch raises RuntimeError (fail closed per U2-F-003).
     nr_seq = iter([None, [np.full((1, 4), np.nan, dtype=np.float32)]])
     with patch("markat.resolve.stage2._run_ort_outputs", side_effect=lambda *a, **k: next(nr_seq)):
-        res_nan = resolve_whole_graph(
-            pm,
-            Stage1ScreeningResult(
-                winner_choices={"ga": 1, "gb": 3},
-                rankings={"ga": [1, 0], "gb": [3, 0]},
-                relative_latency_shares={"ga": 0.5, "gb": 0.5},
-            ),
-            _PairSwapOracle(),
-            inp,
-            max_evaluations=2,
-            base_dir=tmp_path,
-            output_path=tmp_path / "nan.onnx",
-            check_output_finite=True,
-        )
-    assert res_nan.winning_choices == {"ga": 0, "gb": 0}
+        with pytest.raises(RuntimeError, match="Baseline model failed to execute"):
+            resolve_whole_graph(
+                pm,
+                Stage1ScreeningResult(
+                    winner_choices={"ga": 1, "gb": 3},
+                    rankings={"ga": [1, 0], "gb": [3, 0]},
+                    relative_latency_shares={"ga": 0.5, "gb": 0.5},
+                ),
+                _PairSwapOracle(),
+                inp,
+                max_evaluations=2,
+                base_dir=tmp_path,
+                output_path=tmp_path / "nan.onnx",
+                check_output_finite=True,
+            )
 
     nr_seq2 = iter([None, [np.ones((1, 4), dtype=np.float32)]])
     with patch("markat.resolve.stage2._run_ort_outputs", side_effect=lambda *a, **k: next(nr_seq2)):
-        res_nr_sqnr = resolve_whole_graph(
-            pm,
-            Stage1ScreeningResult(
-                winner_choices={"ga": 1, "gb": 3},
-                rankings={"ga": [1, 0], "gb": [3, 0]},
-                relative_latency_shares={"ga": 0.5, "gb": 0.5},
-            ),
-            _PairSwapOracle(),
-            inp,
-            max_evaluations=2,
-            base_dir=tmp_path,
-            output_path=tmp_path / "nr_sqnr.onnx",
-            check_output_finite=False,
-            min_sqnr_db=10.0,
-        )
-    assert res_nr_sqnr.winning_choices == {"ga": 0, "gb": 0}
+        with pytest.raises(RuntimeError, match="Baseline model failed to execute"):
+            resolve_whole_graph(
+                pm,
+                Stage1ScreeningResult(
+                    winner_choices={"ga": 1, "gb": 3},
+                    rankings={"ga": [1, 0], "gb": [3, 0]},
+                    relative_latency_shares={"ga": 0.5, "gb": 0.5},
+                ),
+                _PairSwapOracle(),
+                inp,
+                max_evaluations=2,
+                base_dir=tmp_path,
+                output_path=tmp_path / "nr_sqnr.onnx",
+                check_output_finite=False,
+                min_sqnr_db=10.0,
+            )
 
     # Disk-backed resolve_ponnx skip_stage1_with_priors path.
     cache_dir = tmp_path / "warm_cache"

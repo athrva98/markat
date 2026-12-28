@@ -310,6 +310,8 @@ def test_verify_release_registry_proof_rejects_every_violation(tmp_path: Path) -
 
     # 13. speedup < 1.0 rejected when strict=True, permitted when strict=False
     p = _fresh()
+    p["results"][0]["baseline_p50_ms"] = 9.4
+    p["results"][0]["resolved_p50_ms"] = 10.0
     p["results"][0]["speedup"] = 0.94
     with pytest.raises(gate.ReleaseProofValidationError, match="speedup regression"):
         gate.verify_release_registry_proof(p, manifest_path=manifest_path, strict=True)

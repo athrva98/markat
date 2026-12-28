@@ -9,9 +9,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
+import tempfile
 from typing import Any
+import warnings
 
 import numpy as np
 import onnx
@@ -237,6 +240,51 @@ def _tensor_shape_and_dtype(value: Any) -> tuple[tuple[int, ...], str]:
     return tuple(int(d) for d in arr.shape), str(arr.dtype)
 
 
+def _normalize_provider_options(options: Any) -> tuple[tuple[str, str], ...]:
+    if not options:
+        return ()
+    if isinstance(options, Mapping):
+        return tuple(sorted((str(k), str(v)) for k, v in options.items()))
+    if isinstance(options, Sequence) and not isinstance(options, (str, bytes)):
+        pairs: list[tuple[str, str]] = []
+        for item in options:
+            if not isinstance(item, Sequence) or isinstance(item, (str, bytes)) or len(item) != 2:
+                raise ValueError(f"provider_options entries must be 2-tuples, got {item!r}")
+            pairs.append((str(item[0]), str(item[1])))
+        return tuple(sorted(pairs))
+    raise ValueError(
+        f"provider_options must be a mapping or sequence of pairs, got {type(options).__name__}"
+    )
+
+
+def _detect_tpu_device_name() -> str:
+    try:
+        import jax  # type: ignore[import-not-found]
+    except Exception:
+        return "tpu:unavailable"
+    try:
+        devices = jax.devices("tpu")
+    except Exception:
+        return "tpu:unavailable"
+    if not devices:
+        return "tpu:unavailable"
+    dev = devices[0]
+    kind = str(getattr(dev, "device_kind", "") or getattr(dev, "platform", "tpu")).strip()
+    return f"tpu:{kind}" if kind else "tpu:unknown"
+
+
+def _extract_provider_options_from_oracle(oracle: RuntimeOracle) -> tuple[tuple[str, str], ...]:
+    providers = getattr(oracle, "providers", None)
+    if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
+        first = providers[0]
+        if isinstance(first, tuple) and len(first) == 2 and isinstance(first[1], Mapping):
+            return _normalize_provider_options(first[1])
+    opts = getattr(oracle, "provider_options", None)
+    if isinstance(opts, Mapping):
+        return _normalize_provider_options(opts)
+    return ()
+
+
 @dataclass(frozen=True)
 class HardwareFingerprint:
     """Deterministic hardware and execution-provider identity."""
@@ -267,15 +315,17 @@ class HardwareFingerprint:
         """Detect the current host hardware fingerprint for *ep_name*."""
         canonical_ep = canonical_ep_name(ep_name)
         resolved_version = ep_version or str(getattr(ort, "__version__", "unknown"))
-        cpu = platform.processor() or platform.node() or "unknown"
         os_name = platform.system() or "unknown"
         arch = platform.machine() or "unknown"
+        cpu = platform.processor() or arch or "unknown"
         if device_name is None:
             if (
                 canonical_ep in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
                 and torch.cuda.is_available()
             ):
                 resolved_device = torch.cuda.get_device_name(0)
+            elif canonical_ep == "JaxXlaExecutionProvider":
+                resolved_device = _detect_tpu_device_name()
             elif canonical_ep == "CPUExecutionProvider":
                 resolved_device = "cpu"
             else:
@@ -329,6 +379,10 @@ class TimingCacheKey:
     ep_name: str
     ep_version: str
     device_fingerprint: str
+    provider_options: tuple[tuple[str, str], ...] = ()
+    warmup_iters: int = 0
+    timed_iters: int = 0
+    enable_profiling: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.subgraph_hash, str) or not self.subgraph_hash:
@@ -339,8 +393,17 @@ class TimingCacheKey:
             raise ValueError("ep_version must be a non-empty string")
         if not isinstance(self.device_fingerprint, str) or not self.device_fingerprint:
             raise ValueError("device_fingerprint must be a non-empty string")
+        if isinstance(self.warmup_iters, bool) or not isinstance(self.warmup_iters, int) or self.warmup_iters < 0:
+            raise ValueError(f"warmup_iters must be an integer >= 0, got {self.warmup_iters!r}")
+        if isinstance(self.timed_iters, bool) or not isinstance(self.timed_iters, int) or self.timed_iters < 0:
+            raise ValueError(f"timed_iters must be an integer >= 0, got {self.timed_iters!r}")
+        if not isinstance(self.enable_profiling, bool):
+            raise ValueError(f"enable_profiling must be a bool, got {self.enable_profiling!r}")
         object.__setattr__(
             self, "input_shapes", _normalize_input_shapes(self.input_shapes)
+        )
+        object.__setattr__(
+            self, "provider_options", _normalize_provider_options(self.provider_options)
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -354,6 +417,10 @@ class TimingCacheKey:
             "ep_name": self.ep_name,
             "ep_version": self.ep_version,
             "device_fingerprint": self.device_fingerprint,
+            "provider_options": [[k, v] for k, v in self.provider_options],
+            "warmup_iters": self.warmup_iters,
+            "timed_iters": self.timed_iters,
+            "enable_profiling": self.enable_profiling,
         }
 
     @classmethod
@@ -365,6 +432,10 @@ class TimingCacheKey:
             ep_name=str(data["ep_name"]),
             ep_version=str(data["ep_version"]),
             device_fingerprint=str(data["device_fingerprint"]),
+            provider_options=_normalize_provider_options(data.get("provider_options", ())),
+            warmup_iters=int(data.get("warmup_iters", 0)),
+            timed_iters=int(data.get("timed_iters", 0)),
+            enable_profiling=bool(data.get("enable_profiling", False)),
         )
 
     def cache_id(self) -> str:
@@ -501,9 +572,16 @@ class TimingCache:
 
     def _load_disk_entries(self) -> None:
         for path in sorted(self._entries_dir.glob("*.json")):
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            record = _CacheRecord.from_dict(raw)
-            self._index_record(record.key.cache_id(), record)
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                record = _CacheRecord.from_dict(raw)
+                self._index_record(record.key.cache_id(), record)
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                warnings.warn(
+                    f"Skipping corrupt timing cache entry {path}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
     def get(self, key: TimingCacheKey) -> LatencyStats | None:
         """Return cached :class:`LatencyStats` for *key*, or ``None`` on a miss."""
@@ -514,11 +592,19 @@ class TimingCache:
         if self.cache_dir is not None:
             path = self._entry_path(key_id)
             if path.is_file():
-                record = _CacheRecord.from_dict(
-                    json.loads(path.read_text(encoding="utf-8"))
-                )
-                self._index_record(key_id, record)
-                return record.stats
+                try:
+                    record = _CacheRecord.from_dict(
+                        json.loads(path.read_text(encoding="utf-8"))
+                    )
+                    self._index_record(key_id, record)
+                    return record.stats
+                except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                    warnings.warn(
+                        f"Ignoring corrupt timing cache entry {path}: {exc}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    return None
         return None
 
     def has(self, key: TimingCacheKey) -> bool:
@@ -533,7 +619,7 @@ class TimingCache:
         op_signature: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
     ) -> Path | None:
-        """Store *stats* under *key* in memory and on disk (when ``cache_dir`` is set)."""
+        """Store *stats* under *key* in memory and atomically on disk (when ``cache_dir`` is set)."""
         key_id = key.cache_id()
         record = _CacheRecord(
             key=key,
@@ -546,10 +632,25 @@ class TimingCache:
             return None
         self._entries_dir.mkdir(parents=True, exist_ok=True)
         path = self._entry_path(key_id)
-        path.write_text(
-            json.dumps(record.to_dict(), sort_keys=True, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        payload = json.dumps(record.to_dict(), sort_keys=True, indent=2) + "\n"
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self._entries_dir),
+                prefix=f".{key_id}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(payload)
+                tmp_file.flush()
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
         return path
 
     def size(self) -> int:
@@ -578,8 +679,8 @@ class TimingCache:
         """Transfer candidate latency priors from cached runs onto *ponnx_model*.
 
         Matches each choice-group candidate in *ponnx_model* against cached
-        measurements on the same hardware/EP by exact ``subgraph_hash`` first,
-        then by exact ``op_signature``, and finally by op-type Jaccard overlap.
+        measurements on the same hardware/EP strictly by exact
+        ``(subgraph_hash, input_shapes)`` equality.
         """
         if isinstance(fingerprint, HardwareFingerprint):
             dev_fp = fingerprint.fingerprint_id()
@@ -650,66 +751,31 @@ def _predict_candidate_latency(
     by_op_signature: Mapping[tuple[str, ...], Mapping[str, _CacheRecord]] | None = None,
     hw_filter: Any | None = None,
 ) -> float | None:
+    """Match candidate latency strictly by exact ``(subgraph_hash, input_shapes)``."""
+    _ = by_op_signature
     if not records:
         return None
     cand_hash = canonical_model_hash(cand_model)
+    cand_shapes = extract_input_shapes(cand_model, None)
     if by_subgraph_hash is not None:
         hash_bucket = by_subgraph_hash.get(cand_hash)
-        if hash_bucket:
-            exact_hash = [
-                rec.stats.p50_ms
-                for rec in hash_bucket.values()
-                if hw_filter is None or hw_filter(rec)
-            ]
-            if exact_hash:
-                return float(np.median(exact_hash))
-    else:
-        exact_hash = [
-            rec.stats.p50_ms for rec in records if rec.key.subgraph_hash == cand_hash
+        if not hash_bucket:
+            return None
+        exact_matches = [
+            rec.stats.p50_ms
+            for rec in hash_bucket.values()
+            if (hw_filter is None or hw_filter(rec))
+            and (not cand_shapes or rec.key.input_shapes == cand_shapes)
         ]
-        if exact_hash:
-            return float(np.median(exact_hash))
-
-    cand_ops = extract_op_signature(cand_model)
-    if not cand_ops:
-        return None
-
-    if by_op_signature is not None:
-        sig_bucket = by_op_signature.get(cand_ops)
-        if sig_bucket:
-            exact_sig = [
-                rec.stats.p50_ms
-                for rec in sig_bucket.values()
-                if hw_filter is None or hw_filter(rec)
-            ]
-            if exact_sig:
-                return float(np.median(exact_sig))
     else:
-        exact_sig = [
-            rec.stats.p50_ms for rec in records if rec.op_signature == cand_ops
+        exact_matches = [
+            rec.stats.p50_ms
+            for rec in records
+            if rec.key.subgraph_hash == cand_hash
+            and (not cand_shapes or rec.key.input_shapes == cand_shapes)
         ]
-        if exact_sig:
-            return float(np.median(exact_sig))
-
-    cand_set = set(cand_ops)
-    best_score = 0.0
-    best_latencies: list[float] = []
-    for rec in records:
-        if not rec.op_signature:
-            continue
-        rec_set = set(rec.op_signature)
-        union = cand_set | rec_set
-        if not union:
-            continue
-        jaccard = len(cand_set & rec_set) / len(union)
-        if jaccard > best_score:
-            best_score = jaccard
-            best_latencies = [rec.stats.p50_ms]
-        elif jaccard > 0.0 and jaccard == best_score:
-            best_latencies.append(rec.stats.p50_ms)
-
-    if best_score > 0.0 and best_latencies:
-        return float(np.median(best_latencies))
+    if exact_matches:
+        return float(np.median(exact_matches))
     return None
 
 
@@ -758,13 +824,24 @@ class CachedRuntimeOracle:
         serialized_payload: bytes | None = None
         is_path = isinstance(model_path_or_proto, (Path, str))
         has_ext = _has_external_data(model)
+        if has_ext and not is_path:
+            # External-data ModelProto without base_dir cannot have tensor
+            # content hashed reliably; bypass caching rather than collide keys.
+            self.misses += 1
+            return self.oracle.benchmark(
+                model,
+                input_feed,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
+                enable_profiling=enable_profiling,
+            )
         if isinstance(model_path_or_proto, ModelProto):
             from markat.ponnx.materializer import (
                 EXTERNAL_DATA_THRESHOLD_BYTES,
                 estimate_proto_bytes,
             )
 
-            if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES or has_ext:
+            if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
                 subgraph_hash = _stream_model_hash(model)
             else:
                 serialized_payload = model.SerializeToString(deterministic=True)
@@ -777,6 +854,10 @@ class CachedRuntimeOracle:
             ep_name=self.fingerprint.ep_name,
             ep_version=self.fingerprint.ep_version,
             device_fingerprint=self.fingerprint.fingerprint_id(),
+            provider_options=_extract_provider_options_from_oracle(self.oracle),
+            warmup_iters=int(warmup_iters),
+            timed_iters=int(timed_iters),
+            enable_profiling=bool(enable_profiling),
         )
         cached = self.cache.get(key)
         if cached is not None:

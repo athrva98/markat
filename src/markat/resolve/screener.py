@@ -86,6 +86,12 @@ def _to_tensor_proto(name: str, value: Any) -> TensorProto:
         arr = value.detach().cpu().numpy()
         return numpy_helper.from_array(arr, name=name)
     if isinstance(value, np.ndarray):
+        if str(value.dtype) == "bfloat16":
+            arr_c = np.ascontiguousarray(value)
+            raw = arr_c.view(np.uint16).tobytes()
+            return onnx.helper.make_tensor(
+                name, TensorProto.BFLOAT16, list(arr_c.shape), raw, raw=True
+            )
         return numpy_helper.from_array(value, name=name)
     raise TypeError(f"Unsupported weight tensor type: {type(value).__name__}")
 
@@ -268,7 +274,7 @@ def _standard_opset_imports(ponnx_model: ModelProto) -> list[onnx.OperatorSetIdP
         if imp.domain in ("", "ai.onnx"):
             has_default_domain = True
     if not has_default_domain:
-        opsets.insert(0, helper.make_opsetid("", 17))
+        opsets.insert(0, helper.make_opsetid("", 19))
     return opsets
 
 
@@ -756,7 +762,11 @@ def screen_choice_groups(
             num_rounds = 0
             while active:
                 num_rounds += 1
-                for cand_idx in active:
+                eval_order = list(active)
+                if len(eval_order) > 1:
+                    round_rng = np.random.default_rng(seed + num_rounds * 1009)
+                    round_rng.shuffle(eval_order)
+                for cand_idx in eval_order:
                     stats_map[cand_idx] = oracle.benchmark(
                         oracle_targets[cand_idx],
                         feeds[cand_idx],

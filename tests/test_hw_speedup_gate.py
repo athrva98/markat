@@ -72,6 +72,7 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
     json_out = tmp_path / "proof.json"
     md_out = tmp_path / "proof.md"
 
+    # Mock oracle emits valid proof payload and Markdown report, but --strict MUST reject mock proofs (U2-F-011).
     rc = gate.main(
         [
             "--dispatch",
@@ -102,7 +103,6 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
             str(json_out),
             "--md-out",
             str(md_out),
-            "--strict",
         ]
     )
     assert rc == 0
@@ -111,6 +111,7 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
 
     payload = json.loads(json_out.read_text(encoding="utf-8"))
     assert payload["schema"] == gate.PROOF_SCHEMA
+    assert payload["oracle_mode"] == "mock"
     assert payload["summary"]["total_runs"] == 4
     assert payload["summary"]["regressions_vs_baseline"] == 0
     assert payload["summary"]["zero_regression_passed"] is True
@@ -134,16 +135,30 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
     assert "av_trajectory" in md_text
     assert "tpu_xla" in md_text
 
-    verify_rc = gate.main(
-        [
-            "--verify-proof",
-            str(json_out),
-            "--expected-sha",
-            payload["git_sha"],
-            "--strict",
-        ]
+    # Non-strict verify succeeds; --strict rejects oracle_mode='mock'.
+    assert (
+        gate.main(
+            [
+                "--verify-proof",
+                str(json_out),
+                "--expected-sha",
+                payload["git_sha"],
+            ]
+        )
+        == 0
     )
-    assert verify_rc == 0
+    assert (
+        gate.main(
+            [
+                "--verify-proof",
+                str(json_out),
+                "--expected-sha",
+                payload["git_sha"],
+                "--strict",
+            ]
+        )
+        == 1
+    )
 
 
 def test_zero_regression_strict_pass_and_fail(tmp_path: Path) -> None:

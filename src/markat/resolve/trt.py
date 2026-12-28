@@ -34,8 +34,14 @@ _TRT_UNSUPPORTED_OR_FALLBACK_OPS: frozenset[str] = frozenset(
     {
         "DynamicQuantizeLinear",
         "MatMulInteger",
+        "ConvInteger",
         "QLinearConv",
         "QLinearMatMul",
+        "QLinearAdd",
+        "QLinearSigmoid",
+        "QLinearGlobalAveragePool",
+        "Scan",
+        "Loop",
     }
 )
 
@@ -94,6 +100,10 @@ def build_trt_provider_options(
     return options
 
 
+def _has_trt_unsupported_op(model: ModelProto) -> bool:
+    return any(node.op_type in _TRT_UNSUPPORTED_OR_FALLBACK_OPS for node in model.graph.node)
+
+
 def score_trt_candidate(
     model: ModelProto,
     *,
@@ -103,7 +113,14 @@ def score_trt_candidate(
     epilogue_rebate: float = 2.0,
     unsupported_op_penalty: float = 100.0,
 ) -> float:
-    """Return a deterministic lower-is-better structural surrogate score for TRT Myelin."""
+    """Return a deterministic lower-is-better structural surrogate score for TRT Myelin.
+
+    Purely structural (node/reformat/cast/fallback counts) so latency units (ms)
+    are never added to dimensionless node counts. ``prior_latency_ms`` is kept
+    for signature compatibility and used lexicographically inside
+    :func:`prune_trt_candidates`.
+    """
+    _ = prior_latency_ms
     nodes = list(model.graph.node)
     producer_by_tensor: dict[str, str] = {}
     consumer_count: dict[str, int] = {}
@@ -134,9 +151,22 @@ def score_trt_candidate(
                 ):
                     score -= epilogue_rebate
 
-    if prior_latency_ms is not None and prior_latency_ms > 0.0 and prior_latency_ms != float("inf"):
-        score += float(prior_latency_ms)
     return score
+
+
+def _candidate_precision_tag(model: ModelProto, meta: Mapping[str, Any] | None = None) -> str:
+    if meta is not None:
+        raw = meta.get("precision")
+        if isinstance(raw, str) and raw:
+            return raw
+    ops = {n.op_type for n in model.graph.node}
+    if "QuantizeLinear" in ops or "DequantizeLinear" in ops:
+        return "int8_static_qdq"
+    if "DynamicQuantizeLinear" in ops or "MatMulInteger" in ops:
+        return "int8_dynamic"
+    if "Cast" in ops:
+        return "reduced_fp"
+    return "fp32"
 
 
 def prune_trt_candidates(
@@ -144,12 +174,16 @@ def prune_trt_candidates(
     *,
     max_candidates_per_group: int | None = DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
     warm_start_priors: Any | None = None,
+    candidate_meta_by_group: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[dict[str, list[int]], dict[str, dict[int, float]]]:
     """Rank and prune choice-group candidates using TRT structural cost before engine builds.
 
-    Always retains baseline candidate ``0`` in every group so the monotonicity
-    floor and parity reference remain intact. Returns ``(allowed_indices, scores)``
-    where indices refer to the original ``.ponnx`` candidate positions.
+    Ranks lexicographically by ``(has_unsupported_op, has_no_prior, prior_ms, structural_score, idx)``
+    so milliseconds are never mixed with node counts. Always retains baseline
+    candidate ``0`` in every group so the monotonicity floor and parity
+    reference remain intact. When pruning, preserves distinct legal precision
+    families first so default ``max_candidates_per_group`` does not blindly
+    drop all alternate precisions.
     """
     if max_candidates_per_group is not None and (
         isinstance(max_candidates_per_group, bool)
@@ -176,17 +210,29 @@ def prune_trt_candidates(
             continue
 
         group_priors = prior_lats_all.get(group_id, {})
+        group_meta = (
+            candidate_meta_by_group.get(group_id, ())
+            if candidate_meta_by_group is not None
+            else ()
+        )
         group_scores: dict[int, float] = {}
+        rank_keys: dict[int, tuple[int, int, float, float, int]] = {}
         for idx, cand_model in enumerate(cand_models):
             raw_prior = group_priors.get(idx)
-            prior_val = float(raw_prior) if raw_prior is not None else None
-            group_scores[idx] = score_trt_candidate(
-                cand_model,
-                prior_latency_ms=prior_val,
+            prior_val = float(raw_prior) if raw_prior is not None else float("inf")
+            has_valid_prior = prior_val > 0.0 and prior_val != float("inf")
+            s_score = score_trt_candidate(cand_model)
+            group_scores[idx] = s_score
+            rank_keys[idx] = (
+                1 if _has_trt_unsupported_op(cand_model) else 0,
+                0 if has_valid_prior else 1,
+                prior_val if has_valid_prior else 0.0,
+                s_score,
+                idx,
             )
         scores_by_group[group_id] = group_scores
 
-        ranked = sorted(range(num_cands), key=lambda idx: (group_scores[idx], idx))
+        ranked = sorted(range(num_cands), key=lambda idx: rank_keys[idx])
         if max_candidates_per_group is None or num_cands <= max_candidates_per_group:
             allowed_indices[group_id] = ranked
             continue
@@ -196,12 +242,29 @@ def prune_trt_candidates(
             continue
 
         kept: list[int] = [0]
+        if group_meta:
+            seen_precs: set[str] = {
+                _candidate_precision_tag(
+                    cand_models[0], group_meta[0] if len(group_meta) > 0 else None
+                )
+            }
+            # First pass: keep the best candidate from each explicitly tagged precision family.
+            for idx in ranked:
+                if len(kept) >= max_candidates_per_group:
+                    break
+                if idx == 0:
+                    continue
+                raw_prec = group_meta[idx].get("precision") if idx < len(group_meta) else None
+                if isinstance(raw_prec, str) and raw_prec and raw_prec not in seen_precs:
+                    kept.append(idx)
+                    seen_precs.add(raw_prec)
+        # Second pass: fill remaining slots by rank order.
         for idx in ranked:
-            if idx == 0:
-                continue
-            kept.append(idx)
             if len(kept) >= max_candidates_per_group:
                 break
+            if idx == 0 or idx in kept:
+                continue
+            kept.append(idx)
         allowed_indices[group_id] = kept
 
     return allowed_indices, scores_by_group
@@ -245,12 +308,14 @@ def extract_trt_boundary_seeds(
 ) -> list[dict[str, int]]:
     """Build TRT-aware fusion boundary seeds for Stage-2 whole-graph resolution.
 
-    Emits up to two deduplicated seeds:
+    Emits up to three deduplicated seeds:
     1. Lowest-cost structural Myelin seed per group (fewest ``Cast`` / reformat
        boundaries and maximum epilogue fusion rebate, no CPU-fallback ops).
     2. Uniform FP16 seed when candidate metadata advertises ``"precision": "fp16"``.
+    3. Uniform INT8 static QDQ seed when candidate metadata advertises
+       ``"precision": "int8_static_qdq"``.
     """
-    if len(candidates_by_group) < 2:
+    if not candidates_by_group:
         return []
 
     seeds: list[dict[str, int]] = []
@@ -286,21 +351,22 @@ def extract_trt_boundary_seeds(
         min_boundary_seed[gid] = best_idx
     _add_seed(min_boundary_seed)
 
-    # 2. Uniform FP16 seed when metadata declares FP16 candidates.
-    fp16_indices = _extract_precision_indices(ponnx_model, "fp16")
-    if fp16_indices:
-        uniform_fp16_seed: dict[str, int] = {}
-        for gid in ordered_groups:
-            candidate_idx = fp16_indices.get(gid, 0)
-            allowed = (
-                set(int(i) for i in allowed_candidates_by_group[gid])
-                if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group
-                else None
-            )
-            if allowed is not None and candidate_idx not in allowed:
-                uniform_fp16_seed[gid] = 0
-            else:
-                uniform_fp16_seed[gid] = candidate_idx
-        _add_seed(uniform_fp16_seed)
+    # 2. Uniform FP16 and INT8 static QDQ seeds when metadata declares them.
+    for target_prec in ("fp16", "int8_static_qdq"):
+        prec_indices = _extract_precision_indices(ponnx_model, target_prec)
+        if prec_indices:
+            uniform_seed: dict[str, int] = {}
+            for gid in ordered_groups:
+                candidate_idx = prec_indices.get(gid, 0)
+                allowed = (
+                    set(int(i) for i in allowed_candidates_by_group[gid])
+                    if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group
+                    else None
+                )
+                if allowed is not None and candidate_idx not in allowed:
+                    uniform_seed[gid] = 0
+                else:
+                    uniform_seed[gid] = candidate_idx
+            _add_seed(uniform_seed)
 
     return seeds

@@ -512,9 +512,16 @@ def test_regimes_external_data_partial_inputs_and_if_guard(
 
     class _FakeStage2:
         winning_model = if_model
+        winning_choices = {"grp_dyn": 0}
+        winning_site_overrides: dict[str, int] = {}
+        winning_stats = compute_latency_stats([1.0])
+        evaluations_used = 1
+        fell_back_to_baseline = False
+        rejected_for_parity = 0
+        bisect_probes_used = 0
 
     monkeypatch.setattr(
-        "markat.resolve.regimes.resolve_whole_graph",
+        "markat.resolve.pipeline.resolve_whole_graph",
         lambda *args, **kwargs: _FakeStage2(),
     )
     with pytest.raises(RuntimeError, match="unexpectedly contains ONNX If ops"):

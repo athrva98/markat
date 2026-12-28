@@ -649,21 +649,20 @@ def test_single_portable_ponnx_exports_all_dialects_and_resolves_per_backend(
     assert res_disk.lockfile.metadata["target_profile_name"] == "mlas_cpu"
     assert res_disk.lockfile.metadata["legality_candidates_filtered"] > 0
 
-    # 6. Unknown backend with target_profile=None skips profile filtering gracefully.
+    # 6. Unknown backend with target_profile=None fails closed (U2-F-012).
     custom_oracle = _StubOracle()
-    res_custom = resolve_ponnx(
-        ponnx_path,
-        backend="CustomMockEP",
-        oracle=custom_oracle,
-        cache=TimingCache(),
-        input_feed=feed,
-        budget=4,
-        initial_iters=1,
-        max_iters=2,
-        warmup_iters=0,
-    )
-    assert res_custom.lockfile.metadata["target_profile_name"] is None
-    assert res_custom.lockfile.metadata["legality_candidates_filtered"] == 0
+    with pytest.raises(ValueError, match="Unknown backend or execution provider"):
+        resolve_ponnx(
+            ponnx_path,
+            backend="CustomMockEP",
+            oracle=custom_oracle,
+            cache=TimingCache(),
+            input_feed=feed,
+            budget=4,
+            initial_iters=1,
+            max_iters=2,
+            warmup_iters=0,
+        )
 
     # 7. Explicit target_profile overrides backend alias cleanly.
     override_oracle = _StubOracle()

@@ -20,7 +20,6 @@ from markat.ponnx.external_data import write_torch_weights_external
 from markat.resolve.screener import Stage1ScreeningResult
 from markat.resolve.stage2 import (
     _canonical_site_overrides,
-    _find_parity_safe_fast_seed,
     _find_parity_safe_fast_seed_with_site_overrides,
     _run_ort_outputs,
     resolve_whole_graph,
@@ -235,15 +234,17 @@ def test_per_site_drilldown_isolates_single_outlier_in_shared_group() -> None:
         relative_latency_shares={"cg_repeated": 1.0},
     )
 
-    # Confirm group-level bisection alone cannot split a single shared group.
-    grp_only, grp_probes = _find_parity_safe_fast_seed(
+    # Confirm group-level bisection alone (without site list) cannot split a single shared group.
+    grp_only, grp_ov, grp_probes = _find_parity_safe_fast_seed_with_site_overrides(
         {"cg_repeated": 1},
         {"cg_repeated": 0},
         ["cg_repeated"],
-        lambda _: False,
+        {},
+        lambda _c, _o: False,
         max_probes=24,
     )
     assert grp_only is None
+    assert grp_ov == {}
     assert grp_probes == 0
 
     res = resolve_whole_graph(

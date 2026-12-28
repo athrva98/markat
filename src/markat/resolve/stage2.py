@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -17,8 +18,16 @@ import numpy as np
 import onnx
 from onnx import GraphProto, ModelProto
 
-from markat.benchmark.oracle import LatencyStats, RuntimeOracle, compare_latencies
-from markat.benchmark.profiler_attribution import rank_groups_with_optional_profile
+from markat.benchmark.oracle import (
+    LatencyStats,
+    RuntimeOracle,
+    compare_latencies,
+    compute_latency_stats,
+)
+from markat.benchmark.profiler_attribution import (
+    CostVec,
+    rank_groups_with_optional_profile,
+)
 from markat.ponnx.external_data import (
     DiskBackedWorkspace,
     ExternalWeightStore,
@@ -75,18 +84,179 @@ def _provider_name(entry: Any) -> str:
     return str(entry)
 
 
+def _call_oracle_benchmark(
+    oracle: RuntimeOracle,
+    target: Any,
+    input_feed: Any,
+    *,
+    warmup_iters: int | None = None,
+    timed_iters: int | None = None,
+    enable_profiling: bool = False,
+) -> LatencyStats:
+    kwargs: dict[str, Any] = {"enable_profiling": enable_profiling}
+    if warmup_iters is not None:
+        kwargs["warmup_iters"] = warmup_iters
+    if timed_iters is not None:
+        kwargs["timed_iters"] = timed_iters
+    return oracle.benchmark(target, input_feed, **kwargs)
+
+
+def _resolve_oracle_providers(oracle: Any) -> Sequence[Any] | None:
+    """Resolve target providers via ``_unwrap_inner_oracle``; fail closed if ambiguous."""
+    inner = _unwrap_inner_oracle(oracle)
+    providers = getattr(inner, "providers", None)
+    if providers is None:
+        providers = getattr(oracle, "providers", None)
+    if providers is not None:
+        return providers
+    if callable(getattr(inner, "run_outputs", None)):
+        return None
+    for obj in (inner, oracle):
+        ep_attr = getattr(obj, "ep_name", None)
+        if isinstance(ep_attr, str) and ep_attr.strip() and ep_attr.strip() != "CPUExecutionProvider":
+            raise RuntimeError(
+                f"Oracle {type(obj).__name__} targets non-CPU EP {ep_attr!r} but lacks both "
+                "'run_outputs' and 'providers'; refusing to fall back to CPUExecutionProvider."
+            )
+        backend_attr = getattr(obj, "backend", None)
+        if isinstance(backend_attr, str) and backend_attr.strip().lower() not in (
+            "",
+            "cpu",
+            "cpu_mlas",
+            "mlas",
+            "cpuexecutionprovider",
+        ):
+            raise RuntimeError(
+                f"Oracle {type(obj).__name__} targets non-CPU backend {backend_attr!r} but lacks "
+                "both 'run_outputs' and 'providers'; refusing to fall back to CPUExecutionProvider."
+            )
+    return ["CPUExecutionProvider"]
+
+
+def _build_group_cost_vecs(
+    group_ids: Sequence[str],
+    stage1_result: Stage1ScreeningResult,
+    graph: GraphProto,
+) -> dict[str, dict[str, Any]]:
+    """Build real 5-axis ``CostVec`` features per choice group for gray-box attribution."""
+    node_counts: dict[str, int] = {gid: 0 for gid in group_ids}
+    cast_counts: dict[str, int] = {gid: 0 for gid in group_ids}
+    init_bytes: dict[str, int] = {gid: 0 for gid in group_ids}
+    for node in graph.node:
+        if node.op_type != CHOICE_SITE_OP or node.domain != PONNX_DOMAIN:
+            continue
+        gid = next(
+            (a.s.decode("utf-8") for a in node.attribute if a.name == "choice_group_id"),
+            "",
+        )
+        if gid not in node_counts:
+            continue
+        cands_attr = next((a for a in node.attribute if a.name == "candidates"), None)
+        if cands_attr is None or not cands_attr.graphs:
+            continue
+        sel = int(stage1_result.winner_choices.get(gid, 0))
+        sel = max(0, min(sel, len(cands_attr.graphs) - 1))
+        g = cands_attr.graphs[sel]
+        node_counts[gid] += len(g.node)
+        cast_counts[gid] += sum(1 for n in g.node if n.op_type == "Cast")
+        for init in g.initializer:
+            init_bytes[gid] += len(init.raw_data) if init.raw_data else int(init.ByteSize())
+
+    group_stats: dict[str, dict[str, Any]] = {}
+    for gid in group_ids:
+        lat_share = float(stage1_result.relative_latency_shares.get(gid, 0.0))
+        cand_stats_map = stage1_result.candidate_stats.get(gid, {})
+        win_idx = int(stage1_result.winner_choices.get(gid, 0))
+        lat_ms = (
+            float(cand_stats_map[win_idx].p50_ms)
+            if win_idx in cand_stats_map
+            else lat_share
+        )
+        vec = CostVec(
+            compute=float(node_counts[gid]),
+            memory_bytes=float(init_bytes[gid]),
+            latency_ms=lat_ms,
+            launch_overhead=float(node_counts[gid]),
+            fusion_penalty=float(cast_counts[gid]),
+        )
+        group_stats[gid] = {"latency_ms": lat_share, "cost_vec": vec}
+    return group_stats
+
+
+def _paired_interleaved_accept(
+    oracle: RuntimeOracle,
+    base_target: Any,
+    cand_target: Any,
+    input_feed: Any,
+    *,
+    pairs: int = 3,
+    warmup_iters: int | None = None,
+    timed_iters: int | None = None,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> tuple[bool, LatencyStats, LatencyStats]:
+    """Run interleaved ``(base, cand)`` / ``(cand, base)`` pairs to defeat drift.
+
+    Returns ``(accepted, base_stats, cand_stats)``. Accepts strictly only when
+    the paired median difference ``(cand - base) < 0``, aggregate ``p50`` is
+    lower, and Welch's t-test confirms significance at *alpha*.
+    """
+    base_samples: list[float] = []
+    cand_samples: list[float] = []
+    pair_diffs: list[float] = []
+    pair_timed: int | None = max(1, int(timed_iters)) if timed_iters is not None else None
+
+    for idx in range(max(1, pairs)):
+        if idx % 2 == 0:
+            b_s = _call_oracle_benchmark(
+                oracle, base_target, input_feed,
+                warmup_iters=warmup_iters, timed_iters=pair_timed, enable_profiling=False,
+            )
+            c_s = _call_oracle_benchmark(
+                oracle, cand_target, input_feed,
+                warmup_iters=warmup_iters, timed_iters=pair_timed, enable_profiling=False,
+            )
+        else:
+            c_s = _call_oracle_benchmark(
+                oracle, cand_target, input_feed,
+                warmup_iters=warmup_iters, timed_iters=pair_timed, enable_profiling=False,
+            )
+            b_s = _call_oracle_benchmark(
+                oracle, base_target, input_feed,
+                warmup_iters=warmup_iters, timed_iters=pair_timed, enable_profiling=False,
+            )
+        pair_diffs.append(float(c_s.p50_ms - b_s.p50_ms))
+        base_samples.extend(b_s.samples_ms if b_s.samples_ms else (float(b_s.p50_ms),))
+        cand_samples.extend(c_s.samples_ms if c_s.samples_ms else (float(c_s.p50_ms),))
+
+    base_stats = compute_latency_stats(base_samples, alpha=alpha, seed=seed)
+    cand_stats = compute_latency_stats(cand_samples, alpha=alpha, seed=seed)
+    median_diff = float(np.median(pair_diffs))
+    accepted = (
+        median_diff < 0.0
+        and cand_stats.p50_ms < base_stats.p50_ms
+        and bool(compare_latencies(base_stats, cand_stats, alpha=alpha, seed=seed).is_faster)
+    )
+    return accepted, base_stats, cand_stats
+
+
 def _run_ort_outputs(
     model: ModelProto | Path | str,
     input_feed: Any,
     providers: Sequence[Any] | None = None,
     *,
     external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
+    is_baseline: bool = False,
 ) -> list[np.ndarray] | None:
     """Execute *model* once on the EXACT target ORT EP and return outputs, or ``None``.
 
     Never falls back to ``CPUExecutionProvider`` for a non-CPU target EP.
+    Raises ``RuntimeError`` for EP/session initialization failures on non-CPU EPs
+    so infrastructure faults are never disguised as candidate parity rejections.
     """
     if not isinstance(input_feed, Mapping) or not input_feed:
+        if is_baseline:
+            raise RuntimeError("Baseline parity execution requires a non-empty mapping input_feed.")
         return None
     eps = (
         list(providers)
@@ -101,25 +271,48 @@ def _run_ort_outputs(
         _maybe_add_openvino_win_libs([primary_ep])
     try:
         import onnxruntime as ort
-    except Exception:
+    except Exception as exc:
+        if primary_ep != "CPUExecutionProvider" or is_baseline:
+            raise RuntimeError(f"onnxruntime unavailable for parity check on {primary_ep!r}: {exc}") from exc
         return None
 
     def _exec_session(source: str | bytes) -> list[np.ndarray] | None:
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         try:
-            so = ort.SessionOptions()
-            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             sess = ort.InferenceSession(source, sess_options=so, providers=strict_eps)
-            if primary_ep not in sess.get_providers():
-                return None
-            feed = {
-                vi.name: np.asarray(input_feed[vi.name])
-                for vi in sess.get_inputs()
-                if vi.name in input_feed
-            }
-            if len(feed) != len(sess.get_inputs()):
-                return None
+        except Exception as exc:
+            if primary_ep != "CPUExecutionProvider" or is_baseline:
+                raise RuntimeError(
+                    f"Failed to create InferenceSession on EP {primary_ep!r}: {exc}"
+                ) from exc
+            return None
+        active = list(sess.get_providers())
+        if primary_ep not in active:
+            if primary_ep != "CPUExecutionProvider" or is_baseline:
+                raise RuntimeError(
+                    f"Requested target EP {primary_ep!r} is not active (active: {active})"
+                )
+            return None
+        feed = {
+            vi.name: np.asarray(input_feed[vi.name])
+            for vi in sess.get_inputs()
+            if vi.name in input_feed
+        }
+        if len(feed) != len(sess.get_inputs()):
+            if is_baseline:
+                raise RuntimeError(
+                    f"Baseline parity input mismatch: got {sorted(feed)}, "
+                    f"expected {[vi.name for vi in sess.get_inputs()]}"
+                )
+            return None
+        try:
             return [np.asarray(out) for out in sess.run(None, feed)]
-        except Exception:
+        except Exception as exc:
+            if is_baseline:
+                raise RuntimeError(
+                    f"Baseline model failed to execute on EP {primary_ep!r}: {exc}"
+                ) from exc
             return None
 
     if isinstance(model, (Path, str)):
@@ -131,23 +324,17 @@ def _run_ort_outputs(
             tmp_onnx = Path(tmpdir) / "model.onnx"
             clone = ModelProto()
             clone.CopyFrom(model)
-            try:
-                onnx.save_model(
-                    clone,
-                    str(tmp_onnx),
-                    save_as_external_data=True,
-                    all_tensors_to_one_file=True,
-                    location="model.onnx.data",
-                    size_threshold=1024,
-                )
-            except Exception:
-                return None
+            onnx.save_model(
+                clone,
+                str(tmp_onnx),
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location="model.onnx.data",
+                size_threshold=1024,
+            )
             return _exec_session(str(tmp_onnx))
 
-    try:
-        model_bytes = model.SerializeToString()
-    except Exception:
-        return None
+    model_bytes = model.SerializeToString()
     return _exec_session(model_bytes)
 
 
@@ -158,6 +345,7 @@ def _run_parity_outputs(
     *,
     external_data_threshold_bytes: int | None = None,
     oracle: Any | None = None,
+    is_baseline: bool = False,
 ) -> list[np.ndarray] | None:
     """Dispatch parity execution to native ``oracle.run_outputs`` when available, else strict ORT."""
     inner = _unwrap_inner_oracle(oracle) if oracle is not None else None
@@ -165,7 +353,9 @@ def _run_parity_outputs(
     if callable(run_outputs_fn):
         try:
             outputs = run_outputs_fn(model, input_feed)
-        except Exception:
+        except Exception as exc:
+            if is_baseline:
+                raise RuntimeError(f"Baseline model failed in oracle.run_outputs: {exc}") from exc
             return None
         return [np.asarray(out) for out in outputs]
     if external_data_threshold_bytes is not None:
@@ -174,8 +364,9 @@ def _run_parity_outputs(
             input_feed,
             providers=providers,
             external_data_threshold_bytes=external_data_threshold_bytes,
+            is_baseline=is_baseline,
         )
-    return _run_ort_outputs(model, input_feed, providers=providers)
+    return _run_ort_outputs(model, input_feed, providers=providers, is_baseline=is_baseline)
 
 
 def _outputs_pass_parity_gate(
@@ -186,34 +377,42 @@ def _outputs_pass_parity_gate(
     min_sqnr_db: float | None = None,
     min_cosine: float | None = None,
 ) -> bool:
-    """Return ``True`` iff *cand_outputs* satisfy finiteness and optional parity floors."""
+    """Return ``True`` iff *cand_outputs* satisfy finiteness, dtype/exact checks, and floors."""
     if len(ref_outputs) != len(cand_outputs):
         return False
     for ref_arr, cand_arr in zip(ref_outputs, cand_outputs):
-        if check_finite and np.issubdtype(cand_arr.dtype, np.floating):
-            if not bool(np.isfinite(cand_arr).all()):
+        ref_is_float = bool(np.issubdtype(ref_arr.dtype, np.floating))
+        cand_is_float = bool(np.issubdtype(cand_arr.dtype, np.floating))
+        if ref_is_float != cand_is_float:
+            return False
+        if not ref_is_float:
+            if ref_arr.dtype != cand_arr.dtype or ref_arr.shape != cand_arr.shape:
+                return False
+            if not bool(np.array_equal(ref_arr, cand_arr)):
+                return False
+            continue
+        if check_finite:
+            if not bool(np.isfinite(ref_arr).all()) or not bool(np.isfinite(cand_arr).all()):
                 return False
         if min_sqnr_db is None and min_cosine is None:
-            continue
-        if not np.issubdtype(ref_arr.dtype, np.floating) or not np.issubdtype(
-            cand_arr.dtype, np.floating
-        ):
             continue
         r = ref_arr.astype(np.float64, copy=False).reshape(-1)
         g = cand_arr.astype(np.float64, copy=False).reshape(-1)
         if r.size != g.size:
             return False
+        if not bool(np.isfinite(r).all()) or not bool(np.isfinite(g).all()):
+            return False
         ref_norm = float(np.linalg.norm(r))
         diff_norm = float(np.linalg.norm(r - g))
         if min_sqnr_db is not None and diff_norm > 0.0:
             sqnr = 0.0 if ref_norm == 0.0 else float(20.0 * np.log10(ref_norm / diff_norm))
-            if sqnr < min_sqnr_db:
+            if not math.isfinite(sqnr) or sqnr < min_sqnr_db:
                 return False
         if min_cosine is not None:
             cand_norm = float(np.linalg.norm(g))
             if ref_norm > 0.0 and cand_norm > 0.0:
                 cosine = float(np.dot(r, g) / (ref_norm * cand_norm))
-                if cosine < min_cosine:
+                if not math.isfinite(cosine) or cosine < min_cosine:
                     return False
             elif diff_norm > 0.0:
                 return False
@@ -541,95 +740,6 @@ def _normalize_extra_seeds(
     return normalized
 
 
-def _find_parity_safe_fast_seed(
-    seed: Mapping[str, int],
-    c_base: Mapping[str, int],
-    group_ids: Sequence[str],
-    probe_parity: Callable[[dict[str, int]], bool],
-    *,
-    max_probes: int,
-    probe_cache: dict[tuple[tuple[str, int], ...], bool] | None = None,
-) -> tuple[dict[str, int] | None, int]:
-    """Isolate parity-breaking outlier groups in *seed* via binary-split bisection.
-
-    Precondition: *c_base* passes parity while *seed* fails parity. Reverts only
-    outlier groups to *c_base* and keeps non-outlier groups at *seed*. Uses at
-    most *max_probes* calls to *probe_parity* (never consuming latency budget).
-    Returns ``(parity_safe_candidate_or_none, probes_used)``.
-    """
-    if max_probes <= 0:
-        return None, 0
-    active_groups = [
-        gid for gid in group_ids if int(seed.get(gid, 0)) != int(c_base[gid])
-    ]
-    if len(active_groups) <= 1:
-        return None, 0
-
-    cache: dict[tuple[tuple[str, int], ...], bool] = (
-        probe_cache if probe_cache is not None else {}
-    )
-    base_key = tuple((gid, int(c_base[gid])) for gid in group_ids)
-    seed_key = tuple((gid, int(seed.get(gid, 0))) for gid in group_ids)
-    cache[base_key] = True
-    cache[seed_key] = False
-
-    probes_used = 0
-    budget_hit = False
-    safe: set[str] = set()
-
-    def _probe(subset: set[str]) -> bool | None:
-        nonlocal probes_used, budget_hit
-        cand = {
-            gid: (int(seed[gid]) if gid in subset else int(c_base[gid]))
-            for gid in group_ids
-        }
-        key = tuple((gid, cand[gid]) for gid in group_ids)
-        if key in cache:
-            return cache[key]
-        if probes_used >= max_probes:
-            budget_hit = True
-            return None
-        probes_used += 1
-        ok = bool(probe_parity(cand))
-        cache[key] = ok
-        return ok
-
-    def _isolate(suspects: list[str], known_fails: bool) -> None:
-        nonlocal budget_hit
-        if budget_hit or not suspects:
-            return
-        if not known_fails:
-            ok = _probe(safe | set(suspects))
-            if ok is None:
-                return
-            if ok:
-                safe.update(suspects)
-                return
-        if len(suspects) == 1:
-            return
-        mid = len(suspects) // 2
-        left = suspects[:mid]
-        right = suspects[mid:]
-        ok_left = _probe(safe | set(left))
-        if ok_left is None:
-            return
-        if ok_left:
-            safe.update(left)
-            _isolate(right, known_fails=True)
-        else:
-            _isolate(left, known_fails=True)
-            _isolate(right, known_fails=False)
-
-    _isolate(active_groups, known_fails=True)
-    if not safe:
-        return None, probes_used
-    candidate = {
-        gid: (int(seed[gid]) if gid in safe else int(c_base[gid]))
-        for gid in group_ids
-    }
-    return candidate, probes_used
-
-
 def _find_parity_safe_fast_seed_with_site_overrides(
     seed: Mapping[str, int],
     c_base: Mapping[str, int],
@@ -849,6 +959,8 @@ def _resolve_whole_graph_disk_backed(
     weight_store: ExternalWeightStore,
     output_path: Path | None,
     external_data_threshold_bytes: int,
+    warmup_iters: int | None = None,
+    timed_iters: int | None = None,
 ) -> Stage2ResolutionResult:
     """Low-RAM Stage-2 resolution backed by zero-copy external-data sidecars."""
     working_ponnx = ponnx_model
@@ -947,7 +1059,10 @@ def _resolve_whole_graph_disk_backed(
         base_path = _materialize_to_path({}, "s2_base")
         try:
             _check_model_safe(base_path, external_data_threshold_bytes=external_data_threshold_bytes)
-            baseline_stats = oracle.benchmark(base_path, input_feed, enable_profiling=True)
+            baseline_stats = _call_oracle_benchmark(
+                oracle, base_path, input_feed,
+                warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=True,
+            )
         finally:
             workspace.remove_file(base_path)
         return _finalize(
@@ -982,13 +1097,7 @@ def _resolve_whole_graph_disk_backed(
         bool,
     ] = {}
     parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
-    oracle_providers = getattr(oracle, "providers", None)
-    if oracle_providers is None:
-        inner_oracle = getattr(oracle, "oracle", None)
-        if inner_oracle is None:
-            inner_oracle = getattr(oracle, "_oracle", None)
-        if inner_oracle is not None:
-            oracle_providers = getattr(inner_oracle, "providers", None)
+    oracle_providers = _resolve_oracle_providers(oracle) if parity_enabled else None
     base_ref_outputs: list[np.ndarray] | None = None
     baseline_prec_indices = _extract_baseline_prec_indices(working_ponnx.graph)
     allowed_sets = _normalize_allowed_candidates(
@@ -1002,6 +1111,10 @@ def _resolve_whole_graph_disk_backed(
     ) -> bool:
         if not parity_enabled or (choices == c_base and not site_overrides):
             return True
+        if base_ref_outputs is None:
+            raise RuntimeError(
+                "Baseline reference outputs are unavailable for parity gating."
+            )
         cand_outputs = _run_parity_outputs(
             cand_path,
             input_feed,
@@ -1011,16 +1124,6 @@ def _resolve_whole_graph_disk_backed(
         )
         if cand_outputs is None:
             return False
-        if base_ref_outputs is None:
-            if check_output_finite:
-                for cand_arr in cand_outputs:
-                    if np.issubdtype(cand_arr.dtype, np.floating) and not bool(
-                        np.isfinite(cand_arr).all()
-                    ):
-                        return False
-            if min_sqnr_db is not None or min_cosine is not None:
-                return False
-            return True
         return _outputs_pass_parity_gate(
             base_ref_outputs,
             cand_outputs,
@@ -1060,7 +1163,10 @@ def _resolve_whole_graph_disk_backed(
         if evaluations_used >= max_evaluations:
             return None
         cand_path = _materialize_to_path(choices, label, clean_overrides)
-        stats = oracle.benchmark(cand_path, input_feed, enable_profiling=False)
+        stats = _call_oracle_benchmark(
+            oracle, cand_path, input_feed,
+            warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=False,
+        )
         evaluations_used += 1
         eval_cache[key] = stats
         return cand_path, stats
@@ -1133,7 +1239,12 @@ def _resolve_whole_graph_disk_backed(
                 providers=oracle_providers,
                 external_data_threshold_bytes=external_data_threshold_bytes,
                 oracle=oracle,
+                is_baseline=True,
             )
+            if base_ref_outputs is None:
+                raise RuntimeError(
+                    "Baseline model failed to execute on the target EP for parity reference."
+                )
     finally:
         workspace.remove_file(base_path)
 
@@ -1221,10 +1332,7 @@ def _resolve_whole_graph_disk_backed(
         elif _is_strictly_faster(seed_stats, best_stats, alpha):
             _try_bisect_fast_seed(norm_seed)
 
-    group_stats: dict[str, float] = {
-        gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
-        for gid in group_ids
-    }
+    group_stats = _build_group_cost_vecs(group_ids, stage1_result, working_ponnx.graph)
     profile_trace = (
         best_stats.profile_trace_opt
         if best_stats.profile_trace_opt is not None
@@ -1257,7 +1365,10 @@ def _resolve_whole_graph_disk_backed(
         for gid in ordered_groups:
             current_idx = best_choices[gid]
             for cand_idx in candidate_orders[gid]:
-                if cand_idx == current_idx:
+                has_group_overrides = any(
+                    site_to_group.get(sid) == gid for sid in best_site_overrides
+                )
+                if cand_idx == current_idx and not has_group_overrides:
                     continue
                 trial = dict(best_choices)
                 trial[gid] = cand_idx
@@ -1341,12 +1452,29 @@ def _resolve_whole_graph_disk_backed(
         )
         if not floor_violated:
             win_check_path = _materialize_to_path(best_choices, "s2_floor", best_site_overrides)
+            base_check_path = _materialize_to_path(c_base, "s2_floor_base")
             try:
                 floor_violated = not _passes_parity(
                     win_check_path, best_choices, best_site_overrides
                 )
+                if not floor_violated:
+                    paired_ok, paired_base, paired_win = _paired_interleaved_accept(
+                        oracle,
+                        base_check_path,
+                        win_check_path,
+                        input_feed,
+                        warmup_iters=warmup_iters,
+                        timed_iters=timed_iters,
+                        alpha=alpha,
+                    )
+                    baseline_stats = paired_base
+                    if paired_ok:
+                        best_stats = paired_win
+                    else:
+                        floor_violated = True
             finally:
                 workspace.remove_file(win_check_path)
+                workspace.remove_file(base_check_path)
         if floor_violated:
             best_choices = dict(c_base)
             best_site_overrides = {}
@@ -1386,6 +1514,8 @@ def resolve_whole_graph(
     external_weight_store: ExternalWeightStore | None = None,
     output_path: Path | str | None = None,
     external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
+    warmup_iters: int | None = None,
+    timed_iters: int | None = None,
 ) -> Stage2ResolutionResult:
     """Run Stage-2 whole-graph coordinate descent, pair swaps, and monotonicity floor.
 
@@ -1454,6 +1584,8 @@ def resolve_whole_graph(
             weight_store=ws_store,
             output_path=resolved_out_path,
             external_data_threshold_bytes=external_data_threshold_bytes,
+            warmup_iters=warmup_iters,
+            timed_iters=timed_iters,
         )
     if model_has_external_tensors(ponnx_model):
         with DiskBackedWorkspace(base_dir=resolved_base_dir) as owned_ws:
@@ -1478,6 +1610,8 @@ def resolve_whole_graph(
                 weight_store=owned_store,
                 output_path=resolved_out_path,
                 external_data_threshold_bytes=external_data_threshold_bytes,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
             )
 
     working_ponnx = _prepare_working_ponnx(ponnx_model, base_weights)
@@ -1501,7 +1635,10 @@ def resolve_whole_graph(
             recipe_table=cached_recipe_table,
             base_weights=cached_base_weights,
         )
-        baseline_stats = oracle.benchmark(base_model, input_feed, enable_profiling=True)
+        baseline_stats = _call_oracle_benchmark(
+            oracle, base_model, input_feed,
+            warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=True,
+        )
         lockfile = PonnXLockfile(choices={}, measured_latency_ms=baseline_stats.p50_ms)
         return Stage2ResolutionResult(
             winning_choices={},
@@ -1536,13 +1673,7 @@ def resolve_whole_graph(
         bool,
     ] = {}
     parity_enabled = check_output_finite or min_sqnr_db is not None or min_cosine is not None
-    oracle_providers = getattr(oracle, "providers", None)
-    if oracle_providers is None:
-        inner_oracle = getattr(oracle, "oracle", None)
-        if inner_oracle is None:
-            inner_oracle = getattr(oracle, "_oracle", None)
-        if inner_oracle is not None:
-            oracle_providers = getattr(inner_oracle, "providers", None)
+    oracle_providers = _resolve_oracle_providers(oracle) if parity_enabled else None
     base_ref_outputs: list[np.ndarray] | None = None
     baseline_prec_indices = _extract_baseline_prec_indices(working_ponnx.graph)
     allowed_sets = _normalize_allowed_candidates(
@@ -1570,21 +1701,15 @@ def resolve_whole_graph(
     ) -> bool:
         if not parity_enabled or (choices == c_base and not site_overrides):
             return True
+        if base_ref_outputs is None:
+            raise RuntimeError(
+                "Baseline reference outputs are unavailable for parity gating."
+            )
         cand_outputs = _run_parity_outputs(
             model, input_feed, providers=oracle_providers, oracle=oracle
         )
         if cand_outputs is None:
             return False
-        if base_ref_outputs is None:
-            if check_output_finite:
-                for cand_arr in cand_outputs:
-                    if np.issubdtype(cand_arr.dtype, np.floating) and not bool(
-                        np.isfinite(cand_arr).all()
-                    ):
-                        return False
-            if min_sqnr_db is not None or min_cosine is not None:
-                return False
-            return True
         return _outputs_pass_parity_gate(
             base_ref_outputs,
             cand_outputs,
@@ -1621,7 +1746,10 @@ def resolve_whole_graph(
         if evaluations_used >= max_evaluations:
             return None
         model = _materialize(choices, clean_overrides)
-        stats = oracle.benchmark(model, input_feed, enable_profiling=enable_profiling)
+        stats = _call_oracle_benchmark(
+            oracle, model, input_feed,
+            warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=enable_profiling,
+        )
         evaluations_used += 1
         eval_cache[key] = stats
         return model, stats
@@ -1669,8 +1797,12 @@ def resolve_whole_graph(
     assert base_model is not None
     if parity_enabled:
         base_ref_outputs = _run_parity_outputs(
-            base_model, input_feed, providers=oracle_providers, oracle=oracle
+            base_model, input_feed, providers=oracle_providers, oracle=oracle, is_baseline=True
         )
+        if base_ref_outputs is None:
+            raise RuntimeError(
+                "Baseline model failed to execute on the target EP for parity reference."
+            )
 
     fell_back_from_init = False
     best_site_overrides: dict[str, int] = {}
@@ -1790,10 +1922,7 @@ def resolve_whole_graph(
             else:
                 _try_bisect_fast_seed(norm_seed)
 
-    group_stats: dict[str, float] = {
-        gid: float(stage1_result.relative_latency_shares.get(gid, 0.0))
-        for gid in group_ids
-    }
+    group_stats = _build_group_cost_vecs(group_ids, stage1_result, working_ponnx.graph)
     profile_trace = (
         best_stats.profile_trace_opt
         if best_stats.profile_trace_opt is not None
@@ -1828,7 +1957,10 @@ def resolve_whole_graph(
         for gid in ordered_groups:
             current_idx = best_choices[gid]
             for cand_idx in candidate_orders[gid]:
-                if cand_idx == current_idx:
+                has_group_overrides = any(
+                    site_to_group.get(sid) == gid for sid in best_site_overrides
+                )
+                if cand_idx == current_idx and not has_group_overrides:
                     continue
                 trial = dict(best_choices)
                 trial[gid] = cand_idx
@@ -1918,16 +2050,33 @@ def resolve_whole_graph(
     fell_back_to_baseline = (
         fell_back_from_init and best_choices == c_base and not best_site_overrides
     )
-    if (best_choices != c_base or best_site_overrides) and (
-        _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
-        or not _is_strictly_faster(best_stats, baseline_stats, alpha)
-        or not _passes_parity(best_model, best_choices, best_site_overrides)
-    ):
-        best_choices = dict(c_base)
-        best_site_overrides = {}
-        best_model = _materialize(c_base)
-        best_stats = baseline_stats
-        fell_back_to_baseline = True
+    if best_choices != c_base or best_site_overrides:
+        floor_violated = (
+            _violates_monotonicity_floor(best_stats, baseline_stats, alpha)
+            or not _is_strictly_faster(best_stats, baseline_stats, alpha)
+            or not _passes_parity(best_model, best_choices, best_site_overrides)
+        )
+        if not floor_violated:
+            paired_ok, paired_base, paired_win = _paired_interleaved_accept(
+                oracle,
+                _materialize(c_base),
+                best_model,
+                input_feed,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
+                alpha=alpha,
+            )
+            baseline_stats = paired_base
+            if paired_ok:
+                best_stats = paired_win
+            else:
+                floor_violated = True
+        if floor_violated:
+            best_choices = dict(c_base)
+            best_site_overrides = {}
+            best_model = _materialize(c_base)
+            best_stats = baseline_stats
+            fell_back_to_baseline = True
 
     _check_model_safe(best_model)
 

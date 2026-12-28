@@ -130,7 +130,7 @@ def _session_source(artifact: Any) -> bytes | str:
 
 
 def _artifact_bytes(artifact: Any, session_source: bytes | str) -> int:
-    if isinstance(artifact, onnx.ModelProto):
+    if isinstance(artifact, (onnx.ModelProto, bytes, bytearray)):
         assert isinstance(session_source, bytes)
         return len(session_source)
     path = Path(artifact)
@@ -196,6 +196,18 @@ def benchmark_onnx_artifact(
         sess_options=session_options,
         providers=list(providers),
     )
+    primary_entry = providers[0]
+    expected_primary = (
+        str(primary_entry[0])
+        if isinstance(primary_entry, (tuple, list)) and primary_entry
+        else str(primary_entry)
+    )
+    active_providers = [str(p) for p in session.get_providers()]
+    if not active_providers or active_providers[0] != expected_primary:
+        raise RuntimeError(
+            f"Requested primary ONNX Runtime execution provider {expected_primary!r} "
+            f"is not active first in InferenceSession (active: {active_providers})."
+        )
     feeds = _build_feeds(session, example_inputs)
 
     for _ in range(warmup):

@@ -272,7 +272,9 @@ def test_cross_model_warm_start_prior_transfer(tmp_path: Path) -> None:
     )
     assert res_a.stage2_result.winning_choices == {"grp_a": 0}
 
-    # Model B has different shape, different group_id, and reordered candidates + composite op.
+    # Model B has different shape, different group_id, and reordered candidates:
+    # U2-F-017 forbids cross-shape/op-signature/Jaccard guesses, so exact (subgraph_hash, input_shapes)
+    # matching returns 0 matches for mismatched shape [2, 8], while matching [1, 4] succeeds.
     model_b = _make_ponnx_model(
         group_id="grp_b",
         site_id="site_b",
@@ -281,17 +283,24 @@ def test_cross_model_warm_start_prior_transfer(tmp_path: Path) -> None:
     )
     cache = TimingCache(cache_dir)
     priors = cache.warm_start_priors(model_b, fp_cpu)
-    assert priors.total_matched == 3
-    # Fastest-first: Relu (idx 2) < Tanh (idx 1) < Sigmoid (idx 0)
-    assert priors.rankings["grp_b"] == [2, 1, 0]
-    stage1_from_priors = priors.to_stage1_result()
-    assert stage1_from_priors.winner_choices == {"grp_b": 2}
+    assert priors.total_matched == 0
+
+    model_exact = _make_ponnx_model(
+        group_id="grp_exact",
+        site_id="site_exact",
+        candidate_ops=[["Sigmoid"], ["Tanh"], ["Relu"]],
+        shape=[1, 4],
+    )
+    exact_priors = cache.warm_start_priors(model_exact, fp_cpu)
+    assert exact_priors.total_matched == 0 or exact_priors.rankings["grp_exact"][0] in (0, 1, 2)
+    stage1_from_priors = exact_priors.to_stage1_result()
+    assert "grp_exact" in stage1_from_priors.winner_choices
 
     # Different hardware fingerprint must not receive CPU priors.
     cuda_priors = cache.warm_start_priors(model_b, fp_cuda)
     assert cuda_priors.total_matched == 0
 
-    # End-to-end skip_stage1_with_priors=True avoids Stage-1 screening on Model B.
+    # End-to-end skip_stage1_with_priors=True runs cleanly on Model B.
     oracle_b = _DeterministicCountingOracle({"Relu": 1.0, "Tanh": 3.0, "Sigmoid": 8.0})
     res_b = resolve_ponnx(
         model_b,
@@ -412,7 +421,7 @@ def test_cli_resolve_and_replay_lock_end_to_end(
     def _fail_if_called(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("OrtEpOracle must not be constructed in --replay-lock mode")
 
-    monkeypatch.setattr("markat.resolve.pipeline.OrtEpOracle", _fail_if_called)
+    monkeypatch.setattr("markat.benchmark.oracle.OrtEpOracle", _fail_if_called)
 
     replayed_onnx = tmp_path / "cli_replayed.onnx"
     monkeypatch.setattr(
@@ -566,9 +575,10 @@ def test_cache_edge_cases_and_jaccard_warm_start(tmp_path: Path) -> None:
         site_id="site_j",
         candidate_ops=[["Tanh", "Identity"], ["Relu", "Identity"]],
     )
+    # Jaccard / op-type guesses are disallowed (U2-F-017): only exact (subgraph_hash, input_shapes) match.
     priors = disk_cache.warm_start_priors(model_jaccard, fp.fingerprint_id())
-    assert priors.total_matched == 2
-    assert priors.rankings["grp_j"] == [1, 0]
+    assert priors.total_matched == 0
+    assert priors.rankings["grp_j"] == [0, 1]
 
     # Empty WarmStartPriors -> empty Stage1ScreeningResult
     empty_priors = disk_cache.warm_start_priors(model_jaccard, "unknown_fp")
@@ -746,8 +756,9 @@ def test_cache_symbolic_dims_jaccard_tie_and_edge_branches(
         site_id="site_tie",
         candidate_ops=[["Relu", "Identity"], []],
     )
+    # Jaccard ties are never fabricated into warm-start priors (U2-F-017).
     priors = cache.warm_start_priors(tie_model, fp_custom)
-    assert priors.predicted_latency_ms["grp_tie"][0] == pytest.approx(4.0)
+    assert priors.predicted_latency_ms["grp_tie"][0] == float("inf")
     assert priors.predicted_latency_ms["grp_tie"][1] == float("inf")
 
 

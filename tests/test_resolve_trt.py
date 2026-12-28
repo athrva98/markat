@@ -357,8 +357,9 @@ def test_score_and_prune_trt_candidates() -> None:
     )
     assert score_trt_candidate(cast_relu) > score_trt_candidate(plain_relu)
     assert score_trt_candidate(dql_fallback) > score_trt_candidate(cast_relu)
+    # Structural score is pure (no ms + node-count unit mixing).
     assert score_trt_candidate(plain_relu, prior_latency_ms=5.0) == pytest.approx(
-        score_trt_candidate(plain_relu) + 5.0
+        score_trt_candidate(plain_relu)
     )
     assert score_trt_candidate(plain_relu, prior_latency_ms=float("inf")) == pytest.approx(
         score_trt_candidate(plain_relu)
@@ -431,8 +432,10 @@ def test_extract_trt_boundary_seeds_and_edge_cases() -> None:
     )
     assert {"grp_a": 1, "grp_b": 1} in seeds_with_fp16_allowed
 
-    # Single-group returns no seeds.
-    assert extract_trt_boundary_seeds(ponnx_valid, {"grp_a": cands_valid["grp_a"]}) == []
+    # Single-group TRT models emit seeds (lowest structural cost + FP16).
+    single_seeds = extract_trt_boundary_seeds(ponnx_valid, {"grp_a": cands_valid["grp_a"]})
+    assert {"grp_a": 3} in single_seeds
+    assert {"grp_a": 1} in single_seeds
 
     # Missing candidate_meta_json + empty allowed list falls back cleanly to 0.
     ponnx_no_meta = _make_two_group_trt_ponnx(include_fp16_meta=False)
@@ -592,7 +595,8 @@ def test_resolve_ponnx_trt_end_to_end_pruning_cache_and_replay(
     assert result.lockfile.choices == {"grp_a": 3, "grp_b": 3}
     assert result.lockfile.metadata["trt_timing_cache_enabled"] is True
     assert result.lockfile.metadata["trt_engine_cache_enabled"] is True
-    assert result.lockfile.metadata["trt_candidates_pruned"] == 4
+    assert result.lockfile.metadata["legality_candidates_filtered"] == 2
+    assert result.lockfile.metadata["trt_candidates_pruned"] == 2
     assert result.lockfile.metadata["trt_seeds_generated"] >= 1
     # Dominated DynamicQuantizeLinear / Cast candidates were pruned before any engine build.
     assert all("DynamicQuantizeLinear" not in ops and "Cast" not in ops for ops in fake_oracle.calls)

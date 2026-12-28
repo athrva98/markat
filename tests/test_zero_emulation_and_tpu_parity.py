@@ -50,12 +50,12 @@ def test_run_ort_outputs_never_falls_back_to_cpu_on_provider_error(
             raise RuntimeError("CUDAExecutionProvider unavailable")
 
     monkeypatch.setitem(sys.modules, "onnxruntime", _FakeOrt)
-    res = _run_ort_outputs(
-        _tiny_relu_model(),
-        {"x": np.ones((1, 4), dtype=np.float32)},
-        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
-    )
-    assert res is None
+    with pytest.raises(RuntimeError, match="CUDAExecutionProvider"):
+        _run_ort_outputs(
+            _tiny_relu_model(),
+            {"x": np.ones((1, 4), dtype=np.float32)},
+            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
     assert calls == [["CUDAExecutionProvider"]]
 
 
@@ -85,12 +85,12 @@ def test_run_ort_outputs_fails_closed_when_primary_ep_dropped(
             return _FakeSess()
 
     monkeypatch.setitem(sys.modules, "onnxruntime", _FakeOrt)
-    res = _run_ort_outputs(
-        _tiny_relu_model(),
-        {"x": np.ones((1, 4), dtype=np.float32)},
-        providers=["OpenVINOExecutionProvider", "CPUExecutionProvider"],
-    )
-    assert res is None
+    with pytest.raises(RuntimeError, match="OpenVINOExecutionProvider"):
+        _run_ort_outputs(
+            _tiny_relu_model(),
+            {"x": np.ones((1, 4), dtype=np.float32)},
+            providers=["OpenVINOExecutionProvider", "CPUExecutionProvider"],
+        )
 
 
 def test_run_ort_outputs_dispatches_to_unwrapped_oracle_run_outputs(
