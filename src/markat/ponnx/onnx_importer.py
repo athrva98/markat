@@ -306,6 +306,9 @@ def import_onnx_to_ponnx(
         if si.values.name:
             sparse_init_names.add(si.values.name)
             init_by_name.setdefault(si.values.name, si.values)
+        if si.indices.name:
+            sparse_init_names.add(si.indices.name)
+            init_by_name.setdefault(si.indices.name, si.indices)
     base_weights: dict[str, torch.Tensor] = {}
     for name, tp in init_by_name.items():
         if name in sparse_init_names:
@@ -346,8 +349,20 @@ def import_onnx_to_ponnx(
         candidates: list[GraphProto] = [base_graph]
         candidate_meta: list[dict[str, object]] = [{"is_baseline": True, "precision": "fp32"}]
 
+        chunk_refs: list[str] = []
+        for n in chunk:
+            chunk_refs.extend(n.input)
+            for attr in n.attribute:
+                if attr.type == AttributeProto.GRAPH:
+                    _collect_subgraph_free_inputs(attr.g, chunk_refs, set())
+                elif attr.type == AttributeProto.GRAPHS:
+                    for sub_g in attr.graphs:
+                        _collect_subgraph_free_inputs(sub_g, chunk_refs, set())
+        uses_sparse_init = any(ref in sparse_init_names for ref in chunk_refs)
+
         if (
             output_names
+            and not uses_sparse_init
             and not any(
                 n.op_type in _PRECISION_UNSAFE_OPS or not _is_standard_onnx_domain(n.domain)
                 for n in chunk

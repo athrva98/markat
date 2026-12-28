@@ -64,6 +64,10 @@ _ONNX_TO_TORCH_DTYPE: dict[int, torch.dtype] = {
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
+class UnsafeExternalDataPathError(ValueError):
+    """Raised when an external tensor location attempts path traversal or escapes ``base_dir``."""
+
+
 def _resolve_external_path(base_dir: Path, location: str) -> Path:
     """Resolve *location* beneath *base_dir* and reject symlink/path escapes."""
     resolved_base = base_dir.resolve()
@@ -71,7 +75,7 @@ def _resolve_external_path(base_dir: Path, location: str) -> Path:
     try:
         candidate.relative_to(resolved_base)
     except ValueError as exc:
-        raise ValueError(
+        raise UnsafeExternalDataPathError(
             f"External tensor location {location!r} escapes base directory {resolved_base}"
         ) from exc
     return candidate
@@ -101,7 +105,9 @@ def parse_external_data_info(tensor: TensorProto) -> tuple[str, int, int | None]
         or ".." in rel_path.parts
         or ".." in win_path.parts
     ):
-        raise ValueError(f"External tensor {tensor.name!r} has unsafe location {location!r}")
+        raise UnsafeExternalDataPathError(
+            f"External tensor {tensor.name!r} has unsafe location {location!r}"
+        )
     offset = 0
     if "offset" in kv:
         try:
@@ -328,29 +334,34 @@ def model_has_external_tensors(model_or_graph: ModelProto | GraphProto) -> bool:
     def _sparse_ext(sp: Any) -> bool:
         return _tensor_ext(sp.values) or _tensor_ext(sp.indices)
 
-    def _node_ext(node: Any) -> bool:
-        for attr in node.attribute:
-            if attr.type == AttributeProto.TENSOR and _tensor_ext(attr.t):
-                return True
-            if attr.type == AttributeProto.TENSORS and any(_tensor_ext(t) for t in attr.tensors):
-                return True
-            if attr.type == AttributeProto.SPARSE_TENSOR and _sparse_ext(attr.sparse_tensor):
-                return True
-            if attr.type == AttributeProto.SPARSE_TENSORS and any(
-                _sparse_ext(sp) for sp in attr.sparse_tensors
-            ):
-                return True
-            if attr.type == AttributeProto.GRAPH and model_has_external_tensors(attr.g):
-                return True
-            if attr.type == AttributeProto.GRAPHS and any(
-                model_has_external_tensors(sub_g) for sub_g in attr.graphs
-            ):
-                return True
+    def _attr_ext(attr: AttributeProto) -> bool:
+        if attr.type == AttributeProto.TENSOR and _tensor_ext(attr.t):
+            return True
+        if attr.type == AttributeProto.TENSORS and any(_tensor_ext(t) for t in attr.tensors):
+            return True
+        if attr.type == AttributeProto.SPARSE_TENSOR and _sparse_ext(attr.sparse_tensor):
+            return True
+        if attr.type == AttributeProto.SPARSE_TENSORS and any(
+            _sparse_ext(sp) for sp in attr.sparse_tensors
+        ):
+            return True
+        if attr.type == AttributeProto.GRAPH and model_has_external_tensors(attr.g):
+            return True
+        if attr.type == AttributeProto.GRAPHS and any(
+            model_has_external_tensors(sub_g) for sub_g in attr.graphs
+        ):
+            return True
         return False
 
+    def _node_ext(node: Any) -> bool:
+        return any(_attr_ext(attr) for attr in node.attribute)
+
     if isinstance(model_or_graph, ModelProto):
-        if any(_node_ext(n) for fn in model_or_graph.functions for n in fn.node):
-            return True
+        for fn in model_or_graph.functions:
+            if hasattr(fn, "attribute_proto") and any(_attr_ext(a) for a in fn.attribute_proto):
+                return True
+            if any(_node_ext(n) for n in fn.node):
+                return True
         graph = model_or_graph.graph
     else:
         graph = model_or_graph
@@ -374,23 +385,26 @@ def collect_external_locations(graph_or_model: GraphProto | ModelProto) -> list[
         _visit_tensor(sp.values)
         _visit_tensor(sp.indices)
 
+    def _visit_attr(attr: AttributeProto) -> None:
+        if attr.type == AttributeProto.TENSOR:
+            _visit_tensor(attr.t)
+        elif attr.type == AttributeProto.TENSORS:
+            for sub_t in attr.tensors:
+                _visit_tensor(sub_t)
+        elif attr.type == AttributeProto.SPARSE_TENSOR:
+            _visit_sparse(attr.sparse_tensor)
+        elif attr.type == AttributeProto.SPARSE_TENSORS:
+            for sp in attr.sparse_tensors:
+                _visit_sparse(sp)
+        elif attr.type == AttributeProto.GRAPH:
+            _visit_graph(attr.g)
+        elif attr.type == AttributeProto.GRAPHS:
+            for sub_g in attr.graphs:
+                _visit_graph(sub_g)
+
     def _visit_node(node: Any) -> None:
         for attr in node.attribute:
-            if attr.type == AttributeProto.TENSOR:
-                _visit_tensor(attr.t)
-            elif attr.type == AttributeProto.TENSORS:
-                for sub_t in attr.tensors:
-                    _visit_tensor(sub_t)
-            elif attr.type == AttributeProto.SPARSE_TENSOR:
-                _visit_sparse(attr.sparse_tensor)
-            elif attr.type == AttributeProto.SPARSE_TENSORS:
-                for sp in attr.sparse_tensors:
-                    _visit_sparse(sp)
-            elif attr.type == AttributeProto.GRAPH:
-                _visit_graph(attr.g)
-            elif attr.type == AttributeProto.GRAPHS:
-                for sub_g in attr.graphs:
-                    _visit_graph(sub_g)
+            _visit_attr(attr)
 
     def _visit_graph(g: GraphProto) -> None:
         for init in g.initializer:
@@ -403,6 +417,9 @@ def collect_external_locations(graph_or_model: GraphProto | ModelProto) -> list[
     if isinstance(graph_or_model, ModelProto):
         _visit_graph(graph_or_model.graph)
         for fn in graph_or_model.functions:
+            if hasattr(fn, "attribute_proto"):
+                for attr in fn.attribute_proto:
+                    _visit_attr(attr)
             for node in fn.node:
                 _visit_node(node)
     else:
@@ -440,25 +457,23 @@ def model_total_weight_bytes(model: ModelProto, base_dir: Path | None = None) ->
     def _sparse_bytes(sp: Any) -> int:
         return _tensor_bytes(sp.values) + _tensor_bytes(sp.indices)
 
+    def _attr_bytes(attr: AttributeProto) -> int:
+        if attr.type == AttributeProto.TENSOR:
+            return _tensor_bytes(attr.t)
+        if attr.type == AttributeProto.TENSORS:
+            return sum(_tensor_bytes(sub_t) for sub_t in attr.tensors)
+        if attr.type == AttributeProto.SPARSE_TENSOR:
+            return _sparse_bytes(attr.sparse_tensor)
+        if attr.type == AttributeProto.SPARSE_TENSORS:
+            return sum(_sparse_bytes(sp) for sp in attr.sparse_tensors)
+        if attr.type == AttributeProto.GRAPH:
+            return _graph_bytes(attr.g)
+        if attr.type == AttributeProto.GRAPHS:
+            return sum(_graph_bytes(sub_g) for sub_g in attr.graphs)
+        return 0
+
     def _node_bytes(node: Any) -> int:
-        total = 0
-        for attr in node.attribute:
-            if attr.type == AttributeProto.TENSOR:
-                total += _tensor_bytes(attr.t)
-            elif attr.type == AttributeProto.TENSORS:
-                for sub_t in attr.tensors:
-                    total += _tensor_bytes(sub_t)
-            elif attr.type == AttributeProto.SPARSE_TENSOR:
-                total += _sparse_bytes(attr.sparse_tensor)
-            elif attr.type == AttributeProto.SPARSE_TENSORS:
-                for sp in attr.sparse_tensors:
-                    total += _sparse_bytes(sp)
-            elif attr.type == AttributeProto.GRAPH:
-                total += _graph_bytes(attr.g)
-            elif attr.type == AttributeProto.GRAPHS:
-                for sub_g in attr.graphs:
-                    total += _graph_bytes(sub_g)
-        return total
+        return sum(_attr_bytes(attr) for attr in node.attribute)
 
     def _graph_bytes(g: GraphProto) -> int:
         total = sum(_tensor_bytes(init) for init in g.initializer)
@@ -470,6 +485,8 @@ def model_total_weight_bytes(model: ModelProto, base_dir: Path | None = None) ->
 
     total = _graph_bytes(model.graph)
     for fn in model.functions:
+        if hasattr(fn, "attribute_proto"):
+            total += sum(_attr_bytes(attr) for attr in fn.attribute_proto)
         for node in fn.node:
             total += _node_bytes(node)
     return total
@@ -507,6 +524,10 @@ def write_model_external_streaming(
             setattr(out_proto, field_name, getattr(model, field_name))
     out_proto.opset_import.extend(model.opset_import)
     out_proto.metadata_props.extend(model.metadata_props)
+    if hasattr(model, "training_info") and model.training_info:
+        out_proto.training_info.extend(model.training_info)
+    if hasattr(model, "configuration") and model.configuration:
+        out_proto.configuration.extend(model.configuration)
     out_proto.functions.extend(model.functions)
     out_proto.graph.CopyFrom(model.graph)
 
@@ -576,24 +597,27 @@ def write_model_external_streaming(
         if _should_spill_inline_tensor(sp.indices):
             sp.indices.CopyFrom(_stream_tensor(sp.indices, out_f))
 
+    def _rewrite_attr(attr: AttributeProto, out_f: Any) -> None:
+        if attr.type == AttributeProto.TENSOR and _should_spill_inline_tensor(attr.t):
+            attr.t.CopyFrom(_stream_tensor(attr.t, out_f))
+        elif attr.type == AttributeProto.TENSORS:
+            for idx, sub_t in enumerate(attr.tensors):
+                if _should_spill_inline_tensor(sub_t):
+                    attr.tensors[idx].CopyFrom(_stream_tensor(sub_t, out_f))
+        elif attr.type == AttributeProto.SPARSE_TENSOR:
+            _rewrite_sparse(attr.sparse_tensor, out_f)
+        elif attr.type == AttributeProto.SPARSE_TENSORS:
+            for sp in attr.sparse_tensors:
+                _rewrite_sparse(sp, out_f)
+        elif attr.type == AttributeProto.GRAPH:
+            _rewrite_graph(attr.g, out_f)
+        elif attr.type == AttributeProto.GRAPHS:
+            for sub_g in attr.graphs:
+                _rewrite_graph(sub_g, out_f)
+
     def _rewrite_node(node: Any, out_f: Any) -> None:
         for attr in node.attribute:
-            if attr.type == AttributeProto.TENSOR and _should_spill_inline_tensor(attr.t):
-                attr.t.CopyFrom(_stream_tensor(attr.t, out_f))
-            elif attr.type == AttributeProto.TENSORS:
-                for idx, sub_t in enumerate(attr.tensors):
-                    if _should_spill_inline_tensor(sub_t):
-                        attr.tensors[idx].CopyFrom(_stream_tensor(sub_t, out_f))
-            elif attr.type == AttributeProto.SPARSE_TENSOR:
-                _rewrite_sparse(attr.sparse_tensor, out_f)
-            elif attr.type == AttributeProto.SPARSE_TENSORS:
-                for sp in attr.sparse_tensors:
-                    _rewrite_sparse(sp, out_f)
-            elif attr.type == AttributeProto.GRAPH:
-                _rewrite_graph(attr.g, out_f)
-            elif attr.type == AttributeProto.GRAPHS:
-                for sub_g in attr.graphs:
-                    _rewrite_graph(sub_g, out_f)
+            _rewrite_attr(attr, out_f)
 
     def _rewrite_graph(g: GraphProto, out_f: Any) -> None:
         new_inits = [_stream_tensor(init, out_f) for init in g.initializer]
@@ -611,6 +635,9 @@ def write_model_external_streaming(
         with tmp_data_path.open("wb") as out_f:
             _rewrite_graph(out_proto.graph, out_f)
             for fn in out_proto.functions:
+                if hasattr(fn, "attribute_proto"):
+                    for attr in fn.attribute_proto:
+                        _rewrite_attr(attr, out_f)
                 for node in fn.node:
                     _rewrite_node(node, out_f)
         tmp_data_path.replace(data_path)
@@ -989,6 +1016,43 @@ class DiskBackedWorkspace:
             if src_attr.ref_attr_name:
                 dst_attr.ref_attr_name = src_attr.ref_attr_name
 
+        def _copy_attr_spilled(attr: AttributeProto, dst_attrs: Any, handle: Any) -> None:
+            if attr.type == AttributeProto.TENSOR:
+                dst_attr = dst_attrs.add()
+                _copy_attr_meta(attr, dst_attr)
+                if _should_spill_inline_tensor(attr.t):
+                    dst_attr.t.CopyFrom(_spill_tensor(attr.t, handle))
+                else:
+                    dst_attr.t.CopyFrom(attr.t)
+            elif attr.type == AttributeProto.TENSORS:
+                dst_attr = dst_attrs.add()
+                _copy_attr_meta(attr, dst_attr)
+                for sub_t in attr.tensors:
+                    if _should_spill_inline_tensor(sub_t):
+                        dst_attr.tensors.add().CopyFrom(_spill_tensor(sub_t, handle))
+                    else:
+                        dst_attr.tensors.add().CopyFrom(sub_t)
+            elif attr.type == AttributeProto.SPARSE_TENSOR:
+                dst_attr = dst_attrs.add()
+                _copy_attr_meta(attr, dst_attr)
+                _copy_sparse_spilled(attr.sparse_tensor, dst_attr.sparse_tensor, handle)
+            elif attr.type == AttributeProto.SPARSE_TENSORS:
+                dst_attr = dst_attrs.add()
+                _copy_attr_meta(attr, dst_attr)
+                for sp in attr.sparse_tensors:
+                    _copy_sparse_spilled(sp, dst_attr.sparse_tensors.add(), handle)
+            elif attr.type == AttributeProto.GRAPH:
+                dst_attr = dst_attrs.add()
+                _copy_attr_meta(attr, dst_attr)
+                _copy_graph_spilled(attr.g, dst_attr.g, handle)
+            elif attr.type == AttributeProto.GRAPHS:
+                dst_attr = dst_attrs.add()
+                _copy_attr_meta(attr, dst_attr)
+                for sub_g in attr.graphs:
+                    _copy_graph_spilled(sub_g, dst_attr.graphs.add(), handle)
+            else:
+                dst_attrs.add().CopyFrom(attr)
+
         def _copy_node_spilled(src_node: NodeProto, dst_node: NodeProto, handle: Any) -> None:
             dst_node.input.extend(src_node.input)
             dst_node.output.extend(src_node.output)
@@ -1004,42 +1068,10 @@ class DiskBackedWorkspace:
                 dst_node.overload = src_node.overload
             if hasattr(src_node, "metadata_props") and src_node.metadata_props:
                 dst_node.metadata_props.extend(src_node.metadata_props)
+            if hasattr(src_node, "device_configurations") and src_node.device_configurations:
+                dst_node.device_configurations.extend(src_node.device_configurations)
             for attr in src_node.attribute:
-                if attr.type == AttributeProto.TENSOR:
-                    dst_attr = dst_node.attribute.add()
-                    _copy_attr_meta(attr, dst_attr)
-                    if _should_spill_inline_tensor(attr.t):
-                        dst_attr.t.CopyFrom(_spill_tensor(attr.t, handle))
-                    else:
-                        dst_attr.t.CopyFrom(attr.t)
-                elif attr.type == AttributeProto.TENSORS:
-                    dst_attr = dst_node.attribute.add()
-                    _copy_attr_meta(attr, dst_attr)
-                    for sub_t in attr.tensors:
-                        if _should_spill_inline_tensor(sub_t):
-                            dst_attr.tensors.add().CopyFrom(_spill_tensor(sub_t, handle))
-                        else:
-                            dst_attr.tensors.add().CopyFrom(sub_t)
-                elif attr.type == AttributeProto.SPARSE_TENSOR:
-                    dst_attr = dst_node.attribute.add()
-                    _copy_attr_meta(attr, dst_attr)
-                    _copy_sparse_spilled(attr.sparse_tensor, dst_attr.sparse_tensor, handle)
-                elif attr.type == AttributeProto.SPARSE_TENSORS:
-                    dst_attr = dst_node.attribute.add()
-                    _copy_attr_meta(attr, dst_attr)
-                    for sp in attr.sparse_tensors:
-                        _copy_sparse_spilled(sp, dst_attr.sparse_tensors.add(), handle)
-                elif attr.type == AttributeProto.GRAPH:
-                    dst_attr = dst_node.attribute.add()
-                    _copy_attr_meta(attr, dst_attr)
-                    _copy_graph_spilled(attr.g, dst_attr.g, handle)
-                elif attr.type == AttributeProto.GRAPHS:
-                    dst_attr = dst_node.attribute.add()
-                    _copy_attr_meta(attr, dst_attr)
-                    for sub_g in attr.graphs:
-                        _copy_graph_spilled(sub_g, dst_attr.graphs.add(), handle)
-                else:
-                    dst_node.attribute.add().CopyFrom(attr)
+                _copy_attr_spilled(attr, dst_node.attribute, handle)
 
         def _copy_graph_spilled(src_g: GraphProto, dst_g: GraphProto, handle: Any) -> None:
             if src_g.name:
@@ -1050,6 +1082,8 @@ class DiskBackedWorkspace:
             dst_g.output.extend(src_g.output)
             dst_g.value_info.extend(src_g.value_info)
             dst_g.quantization_annotation.extend(src_g.quantization_annotation)
+            if hasattr(src_g, "metadata_props") and src_g.metadata_props:
+                dst_g.metadata_props.extend(src_g.metadata_props)
             for init in src_g.initializer:
                 dst_g.initializer.add().CopyFrom(_spill_tensor(init, handle))
             for si in src_g.sparse_initializer:
@@ -1066,14 +1100,13 @@ class DiskBackedWorkspace:
                 dst_fn.domain = src_fn.domain
             if src_fn.doc_string:
                 dst_fn.doc_string = src_fn.doc_string
-            if hasattr(src_fn, "since_version") and src_fn.since_version:
-                dst_fn.since_version = src_fn.since_version
             dst_fn.input.extend(src_fn.input)
             dst_fn.output.extend(src_fn.output)
             dst_fn.attribute.extend(src_fn.attribute)
             dst_fn.opset_import.extend(src_fn.opset_import)
             if hasattr(src_fn, "attribute_proto") and src_fn.attribute_proto:
-                dst_fn.attribute_proto.extend(src_fn.attribute_proto)
+                for attr in src_fn.attribute_proto:
+                    _copy_attr_spilled(attr, dst_fn.attribute_proto, handle)
             if hasattr(src_fn, "value_info") and src_fn.value_info:
                 dst_fn.value_info.extend(src_fn.value_info)
             if hasattr(src_fn, "metadata_props") and src_fn.metadata_props:
@@ -1096,6 +1129,10 @@ class DiskBackedWorkspace:
                 setattr(skeleton, field_name, getattr(model, field_name))
         skeleton.opset_import.extend(model.opset_import)
         skeleton.metadata_props.extend(model.metadata_props)
+        if hasattr(model, "training_info") and model.training_info:
+            skeleton.training_info.extend(model.training_info)
+        if hasattr(model, "configuration") and model.configuration:
+            skeleton.configuration.extend(model.configuration)
         with base_data.open("wb") as handle:
             _copy_graph_spilled(model.graph, skeleton.graph, handle)
             for src_fn in model.functions:

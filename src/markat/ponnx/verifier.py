@@ -169,44 +169,54 @@ def _sparse_tensor_canonical_summary(
     }
 
 
+def _attribute_canonical_summary(
+    attr: AttributeProto,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {"name": attr.name, "type": int(attr.type)}
+    if attr.type == AttributeProto.FLOAT:
+        entry["val"] = float(attr.f)
+    elif attr.type == AttributeProto.INT:
+        entry["val"] = int(attr.i)
+    elif attr.type == AttributeProto.STRING:
+        entry["val"] = attr.s.decode("utf-8", errors="replace")
+    elif attr.type == AttributeProto.FLOATS:
+        entry["val"] = [float(x) for x in attr.floats]
+    elif attr.type == AttributeProto.INTS:
+        entry["val"] = [int(x) for x in attr.ints]
+    elif attr.type == AttributeProto.STRINGS:
+        entry["val"] = [x.decode("utf-8", errors="replace") for x in attr.strings]
+    elif attr.type == AttributeProto.TENSOR:
+        entry["val"] = _tensor_canonical_summary(attr.t, base_dir=base_dir)
+    elif attr.type == AttributeProto.TENSORS:
+        entry["val"] = [_tensor_canonical_summary(t, base_dir=base_dir) for t in attr.tensors]
+    elif attr.type == AttributeProto.SPARSE_TENSOR:
+        entry["val"] = _sparse_tensor_canonical_summary(attr.sparse_tensor, base_dir=base_dir)
+    elif attr.type == AttributeProto.SPARSE_TENSORS:
+        entry["val"] = [
+            _sparse_tensor_canonical_summary(sp, base_dir=base_dir) for sp in attr.sparse_tensors
+        ]
+    elif attr.type == AttributeProto.GRAPH:
+        entry["val"] = _graph_canonical_summary(attr.g, base_dir=base_dir)
+    elif attr.type == AttributeProto.GRAPHS:
+        entry["val"] = [_graph_canonical_summary(g, base_dir=base_dir) for g in attr.graphs]
+    return entry
+
+
 def _node_canonical_summary(
     node: onnx.NodeProto,
     *,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    attrs: list[dict[str, Any]] = []
-    for attr in sorted(node.attribute, key=lambda a: a.name):
-        entry: dict[str, Any] = {"name": attr.name, "type": int(attr.type)}
-        if attr.type == AttributeProto.FLOAT:
-            entry["val"] = float(attr.f)
-        elif attr.type == AttributeProto.INT:
-            entry["val"] = int(attr.i)
-        elif attr.type == AttributeProto.STRING:
-            entry["val"] = attr.s.decode("utf-8", errors="replace")
-        elif attr.type == AttributeProto.FLOATS:
-            entry["val"] = [float(x) for x in attr.floats]
-        elif attr.type == AttributeProto.INTS:
-            entry["val"] = [int(x) for x in attr.ints]
-        elif attr.type == AttributeProto.STRINGS:
-            entry["val"] = [x.decode("utf-8", errors="replace") for x in attr.strings]
-        elif attr.type == AttributeProto.TENSOR:
-            entry["val"] = _tensor_canonical_summary(attr.t, base_dir=base_dir)
-        elif attr.type == AttributeProto.TENSORS:
-            entry["val"] = [_tensor_canonical_summary(t, base_dir=base_dir) for t in attr.tensors]
-        elif attr.type == AttributeProto.SPARSE_TENSOR:
-            entry["val"] = _sparse_tensor_canonical_summary(attr.sparse_tensor, base_dir=base_dir)
-        elif attr.type == AttributeProto.SPARSE_TENSORS:
-            entry["val"] = [
-                _sparse_tensor_canonical_summary(sp, base_dir=base_dir) for sp in attr.sparse_tensors
-            ]
-        elif attr.type == AttributeProto.GRAPH:
-            entry["val"] = _graph_canonical_summary(attr.g, base_dir=base_dir)
-        elif attr.type == AttributeProto.GRAPHS:
-            entry["val"] = [_graph_canonical_summary(g, base_dir=base_dir) for g in attr.graphs]
-        attrs.append(entry)
+    attrs = [
+        _attribute_canonical_summary(attr, base_dir=base_dir)
+        for attr in sorted(node.attribute, key=lambda a: a.name)
+    ]
     return {
         "op_type": node.op_type,
         "domain": node.domain,
+        "overload": getattr(node, "overload", ""),
         "inputs": list(node.input),
         "outputs": list(node.output),
         "attrs": attrs,
@@ -239,6 +249,11 @@ def _graph_canonical_summary(
             _sparse_tensor_canonical_summary(si, base_dir=base_dir)
             for si in sorted(graph.sparse_initializer, key=lambda s: s.values.name)
         ],
+        "metadata_props": (
+            sorted((p.key, p.value) for p in graph.metadata_props)
+            if hasattr(graph, "metadata_props")
+            else []
+        ),
         "nodes": [
             _node_canonical_summary(n, base_dir=base_dir)
             for n in graph.node
@@ -286,12 +301,12 @@ def _collect_choice_sites(
                         _collect_choice_sites(sub_g, sites, base_dir=base_dir)
 
 
-def _compute_structural_hash(
+def _compute_structural_hash_and_sites(
     model: ModelProto,
     *,
     base_dir: Path | None = None,
-) -> str:
-    """Compute a canonical SHA-256 structural hash of a ``.ponnx`` model."""
+) -> tuple[str, list[dict[str, Any]]]:
+    """Compute a canonical SHA-256 structural hash and collected choice sites."""
     sites: list[dict[str, Any]] = []
     _collect_choice_sites(model.graph, sites, base_dir=base_dir)
 
@@ -326,16 +341,35 @@ def _compute_structural_hash(
         {
             "name": fn.name,
             "domain": fn.domain,
-            "since_version": int(getattr(fn, "since_version", 0)),
+            "overload": getattr(fn, "overload", ""),
+            "doc_string": fn.doc_string,
             "inputs": list(fn.input),
             "outputs": list(fn.output),
             "attributes": list(fn.attribute),
+            "attribute_proto": (
+                [
+                    _attribute_canonical_summary(a, base_dir=base_dir)
+                    for a in sorted(fn.attribute_proto, key=lambda attr: attr.name)
+                ]
+                if hasattr(fn, "attribute_proto")
+                else []
+            ),
+            "value_info": (
+                [_value_info_summary(vi) for vi in fn.value_info]
+                if hasattr(fn, "value_info")
+                else []
+            ),
+            "metadata_props": (
+                sorted((p.key, p.value) for p in fn.metadata_props)
+                if hasattr(fn, "metadata_props")
+                else []
+            ),
             "opset_import": sorted((imp.domain, int(imp.version)) for imp in fn.opset_import),
             "nodes": [_node_canonical_summary(n, base_dir=base_dir) for n in fn.node],
         }
         for fn in sorted(
             model.functions,
-            key=lambda f: (f.domain, f.name, int(getattr(f, "since_version", 0))),
+            key=lambda f: (f.domain, f.name, getattr(f, "overload", "")),
         )
     ]
 
@@ -350,7 +384,17 @@ def _compute_structural_hash(
         "weight_recipes": recipe_summary,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(encoded).hexdigest(), sites
+
+
+def _compute_structural_hash(
+    model: ModelProto,
+    *,
+    base_dir: Path | None = None,
+) -> str:
+    """Compute a canonical SHA-256 structural hash of a ``.ponnx`` model."""
+    digest, _ = _compute_structural_hash_and_sites(model, base_dir=base_dir)
+    return digest
 
 
 def _load_ponnx_model(
@@ -593,6 +637,8 @@ def _compute_output_fidelity(
             return bad_metrics, "non-finite cosine similarity in fidelity calculation"
         cos = max(-1.0, min(1.0, cos_raw))
 
+    if not math.isfinite(max_abs) or not math.isfinite(mean_abs):
+        return bad_metrics, "non-finite error magnitude in fidelity calculation"
     if not math.isfinite(sqnr_db):
         return bad_metrics, "non-finite SQNR in fidelity calculation"
     if not math.isfinite(cos):
@@ -680,7 +726,9 @@ def verify_ponnx(
 
     model, loaded_dir = _load_ponnx_model(ponnx_or_path)
     effective_base_dir = resolved_base if resolved_base is not None else loaded_dir
-    deterministic_hash = _compute_structural_hash(model, base_dir=effective_base_dir)
+    deterministic_hash, sites = _compute_structural_hash_and_sites(
+        model, base_dir=effective_base_dir
+    )
 
     determinism_ok = True
     det_reason = ""
@@ -691,8 +739,6 @@ def verify_ponnx(
             base_dir=effective_base_dir,
         )
 
-    sites: list[dict[str, Any]] = []
-    _collect_choice_sites(model.graph, sites)
     group_candidates: dict[str, int] = {}
     for site in sites:
         gid = site["choice_group_id"]

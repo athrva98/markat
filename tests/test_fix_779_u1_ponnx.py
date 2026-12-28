@@ -1455,7 +1455,7 @@ def test_r3_f007_f008_f009_shared_fidelity_helper_numerics() -> None:
 def test_r3_f010_f011_f014_exporter_dtypes_range_meta_buffers_and_report(tmp_path: Path) -> None:
     from markat.ponnx.exporter import _build_whole_site_precision_candidate, _module_config_sig
 
-    # F-010: MaxPool indices (INT64), Dropout mask (BOOL), RandomNormalLike inherits input dtype.
+    # F-010: MaxPool indices (INT64), Dropout mask (BOOL), RandomNormalLike/RandomUniformLike inherit input dtype.
     w_lin = np.eye(4, dtype=np.float32)
     g = helper.make_graph(
         [
@@ -1463,9 +1463,11 @@ def test_r3_f010_f011_f014_exporter_dtypes_range_meta_buffers_and_report(tmp_pat
             helper.make_node("MaxPool", ["x_mm"], ["mp_y", "mp_idx"], kernel_shape=[2]),
             helper.make_node("Dropout", ["mp_y"], ["dr_y", "dr_mask"]),
             helper.make_node("RandomNormalLike", ["x_i64"], ["rnd_out"]),
+            helper.make_node("RandomUniformLike", ["x_i64"], ["rndu_out"]),
             helper.make_node("Cast", ["mp_idx"], ["idx_f"], to=TensorProto.FLOAT),
             helper.make_node("Cast", ["dr_mask"], ["mask_f"], to=TensorProto.FLOAT),
             helper.make_node("Cast", ["rnd_out"], ["rnd_f"], to=TensorProto.FLOAT),
+            helper.make_node("Cast", ["rndu_out"], ["rndu_f"], to=TensorProto.FLOAT),
         ],
         "dtypes_g",
         [
@@ -1476,6 +1478,7 @@ def test_r3_f010_f011_f014_exporter_dtypes_range_meta_buffers_and_report(tmp_pat
             helper.make_tensor_value_info("idx_f", TensorProto.FLOAT, [1, 1, 2]),
             helper.make_tensor_value_info("mask_f", TensorProto.FLOAT, [1, 1, 2]),
             helper.make_tensor_value_info("rnd_f", TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info("rndu_f", TensorProto.FLOAT, [2]),
         ],
         initializer=[numpy_helper.from_array(w_lin, "w_lin")],
     )
@@ -1491,15 +1494,14 @@ def test_r3_f010_f011_f014_exporter_dtypes_range_meta_buffers_and_report(tmp_pat
         weight_names_set={"w_lin"},
     )
     assert cand is not None
-    # All three Cast(to=FLOAT) originate from INT64/BOOL/INT64 and must remain FLOAT (not FP16).
-    for out_name in ("idx_f", "mask_f", "rnd_f"):
-        assert any(
-            n.op_type == "Cast" and next(a.i for a in n.attribute if a.name == "to") == TensorProto.FLOAT
-            for n in cand.node
-            if out_name in n.output[0]
-        ), f"Expected FP32 Cast preserved for {out_name}"
+    # Assert directly on internal Cast nodes by input name (not masked by exit casts).
+    for src_name in ("mp_idx", "dr_mask", "rnd_out", "rndu_out"):
+        matches = [n for n in cand.node if n.op_type == "Cast" and list(n.input) == [src_name]]
+        assert len(matches) == 1, f"Expected single internal Cast consuming {src_name}"
+        to_attr = next(a.i for a in matches[0].attribute if a.name == "to")
+        assert to_attr == TensorProto.FLOAT, f"Expected FP32 Cast preserved for {src_name}, got {to_attr}"
 
-    # F-011: Range(FP32, FP16, FP16) prevented — all Range inputs match FP32.
+    # F-011 / R4 F-002: Range arguments stay FP32 directly with no FP16 round-trip.
     g_rng = helper.make_graph(
         [
             helper.make_node("MatMul", ["x_f", "w_lin"], ["x_f2"]),
@@ -1532,9 +1534,11 @@ def test_r3_f010_f011_f014_exporter_dtypes_range_meta_buffers_and_report(tmp_pat
     )
     assert cand_rng is not None
     rng_node = next(n for n in cand_rng.node if n.op_type == "Range")
-    # Limit/delta constants were cast to FP16 then upcast to FP32 before Range.
-    for inp in rng_node.input[1:]:
-        assert "norm_fp32" in inp
+    assert list(rng_node.input) == ["start_f", "limit_c", "delta_c"]
+    for const_name in ("limit_c", "delta_c"):
+        c_node = next(n for n in cand_rng.node if n.op_type == "Constant" and list(n.output) == [const_name])
+        val_t = next(a.t for a in c_node.attribute if a.name == "value")
+        assert val_t.data_type == TensorProto.FLOAT
 
     # F-014: _module_config_sig handles meta buffers without crashing.
     meta_mod = nn.Module()
@@ -1550,7 +1554,7 @@ def test_r3_f010_f011_f014_exporter_dtypes_range_meta_buffers_and_report(tmp_pat
             captured_kwargs.update(kwargs)
             return {"ok": True}
 
-    _, rep = export_ponnx(
+    pm_fake, rep = export_ponnx(
         nn.Linear(4, 4, bias=False).eval(),
         (torch.randn(1, 4),),
         timing_cache=_FakeCache(),
@@ -1558,7 +1562,7 @@ def test_r3_f010_f011_f014_exporter_dtypes_range_meta_buffers_and_report(tmp_pat
     assert captured_kwargs["provider_options"] == ()
     assert rep.warm_start_priors == {"ok": True}
     # F-018: base_weight_count aligns with all_outer_weights.
-    assert rep.base_weight_count >= 1
+    assert rep.base_weight_count == len(pm_fake.graph.initializer)
 
 
 def test_r3_f013_onnx_importer_base_dir_and_sparse_initializer(tmp_path: Path) -> None:
@@ -1618,3 +1622,398 @@ def test_r3_f019_coalesce_narrows_tensor_meta_dtype_fallback() -> None:
     assert _coalesce_contiguous_narrows_to_split(gm) == 1
     split_node = next(n for n in gm.graph.nodes if n.target is torch.split)
     assert split_node.meta["markat_dtype"] == torch.float16
+
+
+def test_r4_f001_f009_smoothquant_external_data_timing_cache(tmp_path: Path) -> None:
+    from markat.resolve.cache import TimingCache
+
+    mod = nn.Linear(8, 8, bias=False).eval()
+    with torch.no_grad():
+        mod.weight.copy_(torch.eye(8))
+    outlier = torch.ones(2, 8)
+    outlier[:, 0] = 100.0
+    tcache = TimingCache(tmp_path / "tcache")
+    pm, rep = export_ponnx(
+        mod,
+        (torch.ones(2, 8),),
+        output_path=tmp_path / "sq.ponnx",
+        external_data_path=tmp_path / "sq.ponnx.data",
+        enable_precision_choices=True,
+        precision_choices=("int8_dynamic",),
+        calibration_data=[outlier],
+        timing_cache=tcache,
+    )
+    assert rep.base_weight_count == len(pm.graph.initializer)
+    assert rep.base_weight_count > 1, "Expected SmoothQuant extra_outer_weights to be emitted"
+    assert rep.warm_start_priors is not None
+    assert model_has_external_tensors(pm) is True
+
+
+def test_r4_f002_range_0_1_01_ort_exact_fp32_parity() -> None:
+    w_lin = np.eye(4, dtype=np.float32)
+    g_rng = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x_f", "w_lin"], ["x_f2"]),
+            helper.make_node(
+                "Constant",
+                [],
+                ["limit_c"],
+                value=numpy_helper.from_array(np.array(1.0, dtype=np.float32), "limit_c"),
+            ),
+            helper.make_node(
+                "Constant",
+                [],
+                ["delta_c"],
+                value=numpy_helper.from_array(np.array(0.1, dtype=np.float32), "delta_c"),
+            ),
+            helper.make_node("Cast", ["start_i64"], ["start_f"], to=TensorProto.FLOAT),
+            helper.make_node("Range", ["start_f", "limit_c", "delta_c"], ["rng_out"]),
+        ],
+        "rng_01_g",
+        [
+            helper.make_tensor_value_info("x_f", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("start_i64", TensorProto.INT64, []),
+        ],
+        [
+            helper.make_tensor_value_info("x_f2", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("rng_out", TensorProto.FLOAT, [10]),
+        ],
+        initializer=[numpy_helper.from_array(w_lin, "w_lin")],
+    )
+    cand_rng = _build_whole_site_precision_candidate(
+        g_rng,
+        precision="fp16",
+        base_weights={"w_lin": torch.from_numpy(w_lin)},
+        recipe_table={},
+        site_recipes={},
+        site_id="sr01",
+        cand_idx=1,
+        act_input_names=["x_f", "start_i64"],
+        weight_names_set={"w_lin"},
+    )
+    assert cand_rng is not None
+    # Materialize recipe weight so ORT can run candidate directly.
+    for node in cand_rng.node:
+        for i, inp in enumerate(node.input):
+            if inp.startswith("__ponnx_w_"):
+                cand_rng.initializer.append(
+                    numpy_helper.from_array(w_lin.astype(np.float16), inp)
+                )
+    rng_node = next(n for n in cand_rng.node if n.op_type == "Range")
+    assert all("norm_fp32" not in inp for inp in rng_node.input)
+    for const_name in ("limit_c", "delta_c"):
+        c_node = next(n for n in cand_rng.node if n.op_type == "Constant" and list(n.output) == [const_name])
+        val_t = next(a.t for a in c_node.attribute if a.name == "value")
+        assert val_t.data_type == TensorProto.FLOAT
+
+    m_ref = helper.make_model(g_rng, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    m_cand = helper.make_model(cand_rng, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    feed = {"x_f": np.ones((1, 4), dtype=np.float32), "start_i64": np.array(0, dtype=np.int64)}
+    ref_out = ort.InferenceSession(m_ref.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[1]
+    cand_out = ort.InferenceSession(m_cand.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[1]
+    assert ref_out.shape == (10,)
+    assert cand_out.shape == (10,)
+    assert np.array_equal(cand_out, ref_out)
+
+
+def test_r4_f003_f004_f012_multidir_cast_initializer_and_value_tensor(tmp_path: Path) -> None:
+    from markat.ponnx.external_data import collect_external_locations
+    from markat.ponnx.materializer import _eliminate_redundant_cast_pairs, _make_cast_value_tensor
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    derived_dir = tmp_path / "derived"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    derived_dir.mkdir()
+
+    arr_a = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    arr_b = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+    (dir_a / "wa.data").write_bytes(arr_a.tobytes())
+    (dir_b / "wb.data").write_bytes(arr_b.tobytes())
+
+    tp_wa = make_external_tensor_proto("wa", TensorProto.FLOAT, [4], "wa.data", 0, arr_a.nbytes)
+    tp_wb = make_external_tensor_proto("wb", TensorProto.FLOAT, [4], "wb.data", 0, arr_b.nbytes)
+    g_multi = helper.make_graph(
+        [
+            helper.make_node("Cast", ["wa"], ["wa_f16"], to=TensorProto.FLOAT16),
+            helper.make_node("Cast", ["wb"], ["wb_f16"], to=TensorProto.FLOAT16),
+            helper.make_node("Add", ["wa_f16", "wb_f16"], ["y"]),
+        ],
+        "multi_dir_g",
+        [],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [4])],
+        initializer=[tp_wa, tp_wb],
+    )
+    store = ExternalWeightStore(
+        g_multi,
+        base_dir=None,
+        base_dirs={"wa.data": dir_a, "wb.data": dir_b},
+        derived_path=derived_dir / "derived.data",
+    )
+    # F-003: _make_cast_initializer resolves per-location base dir from weight_store.
+    cast_a = _make_cast_initializer(
+        tp_wa, "wa_cast", "fp16", TensorProto.FLOAT16, base_dir=None, weight_store=store, keep_external_data=True
+    )
+    cast_b = _make_cast_initializer(
+        tp_wb, "wb_cast", "fp16", TensorProto.FLOAT16, base_dir=None, weight_store=store, keep_external_data=True
+    )
+    np.testing.assert_array_equal(
+        tensor_proto_to_torch(cast_a, base_dir=derived_dir).numpy(),
+        arr_a.astype(np.float16),
+    )
+    np.testing.assert_array_equal(
+        tensor_proto_to_torch(cast_b, base_dir=derived_dir).numpy(),
+        arr_b.astype(np.float16),
+    )
+
+    # F-003: _eliminate_redundant_cast_pairs with multi-dir store.
+    _eliminate_redundant_cast_pairs(
+        g_multi, base_dir=None, weight_store=store, keep_external_data=True
+    )
+    m_multi = helper.make_model(g_multi, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    out_onnx = tmp_path / "out_multi" / "model.onnx"
+    write_model_external_streaming(
+        m_multi,
+        out_onnx,
+        source_dirs={"wa.data": dir_a, "wb.data": dir_b, "derived.data": derived_dir},
+    )
+    out_vals = ort.InferenceSession(str(out_onnx), providers=["CPUExecutionProvider"]).run(None, {})[0]
+    np.testing.assert_array_equal(out_vals, (arr_a + arr_b).astype(np.float16))
+
+    # F-004: identical relative filename 'c.data' in dir_a vs dir_b must NOT collide.
+    (dir_a / "c.data").write_bytes(arr_a.tobytes())
+    (dir_b / "c.data").write_bytes(arr_b.tobytes())
+    tp_ca = make_external_tensor_proto("c_a", TensorProto.FLOAT, [4], "c.data", 0, arr_a.nbytes)
+    tp_cb = make_external_tensor_proto("c_b", TensorProto.FLOAT, [4], "c.data", 0, arr_b.nbytes)
+    shared_store = ExternalWeightStore(
+        helper.make_graph([], "empty", [], []),
+        base_dir=None,
+        derived_path=derived_dir / "shared.data",
+    )
+    vc_a = _make_cast_value_tensor(
+        tp_ca, "fp16", TensorProto.FLOAT16, base_dir=dir_a, weight_store=shared_store, keep_external_data=True
+    )
+    vc_b = _make_cast_value_tensor(
+        tp_cb, "fp16", TensorProto.FLOAT16, base_dir=dir_b, weight_store=shared_store, keep_external_data=True
+    )
+    assert vc_a.name != vc_b.name
+    np.testing.assert_array_equal(
+        tensor_proto_to_torch(vc_a, base_dir=derived_dir).numpy(),
+        arr_a.astype(np.float16),
+    )
+    np.testing.assert_array_equal(
+        tensor_proto_to_torch(vc_b, base_dir=derived_dir).numpy(),
+        arr_b.astype(np.float16),
+    )
+
+    # F-012: materializing into dir_a with an unused derived store in derived_dir
+    # must NOT spuriously trigger write_model_external_streaming.
+    (dir_a / "m.data").write_bytes(arr_a.tobytes())
+    tp_m = make_external_tensor_proto("wm", TensorProto.FLOAT, [4], "m.data", 0, arr_a.nbytes)
+    m_plain = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Add", ["x", "wm"], ["y"])],
+            "plain_ext",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+            initializer=[tp_m],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    plain_store = ExternalWeightStore(
+        m_plain.graph, base_dir=dir_a, derived_path=derived_dir / "unused.data"
+    )
+    mat_out = dir_a / "m_out.onnx"
+    mat_m, _ = materialize_onnx(
+        m_plain,
+        {},
+        base_dir=dir_a,
+        output_path=mat_out,
+        keep_external_data=True,
+        derived_weight_store=plain_store,
+        check_model=False,
+    )
+    assert collect_external_locations(mat_m) == ["m.data"]
+    assert not (dir_a / "m_out.onnx.data").exists()
+
+
+def test_r4_f005_f007_protobuf_fields_function_attr_proto_and_hash_collisions(tmp_path: Path) -> None:
+    from markat.ponnx.external_data import (
+        collect_external_locations,
+        model_has_external_tensors,
+        model_total_weight_bytes,
+    )
+    from markat.ponnx.verifier import _compute_structural_hash
+
+    big_t = numpy_helper.from_array(np.arange(512, dtype=np.float32), "fn_attr_big")
+    fn = helper.make_function(
+        domain="custom.dom",
+        fname="my_fn",
+        inputs=["x"],
+        outputs=["y"],
+        nodes=[helper.make_node("Identity", ["x"], ["y"], name="id0")],
+        opset_imports=[helper.make_opsetid("", 17)],
+        doc_string="fn doc",
+    )
+    if hasattr(fn, "overload"):
+        fn.overload = "ov1"
+    if hasattr(fn, "attribute_proto"):
+        ap = fn.attribute_proto.add()
+        ap.name = "big_default"
+        ap.type = onnx.AttributeProto.TENSOR
+        ap.t.CopyFrom(big_t)
+    if hasattr(fn, "value_info"):
+        fn.value_info.append(helper.make_tensor_value_info("y", TensorProto.FLOAT, [4]))
+    if hasattr(fn, "metadata_props"):
+        p = fn.metadata_props.add()
+        p.key = "fn_meta"
+        p.value = "v1"
+
+    n = helper.make_node("Identity", ["x"], ["y"], name="n0")
+    if hasattr(n, "overload"):
+        n.overload = "node_ov"
+    if hasattr(n, "device_configurations"):
+        dc = n.device_configurations.add()
+        dc.configuration_id = "cfg_cpu"
+    g = helper.make_graph(
+        [n],
+        "g_full",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+        initializer=[numpy_helper.from_array(np.ones(512, dtype=np.float32), "w_big")],
+    )
+    if hasattr(g, "metadata_props"):
+        gp = g.metadata_props.add()
+        gp.key = "g_meta"
+        gp.value = "gv1"
+
+    m = helper.make_model(
+        g,
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom.dom", 1)],
+        functions=[fn],
+    )
+    if hasattr(m, "training_info"):
+        ti = m.training_info.add()
+        ti.initialization.name = "init_ti"
+    if hasattr(m, "configuration"):
+        cfg = m.configuration.add()
+        cfg.name = "cfg0"
+
+    # Spill inline model and verify ALL protobuf fields + fn.attribute_proto survive.
+    with DiskBackedWorkspace() as ws:
+        spilled = ws.spill_inline_model(m)
+        assert model_has_external_tensors(spilled) is True
+        locs = collect_external_locations(spilled)
+        assert len(locs) == 1
+        assert spilled.functions[0].attribute_proto[0].t.data_location == TensorProto.EXTERNAL
+        assert spilled.graph.metadata_props[0].value == "gv1"
+        assert spilled.functions[0].overload == "ov1"
+        assert spilled.functions[0].doc_string == "fn doc"
+        assert spilled.functions[0].metadata_props[0].value == "v1"
+        assert spilled.graph.node[0].device_configurations[0].configuration_id == "cfg_cpu"
+        assert spilled.training_info[0].initialization.name == "init_ti"
+        assert spilled.configuration[0].name == "cfg0"
+        assert model_total_weight_bytes(spilled, base_dir=ws.work_dir) >= 4096
+
+        out_path = tmp_path / "streamed" / "model.onnx"
+        write_model_external_streaming(spilled, out_path, source_dir=ws.work_dir)
+        reloaded = onnx.load(str(out_path), load_external_data=False)
+        assert reloaded.graph.metadata_props[0].value == "gv1"
+        assert reloaded.functions[0].attribute_proto[0].t.data_location == TensorProto.EXTERNAL
+        assert reloaded.graph.node[0].device_configurations[0].configuration_id == "cfg_cpu"
+        assert reloaded.training_info[0].initialization.name == "init_ti"
+        assert reloaded.configuration[0].name == "cfg0"
+
+    # Validate catches unsafe external location inside FunctionProto.attribute_proto.
+    m_bad = onnx.ModelProto()
+    m_bad.CopyFrom(m)
+    m_bad.functions[0].attribute_proto[0].t.CopyFrom(
+        make_external_tensor_proto("evil", TensorProto.FLOAT, [4], "../escape.data", 0, 16)
+    )
+    bad_rep = validate_ponnx(m_bad, raise_on_error=False)
+    assert not bad_rep.valid
+    assert any(i.code == "INVALID_EXTERNAL_DATA_PATH" and "attribute_proto" in i.location for i in bad_rep.issues)
+
+    # F-007: Hash distinguishes every newly included field.
+    base_h = _compute_structural_hash(m)
+    for label, mutator in (
+        ("fn_overload", lambda x: setattr(x.functions[0], "overload", "ov2")),
+        ("fn_doc", lambda x: setattr(x.functions[0], "doc_string", "changed")),
+        ("fn_attr_proto", lambda x: setattr(x.functions[0].attribute_proto[0], "name", "other_attr")),
+        ("fn_vi", lambda x: setattr(x.functions[0].value_info[0], "name", "z")),
+        ("fn_meta", lambda x: setattr(x.functions[0].metadata_props[0], "value", "v2")),
+        ("g_meta", lambda x: setattr(x.graph.metadata_props[0], "value", "gv2")),
+        ("n_overload", lambda x: setattr(x.graph.node[0], "overload", "node_ov2")),
+    ):
+        mc = onnx.ModelProto()
+        mc.CopyFrom(m)
+        mutator(mc)
+        assert _compute_structural_hash(mc) != base_h, f"Hash collision on {label}"
+
+
+def test_r4_f006_onnx_importer_sparse_init_fp16_skipped() -> None:
+    sp = onnx.SparseTensorProto()
+    sp.values.CopyFrom(numpy_helper.from_array(np.array([1.0, 2.0], dtype=np.float32), "sp_w"))
+    sp.indices.CopyFrom(numpy_helper.from_array(np.array([0, 1], dtype=np.int64), "sp_i"))
+    sp.dims.extend([2])
+    m_sp = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Add", ["x", "sp_w"], ["y"]),
+                helper.make_node("Cast", ["sp_i"], ["idx_f"], to=TensorProto.FLOAT),
+            ],
+            "imp_sp_fp16",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+            [
+                helper.make_tensor_value_info("y", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("idx_f", TensorProto.FLOAT, [2]),
+            ],
+            sparse_initializer=[sp],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    ponnx_sp, rep_sp = import_onnx_to_ponnx(m_sp, precision_choices=("fp16",))
+    assert rep_sp is not None and rep_sp.valid
+    assert not any(n.domain == PONNX_DOMAIN for n in ponnx_sp.graph.node)
+
+
+def test_r4_f008_f010_f011_fidelity_nonfinite_single_walk_and_unsafe_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from markat.ponnx import verifier as verifier_mod
+    from markat.ponnx.external_data import UnsafeExternalDataPathError, _resolve_external_path
+
+    # F-008: [1e308] vs [-1e308] overflows max_abs / mean_abs difference -> rejected as non-finite.
+    m_ov, err_ov = _compute_output_fidelity(
+        [np.array([1e308], dtype=np.float64)],
+        [np.array([-1e308], dtype=np.float64)],
+    )
+    assert err_ov != "" and "non-finite" in err_ov.lower()
+    assert m_ov.sqnr_db == float("-inf")
+
+    # F-010: verify_ponnx walks _collect_choice_sites only once.
+    calls = 0
+    orig_collect = verifier_mod._collect_choice_sites
+
+    def _counting_collect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return orig_collect(*args, **kwargs)
+
+    monkeypatch.setattr(verifier_mod, "_collect_choice_sites", _counting_collect)
+    pm, _ = export_ponnx(nn.Linear(4, 4, bias=False).eval(), (torch.randn(1, 4),), max_k=2)
+    vrep = verifier_mod.verify_ponnx(pm)
+    assert vrep.passed is True
+    assert calls == 1
+
+    # F-011: Dedicated UnsafeExternalDataPathError subclass raised on traversal/escape.
+    bad_tp = make_external_tensor_proto("bad", TensorProto.FLOAT, [1], "../evil.data", 0, 4)
+    with pytest.raises(UnsafeExternalDataPathError):
+        parse_external_data_info(bad_tp)
+    with pytest.raises(UnsafeExternalDataPathError):
+        _resolve_external_path(tmp_path, "../evil.data")
+    assert issubclass(UnsafeExternalDataPathError, ValueError)

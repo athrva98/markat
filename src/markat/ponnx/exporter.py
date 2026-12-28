@@ -4705,11 +4705,96 @@ def _build_whole_site_precision_candidate(
                     if out_name:
                         known_elem_types[out_name] = src_dt
 
+    # Propagate FP32-promoted Range nodes and their upstream Cast / Constant /
+    # ConstantOfShape inputs to a fixed point before the rewrite loop so Range
+    # arguments never round-trip through FP16.
+    producer_by_out: dict[str, int] = {}
+    for n_idx, orig in enumerate(src_graph.node):
+        for o in orig.output:
+            if o:
+                producer_by_out[o] = n_idx
+
     fp32_norm_input_names: set[str] = set()
-    for n_idx in fp32_norm_node_idxs:
-        for inp in src_graph.node[n_idx].input:
-            if inp:
-                fp32_norm_input_names.add(inp)
+    pre_fp32_norm_outputs: set[str] = set()
+    pre_preserved_cast_outputs: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for n_idx in fp32_norm_node_idxs:
+            for inp in src_graph.node[n_idx].input:
+                if inp and inp not in fp32_norm_input_names:
+                    fp32_norm_input_names.add(inp)
+                    changed = True
+            for o in src_graph.node[n_idx].output:
+                if o and o not in pre_fp32_norm_outputs:
+                    pre_fp32_norm_outputs.add(o)
+                    changed = True
+        for n_idx, orig in enumerate(src_graph.node):
+            if orig.op_type == "Cast":
+                orig_to_float = any(
+                    attr.name == "to" and attr.i == TensorProto.FLOAT for attr in orig.attribute
+                )
+                if not orig_to_float or n_idx in fp32_norm_node_idxs:
+                    continue
+                feeds_fp32 = any(
+                    o in keep_fp32_names or o in fp32_norm_input_names for o in orig.output
+                )
+                src_dt = known_elem_types.get(orig.input[0]) if orig.input else None
+                src_is_non_float = src_dt in _cast_preserve_source_dtypes or (
+                    bool(orig.input) and orig.input[0] in pre_fp32_norm_outputs
+                )
+                if feeds_fp32 or src_is_non_float:
+                    for o in orig.output:
+                        if o and o not in pre_preserved_cast_outputs:
+                            pre_preserved_cast_outputs.add(o)
+                            changed = True
+            elif orig.op_type == "Range" and n_idx not in fp32_norm_node_idxs:
+                if (
+                    any(
+                        inp in pre_fp32_norm_outputs
+                        or inp in pre_preserved_cast_outputs
+                        or inp in keep_fp32_names
+                        for inp in orig.input
+                        if inp
+                    )
+                    and not any(_is_non_float_tensor(inp) for inp in orig.input if inp)
+                ):
+                    fp32_norm_node_idxs.add(n_idx)
+                    changed = True
+        # Walk upstream from promoted Range nodes (and any newly kept Cast/Constant/ConstantOfShape)
+        # so their FP32 argument producers stay FP32 without downcast/upcast round-tripping.
+        worklist: list[str] = [
+            inp
+            for n_idx in fp32_norm_node_idxs
+            if src_graph.node[n_idx].op_type == "Range"
+            for inp in src_graph.node[n_idx].input
+            if inp and not _is_non_float_tensor(inp)
+        ]
+        seen_up: set[str] = set()
+        while worklist:
+            t_name = worklist.pop()
+            if t_name in seen_up:
+                continue
+            seen_up.add(t_name)
+            p_idx = producer_by_out.get(t_name)
+            if p_idx is None:
+                continue
+            p_node = src_graph.node[p_idx]
+            if p_node.op_type in ("Constant", "ConstantOfShape"):
+                if t_name not in keep_fp32_names:
+                    keep_fp32_names.add(t_name)
+                    changed = True
+            elif p_node.op_type == "Cast":
+                orig_to_float = any(
+                    attr.name == "to" and attr.i == TensorProto.FLOAT for attr in p_node.attribute
+                )
+                if orig_to_float:
+                    if t_name not in keep_fp32_names:
+                        keep_fp32_names.add(t_name)
+                        changed = True
+                    for up_inp in p_node.input:
+                        if up_inp and not _is_non_float_tensor(up_inp):
+                            worklist.append(up_inp)
 
     # Also rewrite Constant nodes with FLOAT tensor payloads.
     out_set = set(float_outputs)
@@ -4768,19 +4853,6 @@ def _build_whole_site_precision_candidate(
                 and value_attr.t.data_location != TensorProto.EXTERNAL
             ):
                 value_attr.t.CopyFrom(_cast_fp32_tensor_proto(value_attr.t))
-        if (
-            cloned.op_type == "Range"
-            and not is_fp32_norm
-            and any(
-                inp in fp32_norm_outputs
-                or inp in preserved_fp32_cast_outputs
-                or inp in keep_fp32_names
-                for inp in orig.input
-                if inp
-            )
-            and not any(_is_non_float_tensor(inp) for inp in orig.input if inp)
-        ):
-            is_fp32_norm = True
         if is_fp32_norm:
             for i, inp in enumerate(cloned.input):
                 if not inp:
@@ -5635,7 +5707,7 @@ def export_ponnx(
             else HardwareFingerprint.detect(ep_name=profile.name)
         )
         warm_start_priors = timing_cache.warm_start_priors(
-            model_proto, hw_fp, provider_options=(), base_weights=base_weights
+            model_proto, hw_fp, provider_options=(), base_weights=all_outer_weights
         )
 
     report = ExportPonnXReport(

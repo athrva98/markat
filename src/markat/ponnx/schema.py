@@ -455,14 +455,20 @@ def _validate_external_tensor(
 ) -> None:
     if tensor.data_location != TensorProto.EXTERNAL:
         return
-    from markat.ponnx.external_data import _resolve_external_path, parse_external_data_info
+    from markat.ponnx.external_data import (
+        UnsafeExternalDataPathError,
+        _resolve_external_path,
+        parse_external_data_info,
+    )
 
     state.external_tensor_count += 1
     try:
         info = parse_external_data_info(tensor)
+    except UnsafeExternalDataPathError as exc:
+        state.add("INVALID_EXTERNAL_DATA_PATH", str(exc), location)
+        return
     except ValueError as exc:
-        code = "INVALID_EXTERNAL_DATA_PATH" if "unsafe location" in str(exc) else "INVALID_EXTERNAL_DATA"
-        state.add(code, str(exc), location)
+        state.add("INVALID_EXTERNAL_DATA", str(exc), location)
         return
     if info is None:
         return
@@ -736,6 +742,29 @@ def _validate_sparse_tensor(
     _validate_external_tensor(sp.indices, base_dir, f"{location}.indices", state)
 
 
+def _validate_attribute(
+    attr: AttributeProto,
+    attr_loc: str,
+    base_dir: Path | None,
+    state: _ValidationState,
+) -> None:
+    if attr.type == AttributeProto.TENSOR:
+        _validate_external_tensor(attr.t, base_dir, attr_loc, state)
+    elif attr.type == AttributeProto.TENSORS:
+        for t_idx, t in enumerate(attr.tensors):
+            _validate_external_tensor(t, base_dir, f"{attr_loc}[{t_idx}]", state)
+    elif attr.type == AttributeProto.SPARSE_TENSOR:
+        _validate_sparse_tensor(attr.sparse_tensor, base_dir, attr_loc, state)
+    elif attr.type == AttributeProto.SPARSE_TENSORS:
+        for s_idx, sp in enumerate(attr.sparse_tensors):
+            _validate_sparse_tensor(sp, base_dir, f"{attr_loc}[{s_idx}]", state)
+    elif attr.type == AttributeProto.GRAPH:
+        _validate_graph(attr.g, attr_loc, base_dir, state)
+    elif attr.type == AttributeProto.GRAPHS:
+        for g_idx, sub_g in enumerate(attr.graphs):
+            _validate_graph(sub_g, f"{attr_loc}[{g_idx}]", base_dir, state)
+
+
 def _validate_node_attributes(
     node: NodeProto,
     node_loc: str,
@@ -743,21 +772,7 @@ def _validate_node_attributes(
     state: _ValidationState,
 ) -> None:
     for attr in node.attribute:
-        if attr.type == AttributeProto.TENSOR:
-            _validate_external_tensor(attr.t, base_dir, f"{node_loc}.{attr.name}", state)
-        elif attr.type == AttributeProto.TENSORS:
-            for t_idx, t in enumerate(attr.tensors):
-                _validate_external_tensor(t, base_dir, f"{node_loc}.{attr.name}[{t_idx}]", state)
-        elif attr.type == AttributeProto.SPARSE_TENSOR:
-            _validate_sparse_tensor(attr.sparse_tensor, base_dir, f"{node_loc}.{attr.name}", state)
-        elif attr.type == AttributeProto.SPARSE_TENSORS:
-            for s_idx, sp in enumerate(attr.sparse_tensors):
-                _validate_sparse_tensor(sp, base_dir, f"{node_loc}.{attr.name}[{s_idx}]", state)
-        elif attr.type == AttributeProto.GRAPH:
-            _validate_graph(attr.g, f"{node_loc}.{attr.name}", base_dir, state)
-        elif attr.type == AttributeProto.GRAPHS:
-            for g_idx, sub_g in enumerate(attr.graphs):
-                _validate_graph(sub_g, f"{node_loc}.{attr.name}[{g_idx}]", base_dir, state)
+        _validate_attribute(attr, f"{node_loc}.{attr.name}", base_dir, state)
 
 
 def _validate_graph(
@@ -833,6 +848,15 @@ def validate_ponnx(
         _validate_graph(model.graph, "graph", resolved_dir, state)
         for fn_idx, fn in enumerate(model.functions):
             fn_label = fn.name or f"#{fn_idx}"
+            if hasattr(fn, "attribute_proto"):
+                for a_idx, attr in enumerate(fn.attribute_proto):
+                    attr_label = attr.name or f"#{a_idx}"
+                    _validate_attribute(
+                        attr,
+                        f"functions[{fn_label}].attribute_proto[{attr_label}]",
+                        resolved_dir,
+                        state,
+                    )
             for n_idx, node in enumerate(fn.node):
                 n_label = node.name or f"#{n_idx}"
                 _validate_node_attributes(

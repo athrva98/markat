@@ -28,6 +28,7 @@ from markat.ponnx.external_data import (
     ExternalWeightStore,
     collect_external_locations,
     model_has_external_tensors,
+    stream_external_tensor_to_hash,
     tensor_proto_to_torch,
     validate_external_locations,
     write_model_external_streaming,
@@ -865,15 +866,17 @@ def _make_cast_initializer(
                 "keep_external_data=True and derived_weight_store is None"
             )
         effective_base = base_dir
-        if (
-            weight_store is not None
-            and src_init.name
-            and weight_store.is_derived(src_init.name)
-            and weight_store.derived_path is not None
-        ):
-            effective_base = weight_store.derived_path.parent
-        elif effective_base is None and weight_store is not None:
-            effective_base = weight_store.base_dir
+        if weight_store is not None:
+            if (
+                src_init.name
+                and weight_store.is_derived(src_init.name)
+                and weight_store.derived_path is not None
+            ):
+                effective_base = weight_store.derived_path.parent
+            else:
+                ws_base = weight_store._base_dir_for_proto(src_init)
+                if ws_base is not None:
+                    effective_base = ws_base
         cast_t = tensor_proto_to_torch(src_init, base_dir=effective_base)
         if (
             target_dtype == onnx.TensorProto.FLOAT16
@@ -935,9 +938,29 @@ def _make_cast_value_tensor(
     hasher.update(f"{prec_tag}:{int(target_dtype)}:{int(src_tensor.data_type)}:".encode("utf-8"))
     hasher.update(json.dumps([int(d) for d in src_tensor.dims]).encode("utf-8"))
     if src_tensor.data_location == TensorProto.EXTERNAL:
-        ext_items = sorted((e.key, e.value) for e in src_tensor.external_data)
-        hasher.update(b":ext:")
-        hasher.update(json.dumps(ext_items, separators=(",", ":")).encode("utf-8"))
+        effective_base = base_dir
+        if weight_store is not None:
+            if (
+                src_tensor.name
+                and weight_store.is_derived(src_tensor.name)
+                and weight_store.derived_path is not None
+            ):
+                effective_base = weight_store.derived_path.parent
+            else:
+                ws_base = weight_store._base_dir_for_proto(src_tensor)
+                if ws_base is not None:
+                    effective_base = ws_base
+        hashed = False
+        if effective_base is not None:
+            content_hasher = hashlib.sha256()
+            hashed = stream_external_tensor_to_hash(content_hasher, src_tensor, effective_base)
+            if hashed:
+                hasher.update(b":ext_content:")
+                hasher.update(content_hasher.digest())
+        if not hashed:
+            ext_items = sorted((e.key, e.value) for e in src_tensor.external_data)
+            hasher.update(b":ext:")
+            hasher.update(json.dumps(ext_items, separators=(",", ":")).encode("utf-8"))
     else:
         hasher.update(b":inline:")
         if src_tensor.raw_data:
@@ -1776,8 +1799,6 @@ def materialize_onnx(
                 source_dirs_map[loc] = derived_weight_store._base_dirs[loc]
             elif resolved_dir is not None:
                 source_dirs_map[loc] = resolved_dir
-        if derived_loc is not None and derived_parent is not None and derived_loc not in source_dirs_map:
-            source_dirs_map[derived_loc] = derived_parent
 
     used_external_data = False
     saved_output_path: str | None = None
