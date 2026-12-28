@@ -3905,6 +3905,7 @@ def export_ponnx(
     num_workers: int | None = None,
     calibration_data: Sequence[Any] | None = None,
     probe_ep: bool = False,
+    portable: bool = False,
 ) -> tuple[ModelProto, ExportPonnXReport]:
     """Export a PyTorch model's e-graph Pareto frontier to a validated ``.ponnx`` ``ModelProto``.
 
@@ -3943,8 +3944,25 @@ def export_ponnx(
     recipe_table: dict[str, WeightRecipe] = {}
     modules = dict(gm.named_modules())
 
-    if enable_precision_choices:
-        if precision_choices is not None:
+    _portable_precisions: tuple[str, ...] = ("fp16", "int8_dynamic", "int8_static_qdq")
+    _precision_dialects: dict[str, str] = {
+        "fp16": "fp16",
+        "bf16": "bf16",
+        "int8_dynamic": "ort_dynamic_int8",
+        "int8_static_qdq": "static_qdq_int8",
+        "int8_qdq": "weight_only_qdq_int8",
+    }
+
+    effective_enable_precision = enable_precision_choices or portable
+    if effective_enable_precision:
+        if portable:
+            merged_precs = list(_portable_precisions)
+            if precision_choices is not None:
+                for prec in precision_choices:
+                    if prec not in merged_precs:
+                        merged_precs.append(prec)
+            resolved_prec_list = tuple(merged_precs)
+        elif precision_choices is not None:
             resolved_prec_list = tuple(precision_choices)
         else:
             resolved_prec_list = tuple(profile.ponnx_precision_candidates)
@@ -3957,7 +3975,14 @@ def export_ponnx(
     else:
         resolved_prec_list = ()
 
-    use_static_qdq = max_k > 1 and enable_precision_choices and ("int8_static_qdq" in resolved_prec_list)
+    effective_max_k = (
+        max(max_k, 1 + 1 + len(resolved_prec_list)) if portable else max_k
+    )
+    use_static_qdq = (
+        effective_max_k > 1
+        and effective_enable_precision
+        and ("int8_static_qdq" in resolved_prec_list)
+    )
     act_ranges: dict[str, tuple[float, float]] | None = None
     captured_site_inputs: dict[str, list[np.ndarray]] = {}
     if use_static_qdq:
@@ -4004,7 +4029,7 @@ def export_ponnx(
             seen_cache_keys.add(cache_key)
             lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
             lifted_by_site[site.site_id] = lifted
-            if max_k > 1 and lifted.sink_cids:
+            if effective_max_k > 1 and lifted.sink_cids:
                 search_jobs.append((site.site_id, lifted))
 
     # Phase 2: Parallel GIL-released Rust e-graph saturation + Pareto-K search
@@ -4022,7 +4047,7 @@ def export_ponnx(
                     cost_model,
                     egraph_max_iterations=egraph_max_iterations,
                     egraph_node_limit=egraph_node_limit,
-                    max_k=max_k,
+                    max_k=effective_max_k,
                     max_expansions=max_expansions,
                     inner_threads=inner_threads,
                 )
@@ -4038,7 +4063,7 @@ def export_ponnx(
                 cost_model,
                 egraph_max_iterations=egraph_max_iterations,
                 egraph_node_limit=egraph_node_limit,
-                max_k=max_k,
+                max_k=effective_max_k,
                 max_expansions=max_expansions,
                 inner_threads=inner_threads,
             )
@@ -4098,21 +4123,27 @@ def export_ponnx(
         )
 
         candidates_graphs: list[GraphProto] = [base_graph]
-        candidate_meta: list[dict[str, Any]] = [
-            {"is_baseline": True, "cost_vec": [0.0, 0.0, 0.0, 0.0, 0.0], "exact": True, "expansions": 0}
-        ]
+        base_meta: dict[str, Any] = {
+            "is_baseline": True,
+            "cost_vec": [0.0, 0.0, 0.0, 0.0, 0.0],
+            "exact": True,
+            "expansions": 0,
+        }
+        if portable:
+            base_meta["dialect"] = "fp32"
+        candidate_meta: list[dict[str, Any]] = [base_meta]
 
         site_recipes: dict[str, WeightRecipe] = {}
         struct_graphs: list[tuple[GraphProto, list[float], set[str]]] = []
         base_out_types = [o.type.tensor_type.elem_type for o in base_graph.output]
-        if max_k > 1 and enable_precision_choices and resolved_prec_list:
+        if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
             n_prec = len(resolved_prec_list)
-            if max_k - 1 >= 2 * n_prec + 1:
-                struct_cap = max_k - 1 - 2 * n_prec
+            if effective_max_k - 1 >= 2 * n_prec + 1:
+                struct_cap = effective_max_k - 1 - 2 * n_prec
             else:
-                struct_cap = max(0, max_k - 1 - n_prec)
+                struct_cap = max(0, effective_max_k - 1 - n_prec)
         else:
-            struct_cap = max(0, max_k - 1)
+            struct_cap = max(0, effective_max_k - 1)
 
         if struct_cap > 0 and site.site_id in search_results:
             island, pareto = search_results[site.site_id]
@@ -4179,6 +4210,8 @@ def export_ponnx(
                             "exact": bool(cand.exact),
                             "expansions": int(cand.expansions),
                         }
+                        if portable:
+                            meta_entry["dialect"] = "fp32_struct"
                         if use_surrogate:
                             from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
 
@@ -4195,7 +4228,7 @@ def export_ponnx(
             if island is not None and island.nodes and island.roots and pareto:
                 candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
 
-        if max_k > 1 and enable_precision_choices and resolved_prec_list:
+        if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
             # Always emit precision candidates on base_graph first so structural
             # alternatives can never starve FP16/BF16/INT8; if slots remain and
             # a structural candidate exists, also emit precision on that variant.
@@ -4207,7 +4240,7 @@ def export_ponnx(
                 prec_sources.append(("structural", s_graph, list(s_cv), s_weights))
 
             for src_label, src_graph, src_cv, src_weights in prec_sources:
-                if len(candidates_graphs) >= max_k:
+                if len(candidates_graphs) >= effective_max_k:
                     break
                 site_act_ranges = act_ranges
                 if use_static_qdq:
@@ -4222,7 +4255,7 @@ def export_ponnx(
                     if internal_ranges:
                         site_act_ranges = {**(act_ranges or {}), **internal_ranges}
                 for prec in resolved_prec_list:
-                    if len(candidates_graphs) >= max_k:
+                    if len(candidates_graphs) >= effective_max_k:
                         break
                     c_idx = len(candidates_graphs)
                     prec_graph = _build_whole_site_precision_candidate(
@@ -4246,16 +4279,17 @@ def export_ponnx(
                             # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
                             prec_cv = [src_cv[0] * 0.5, src_cv[1] * 0.5, src_cv[2], src_cv[3], src_cv[4] * 0.5]
                         candidates_graphs.append(prec_graph)
-                        candidate_meta.append(
-                            {
-                                "is_baseline": False,
-                                "precision": prec,
-                                "precision_source": src_label,
-                                "cost_vec": prec_cv,
-                                "exact": True,
-                                "expansions": 0,
-                            }
-                        )
+                        prec_meta: dict[str, Any] = {
+                            "is_baseline": False,
+                            "precision": prec,
+                            "precision_source": src_label,
+                            "cost_vec": prec_cv,
+                            "exact": True,
+                            "expansions": 0,
+                        }
+                        if portable:
+                            prec_meta["dialect"] = _precision_dialects.get(prec, prec)
+                        candidate_meta.append(prec_meta)
 
         if len(candidates_graphs) == 1 or base_w_names == lifted.weight_names:
             group_cache[cache_key] = (

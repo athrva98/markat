@@ -14,6 +14,10 @@ from markat.resolve.cache import (
     extract_input_shapes,
     extract_op_signature,
 )
+from markat.resolve.legality import (
+    extract_backend_preferred_seeds,
+    filter_candidates_for_backend,
+)
 from markat.resolve.pipeline import (
     ResolvePipelineResult,
     replay_lock,
@@ -62,10 +66,12 @@ __all__ = [
     "build_trt_provider_options",
     "canonical_ep_name",
     "canonical_model_hash",
+    "extract_backend_preferred_seeds",
     "extract_choice_group_candidates",
     "extract_input_shapes",
     "extract_op_signature",
     "extract_trt_boundary_seeds",
+    "filter_candidates_for_backend",
     "is_trt_backend",
     "prune_trt_candidates",
     "replay_lock",

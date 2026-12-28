@@ -312,9 +312,45 @@ class TargetBackendProfile:
         return cls.from_yaml("cuda_gpu")
 
     @classmethod
+    def tensorrt_gpu(cls) -> TargetBackendProfile:
+        """NVIDIA TensorRT EP GPU profile backed by ``targets/tensorrt_gpu.yaml``."""
+        return cls.from_yaml("tensorrt_gpu")
+
+    @classmethod
     def tpu_xla(cls) -> TargetBackendProfile:
         """TPU / XLA profile backed by ``targets/tpu_xla.yaml``."""
         return cls.from_yaml("tpu_xla")
+
+    @classmethod
+    def for_backend(cls, backend_or_ep: str) -> TargetBackendProfile:
+        """Resolve a backend alias or ONNX Runtime EP name to its ``TargetBackendProfile``."""
+        if not isinstance(backend_or_ep, str) or not backend_or_ep.strip():
+            raise ValueError(f"Unknown backend or execution provider: {backend_or_ep!r}")
+        key = backend_or_ep.strip().lower()
+        if key in ("cpu", "mlas", "cpu_mlas", "cpuexecutionprovider"):
+            return cls.mlas_cpu()
+        if key in ("openvino", "cpu_openvino", "openvinoexecutionprovider"):
+            return cls.openvino_ep_cpu()
+        if key in ("cuda", "gpu_cuda", "cudaexecutionprovider"):
+            return cls.cuda_gpu()
+        if key in ("trt", "tensorrt", "gpu_trt", "tensorrtexecutionprovider"):
+            return cls.tensorrt_gpu()
+        if key in (
+            "tpu",
+            "xla",
+            "jax",
+            "tpu_xla",
+            "jax_xla",
+            "xlaexecutionprovider",
+            "jaxxlaexecutionprovider",
+        ):
+            return cls.tpu_xla()
+        if key in ("qnn", "qnnexecutionprovider"):
+            return cls.qnn_htp()
+        raise ValueError(
+            f"Unknown backend or execution provider {backend_or_ep!r}; "
+            "expected one of cpu/mlas, openvino, cuda, trt/tensorrt, tpu/xla, qnn"
+        )
 
     @classmethod
     def tensorrt_orin(cls, enable_nvdla_stems: bool = False) -> TargetBackendProfile:
@@ -444,6 +480,8 @@ class TargetBackendProfile:
             reformat_producers=_REFORMAT_PRODUCER_OPS,
             reformat_consumers=_REFORMAT_CONSUMER_OPS,
             reformat_edge_copies=0.0,
+            ponnx_precision_candidates=("fp16", "int8_static_qdq"),
+            qdq_symmetry="asymmetric_static",
         )
 
     @classmethod

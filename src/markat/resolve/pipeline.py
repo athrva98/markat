@@ -15,6 +15,7 @@ import numpy as np
 import onnx
 from onnx import ModelProto, TensorProto
 
+from markat.backends.profiles import TargetBackendProfile, resolve_profile
 from markat.benchmark.oracle import OrtEpOracle, RuntimeOracle, create_oracle
 from markat.ponnx.external_data import (
     DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
@@ -36,6 +37,10 @@ from markat.resolve.cache import (
     TimingCache,
     WarmStartPriors,
     canonical_ep_name,
+)
+from markat.resolve.legality import (
+    extract_backend_preferred_seeds,
+    filter_candidates_for_backend,
 )
 from markat.resolve.screener import (
     Stage1ScreeningResult,
@@ -115,6 +120,89 @@ def _load_validated_ponnx(
     return onnx.load(str(ponnx_path), load_external_data=False)
 
 
+def _apply_legality_and_trt_filters(
+    model: ModelProto,
+    candidates_by_group: Mapping[str, Sequence[ModelProto]],
+    *,
+    canonical_ep: str,
+    active_profile: TargetBackendProfile | None,
+    probe_ep: bool,
+    use_trt: bool,
+    trt_prune_candidates: bool,
+    trt_max_candidates_per_group: int | None,
+    priors: WarmStartPriors,
+) -> tuple[dict[str, list[int]] | None, list[dict[str, int]], int, int, int, int]:
+    """Filter candidates against target YAML legality, intersect TRT pruning, and gather seeds."""
+    allowed_candidates_by_group: dict[str, list[int]] | None = None
+    legality_filtered = 0
+    if active_profile is not None:
+        allowed_candidates_by_group, legality_report = filter_candidates_for_backend(
+            model,
+            candidates_by_group,
+            canonical_ep,
+            target_profile=active_profile,
+            probe_ep=probe_ep,
+        )
+        legality_filtered = int(legality_report["filtered_count"])
+
+    pruned_count = 0
+    trt_scores: dict[str, dict[int, float]] | None = None
+    if use_trt and trt_prune_candidates and trt_max_candidates_per_group is not None:
+        trt_allowed, trt_scores = prune_trt_candidates(
+            candidates_by_group,
+            max_candidates_per_group=trt_max_candidates_per_group,
+            warm_start_priors=priors,
+        )
+        total_cands = sum(len(v) for v in candidates_by_group.values())
+        kept_cands = sum(len(v) for v in trt_allowed.values())
+        pruned_count = total_cands - kept_cands
+        if allowed_candidates_by_group is None:
+            allowed_candidates_by_group = trt_allowed
+        else:
+            intersected: dict[str, list[int]] = {}
+            for gid, legal_idxs in allowed_candidates_by_group.items():
+                trt_set = set(trt_allowed.get(gid, legal_idxs))
+                kept = [idx for idx in legal_idxs if idx == 0 or idx in trt_set]
+                intersected[gid] = kept if kept else [0]
+            allowed_candidates_by_group = intersected
+
+    backend_seeds: list[dict[str, int]] = []
+    if active_profile is not None:
+        backend_seeds = extract_backend_preferred_seeds(
+            model,
+            candidates_by_group,
+            active_profile,
+            allowed_candidates_by_group,
+        )
+
+    trt_seeds: list[dict[str, int]] = []
+    if use_trt:
+        trt_seeds = extract_trt_boundary_seeds(
+            model,
+            candidates_by_group,
+            scores_by_group=trt_scores,
+            allowed_candidates_by_group=allowed_candidates_by_group,
+        )
+
+    extra_seeds: list[dict[str, int]] = []
+    seen_seeds: set[tuple[tuple[str, int], ...]] = set()
+    ordered_groups = list(candidates_by_group.keys())
+    for seed_dict in (*backend_seeds, *trt_seeds):
+        key = tuple((gid, seed_dict.get(gid, 0)) for gid in ordered_groups)
+        if key not in seen_seeds:
+            seen_seeds.add(key)
+            extra_seeds.append(seed_dict)
+
+    return (
+        allowed_candidates_by_group,
+        extra_seeds,
+        legality_filtered,
+        len(backend_seeds),
+        pruned_count,
+        len(trt_seeds),
+    )
+
+
 def resolve_ponnx(
     ponnx: ModelProto | str | Path,
     *,
@@ -146,6 +234,8 @@ def resolve_ponnx(
     trt_prune_candidates: bool = True,
     fallback_to_cpu: bool = False,
     disk_backed_threshold_bytes: int = DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
+    target_profile: TargetBackendProfile | None = None,
+    probe_ep: bool = False,
 ) -> ResolvePipelineResult:
     """Resolve a ``.ponnx`` model end-to-end and emit ``.onnx`` + ``.ponnx.lock.json``."""
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
@@ -168,6 +258,14 @@ def resolve_ponnx(
     )
     canonical_ep = canonical_ep_name(backend)
     use_trt = is_trt_backend(canonical_ep)
+    active_profile: TargetBackendProfile | None
+    if target_profile is not None:
+        active_profile = resolve_profile(target_profile)
+    else:
+        try:
+            active_profile = TargetBackendProfile.for_backend(canonical_ep)
+        except ValueError:
+            active_profile = None
     hw_fp = (
         fingerprint
         if fingerprint is not None
@@ -212,8 +310,11 @@ def resolve_ponnx(
         )
 
         allowed_candidates_by_group: dict[str, list[int]] | None = None
-        trt_seeds: list[dict[str, int]] = []
+        extra_seeds: list[dict[str, int]] = []
+        legality_filtered = 0
+        backend_seed_count = 0
         pruned_count = 0
+        trt_seed_count = 0
 
         if use_disk_backed:
             with DiskBackedWorkspace(base_dir=resolved_base_dir) as workspace:
@@ -231,23 +332,24 @@ def resolve_ponnx(
                     base_weights=base_weights,
                     candidates_by_group=candidates_by_group,
                 )
-                if use_trt:
-                    trt_scores: dict[str, dict[int, float]] | None = None
-                    if trt_prune_candidates and trt_max_candidates_per_group is not None:
-                        allowed_candidates_by_group, trt_scores = prune_trt_candidates(
-                            candidates_by_group,
-                            max_candidates_per_group=trt_max_candidates_per_group,
-                            warm_start_priors=priors,
-                        )
-                        total_cands = sum(len(v) for v in candidates_by_group.values())
-                        kept_cands = sum(len(v) for v in allowed_candidates_by_group.values())
-                        pruned_count = total_cands - kept_cands
-                    trt_seeds = extract_trt_boundary_seeds(
-                        working_model,
-                        candidates_by_group,
-                        scores_by_group=trt_scores,
-                        allowed_candidates_by_group=allowed_candidates_by_group,
-                    )
+                (
+                    allowed_candidates_by_group,
+                    extra_seeds,
+                    legality_filtered,
+                    backend_seed_count,
+                    pruned_count,
+                    trt_seed_count,
+                ) = _apply_legality_and_trt_filters(
+                    working_model,
+                    candidates_by_group,
+                    canonical_ep=canonical_ep,
+                    active_profile=active_profile,
+                    probe_ep=probe_ep,
+                    use_trt=use_trt,
+                    trt_prune_candidates=trt_prune_candidates,
+                    trt_max_candidates_per_group=trt_max_candidates_per_group,
+                    priors=priors,
+                )
                 all_groups_matched = bool(
                     priors.matched_groups
                     and all(count > 0 for count in priors.matched_groups.values())
@@ -292,7 +394,7 @@ def resolve_ponnx(
                     check_output_finite=check_output_finite,
                     min_sqnr_db=min_sqnr_db,
                     min_cosine=min_cosine,
-                    extra_seeds=trt_seeds or None,
+                    extra_seeds=extra_seeds or None,
                     allowed_candidates_by_group=allowed_candidates_by_group,
                     base_dir=workspace.work_dir,
                     disk_workspace=workspace,
@@ -309,23 +411,24 @@ def resolve_ponnx(
                 candidates_by_group=candidates_by_group,
             )
 
-            if use_trt:
-                trt_scores = None
-                if trt_prune_candidates and trt_max_candidates_per_group is not None:
-                    allowed_candidates_by_group, trt_scores = prune_trt_candidates(
-                        candidates_by_group,
-                        max_candidates_per_group=trt_max_candidates_per_group,
-                        warm_start_priors=priors,
-                    )
-                    total_cands = sum(len(v) for v in candidates_by_group.values())
-                    kept_cands = sum(len(v) for v in allowed_candidates_by_group.values())
-                    pruned_count = total_cands - kept_cands
-                trt_seeds = extract_trt_boundary_seeds(
-                    model,
-                    candidates_by_group,
-                    scores_by_group=trt_scores,
-                    allowed_candidates_by_group=allowed_candidates_by_group,
-                )
+            (
+                allowed_candidates_by_group,
+                extra_seeds,
+                legality_filtered,
+                backend_seed_count,
+                pruned_count,
+                trt_seed_count,
+            ) = _apply_legality_and_trt_filters(
+                model,
+                candidates_by_group,
+                canonical_ep=canonical_ep,
+                active_profile=active_profile,
+                probe_ep=probe_ep,
+                use_trt=use_trt,
+                trt_prune_candidates=trt_prune_candidates,
+                trt_max_candidates_per_group=trt_max_candidates_per_group,
+                priors=priors,
+            )
 
             all_groups_matched = bool(
                 priors.matched_groups
@@ -368,7 +471,7 @@ def resolve_ponnx(
                 check_output_finite=check_output_finite,
                 min_sqnr_db=min_sqnr_db,
                 min_cosine=min_cosine,
-                extra_seeds=trt_seeds or None,
+                extra_seeds=extra_seeds or None,
                 allowed_candidates_by_group=allowed_candidates_by_group,
             )
 
@@ -381,6 +484,9 @@ def resolve_ponnx(
             "evaluations_used": stage2_result.evaluations_used,
             "fell_back_to_baseline": stage2_result.fell_back_to_baseline,
             "rejected_for_parity": stage2_result.rejected_for_parity,
+            "target_profile_name": active_profile.name if active_profile is not None else None,
+            "legality_candidates_filtered": legality_filtered,
+            "backend_seeds_generated": backend_seed_count,
         }
         if use_trt:
             lock_metadata.update(
@@ -389,7 +495,7 @@ def resolve_ponnx(
                     "trt_engine_cache_enabled": True,
                     "trt_fp16_enable": bool(trt_fp16_enable),
                     "trt_candidates_pruned": pruned_count,
-                    "trt_seeds_generated": len(trt_seeds),
+                    "trt_seeds_generated": trt_seed_count,
                 }
             )
 
