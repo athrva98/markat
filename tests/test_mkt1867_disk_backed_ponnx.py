@@ -743,6 +743,8 @@ def test_disk_backed_stage2_seeds_pair_swap_and_floor_fallback(tmp_path: Path) -
     attach_weight_recipes(pm, WeightRecipeTable(recipes={}))
 
     class _MockOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(self, target: Any, input_feed: Any, warmup_iters: int = 1, timed_iters: int = 5, enable_profiling: bool = False):
             m = onnx.load(str(target), load_external_data=False) if isinstance(target, (Path, str)) else target
             ops = tuple(n.op_type for n in m.graph.node if n.name.startswith(("sa__", "sb__")))
@@ -818,6 +820,8 @@ def test_disk_backed_stage2_seeds_pair_swap_and_floor_fallback(tmp_path: Path) -
 
     # Pair-swap win, coordinate-descent budget stop, and parity rejection fallback.
     class _PairSwapOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(self, target: Any, input_feed: Any, warmup_iters: int = 1, timed_iters: int = 5, enable_profiling: bool = False):
             m = onnx.load(str(target), load_external_data=False) if isinstance(target, (Path, str)) else target
             ops = tuple(n.op_type for n in m.graph.node if n.name.startswith(("sa__", "sb__")))
