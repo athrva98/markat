@@ -23,6 +23,7 @@ from markat.benchmark.oracle import (
     RuntimeOracle,
     compare_latencies,
     compute_latency_stats,
+    iter_oracle_chain,
     unwrap_oracle,
 )
 from markat.benchmark.profiler_attribution import (
@@ -121,27 +122,27 @@ def _call_oracle_benchmark(
 
 
 def _resolve_oracle_providers(oracle: Any) -> Sequence[Any] | None:
-    """Resolve target providers via ``unwrap_oracle``; fail closed if ambiguous."""
+    """Resolve target providers across ``iter_oracle_chain``; fail closed if ambiguous."""
     from markat.benchmark.oracle import MockRuntimeOracle, RemoteHilOracle, TrtexecOracle
     from markat.resolve.cache import CachedRuntimeOracle
 
-    inner = unwrap_oracle(oracle)
-    providers = getattr(inner, "providers", None)
-    if providers is None:
-        providers = getattr(oracle, "providers", None)
-    if providers is not None:
-        return providers
+    chain = iter_oracle_chain(oracle)
+    inner = chain[-1]
+    for obj in reversed(chain):
+        providers = getattr(obj, "providers", None)
+        if providers is not None:
+            return providers
     if callable(getattr(inner, "run_outputs", None)):
         return None
-    if isinstance(oracle, CachedRuntimeOracle):
-        fp_ep = str(oracle.fingerprint.ep_name).strip()
-        if fp_ep and fp_ep != "CPUExecutionProvider":
-            raise RuntimeError(
-                f"CachedRuntimeOracle fingerprint targets non-CPU EP {fp_ep!r} "
-                f"with wrapped {type(inner).__name__} lacking both 'run_outputs' and 'providers'; "
-                "refusing to fall back to CPUExecutionProvider."
-            )
-    for obj in (inner, oracle):
+    for obj in chain:
+        if isinstance(obj, CachedRuntimeOracle):
+            fp_ep = str(obj.fingerprint.ep_name).strip()
+            if fp_ep and fp_ep != "CPUExecutionProvider":
+                raise RuntimeError(
+                    f"CachedRuntimeOracle fingerprint targets non-CPU EP {fp_ep!r} "
+                    f"with wrapped {type(inner).__name__} lacking both 'run_outputs' and 'providers'; "
+                    "refusing to fall back to CPUExecutionProvider."
+                )
         ep_attr = getattr(obj, "ep_name", None)
         if isinstance(ep_attr, str) and ep_attr.strip() and ep_attr.strip() != "CPUExecutionProvider":
             raise RuntimeError(
@@ -168,7 +169,7 @@ def _resolve_oracle_providers(oracle: Any) -> Sequence[Any] | None:
         )
     if isinstance(inner, MockRuntimeOracle):
         return ["CPUExecutionProvider"]
-    for obj in (inner, oracle):
+    for obj in reversed(chain):
         ep_attr = getattr(obj, "ep_name", None)
         if isinstance(ep_attr, str) and ep_attr.strip() == "CPUExecutionProvider":
             return ["CPUExecutionProvider"]
@@ -381,6 +382,8 @@ def _run_ort_outputs(
     providers: Sequence[Any] | None = None,
     *,
     external_data_threshold_bytes: int = EXTERNAL_DATA_THRESHOLD_BYTES,
+    session_config_entries: Mapping[str, str] | None = None,
+    session_options: Any | None = None,
     is_baseline: bool = False,
 ) -> list[np.ndarray] | None:
     """Execute *model* once on the EXACT target ORT EP and return outputs, or ``None``.
@@ -412,8 +415,25 @@ def _run_ort_outputs(
         return None
 
     def _exec_session(source: str | bytes) -> list[np.ndarray] | None:
+        from markat.benchmark.runner import _KNOWN_SESSION_CONFIG_KEYS
+
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if (
+            session_options is not None
+            and hasattr(session_options, "get_session_config_entry")
+            and hasattr(so, "add_session_config_entry")
+        ):
+            for cfg_key in _KNOWN_SESSION_CONFIG_KEYS:
+                try:
+                    cfg_val = session_options.get_session_config_entry(cfg_key)
+                except (RuntimeError, KeyError, AttributeError, ValueError):
+                    continue
+                if cfg_val is not None and str(cfg_val) != "":
+                    so.add_session_config_entry(cfg_key, str(cfg_val))
+        if session_config_entries and hasattr(so, "add_session_config_entry"):
+            for cfg_key, cfg_val in session_config_entries.items():
+                so.add_session_config_entry(str(cfg_key), str(cfg_val))
         if primary_ep != "CPUExecutionProvider" and hasattr(so, "add_session_config_entry"):
             so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
         try:
@@ -495,15 +515,33 @@ def _run_parity_outputs(
                 raise RuntimeError(f"Baseline model failed in oracle.run_outputs: {exc}") from exc
             return None
         return [np.asarray(out) for out in outputs]
+    cfg_entries: dict[str, str] | None = None
+    sess_opts: Any | None = None
+    if oracle is not None:
+        chain = iter_oracle_chain(oracle)
+        merged_cfg: dict[str, str] = {}
+        for layer in reversed(chain):
+            raw_cfg = getattr(layer, "session_config_entries", None)
+            if isinstance(raw_cfg, Mapping):
+                for cfg_k, cfg_v in raw_cfg.items():
+                    merged_cfg[str(cfg_k)] = str(cfg_v)
+            if sess_opts is None:
+                cand_so = getattr(layer, "session_options", None)
+                if cand_so is not None:
+                    sess_opts = cand_so
+        if merged_cfg:
+            cfg_entries = merged_cfg
+    ort_kwargs: dict[str, Any] = {
+        "providers": providers,
+        "is_baseline": is_baseline,
+    }
     if external_data_threshold_bytes is not None:
-        return _run_ort_outputs(
-            model,
-            input_feed,
-            providers=providers,
-            external_data_threshold_bytes=external_data_threshold_bytes,
-            is_baseline=is_baseline,
-        )
-    return _run_ort_outputs(model, input_feed, providers=providers, is_baseline=is_baseline)
+        ort_kwargs["external_data_threshold_bytes"] = external_data_threshold_bytes
+    if cfg_entries is not None:
+        ort_kwargs["session_config_entries"] = cfg_entries
+    if sess_opts is not None:
+        ort_kwargs["session_options"] = sess_opts
+    return _run_ort_outputs(model, input_feed, **ort_kwargs)
 
 
 def _outputs_pass_parity_gate(
@@ -1199,7 +1237,7 @@ def _resolve_whole_graph_disk_backed(
             _check_model_safe(base_path, external_data_threshold_bytes=external_data_threshold_bytes)
             baseline_stats = _call_oracle_benchmark(
                 oracle, base_path, input_feed,
-                warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=True,
+                warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=False,
             )
         finally:
             workspace.remove_file(base_path)
@@ -1478,7 +1516,12 @@ def _resolve_whole_graph_disk_backed(
         profile_trace = baseline_stats.profile_trace_opt
         trace_choices = c_base
         trace_overrides = {}
-    if profile_trace is None and _oracle_supports_profiling(oracle):
+    if (
+        profile_trace is None
+        and _oracle_supports_profiling(oracle)
+        and len(group_ids) > 1
+        and evaluations_used < max_evaluations
+    ):
         prof_path = _materialize_to_path(c_base, "s2_prof")
         try:
             profile_trace = _collect_profile_trace_discarding_latency(
@@ -1816,7 +1859,7 @@ def resolve_whole_graph(
         )
         baseline_stats = _call_oracle_benchmark(
             oracle, base_model, input_feed,
-            warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=True,
+            warmup_iters=warmup_iters, timed_iters=timed_iters, enable_profiling=False,
         )
         lockfile = PonnXLockfile(choices={}, measured_latency_ms=baseline_stats.p50_ms)
         return Stage2ResolutionResult(
@@ -2109,7 +2152,12 @@ def resolve_whole_graph(
         profile_trace = baseline_stats.profile_trace_opt
         trace_choices = c_base
         trace_overrides = {}
-    if profile_trace is None and _oracle_supports_profiling(oracle):
+    if (
+        profile_trace is None
+        and _oracle_supports_profiling(oracle)
+        and len(group_ids) > 1
+        and evaluations_used < max_evaluations
+    ):
         profile_trace = _collect_profile_trace_discarding_latency(
             oracle, _materialize(c_base), input_feed
         )

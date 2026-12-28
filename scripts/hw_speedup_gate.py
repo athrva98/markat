@@ -346,9 +346,19 @@ def _run_outputs_strict(
         from markat.backends.probe import maybe_add_openvino_win_libs
 
         maybe_add_openvino_win_libs([primary_ep])
-    sess_opts = ort.SessionOptions()
-    if primary_ep != "CPUExecutionProvider" and hasattr(sess_opts, "add_session_config_entry"):
-        sess_opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    from markat.benchmark.runner import _clone_session_options
+
+    raw_cfg = getattr(live_oracle, "session_config_entries", None)
+    cfg_entries = (
+        {str(k): str(v) for k, v in raw_cfg.items()}
+        if isinstance(raw_cfg, Mapping) and raw_cfg
+        else None
+    )
+    sess_opts = _clone_session_options(
+        getattr(live_oracle, "session_options", None),
+        session_config_entries=cfg_entries,
+        disable_cpu_ep_fallback=(primary_ep != "CPUExecutionProvider"),
+    )
     src = target.SerializeToString() if hasattr(target, "SerializeToString") else str(target)
     sess = ort.InferenceSession(src, sess_options=sess_opts, providers=[providers[0]])
     active = [str(p) for p in sess.get_providers()]

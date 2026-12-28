@@ -816,8 +816,15 @@ class TrtexecOracle:
         with tempfile.TemporaryDirectory(prefix="markat_trtexec_") as tmp:
             work_dir = Path(tmp)
             if isinstance(model_path_or_proto, (bytes, bytearray)):
+                raw_bytes = bytes(model_path_or_proto)
+                proto = onnx.load_from_string(raw_bytes)
+                if _has_external_data(proto):
+                    raise ValueError(
+                        "ONNX bytes store weights in external data; pass the .onnx file path "
+                        "instead so trtexec can resolve its sidecar files."
+                    )
                 onnx_path = work_dir / "model.onnx"
-                onnx_path.write_bytes(bytes(model_path_or_proto))
+                onnx_path.write_bytes(raw_bytes)
             elif isinstance(model_path_or_proto, onnx.ModelProto):
                 if _has_external_data(model_path_or_proto):
                     raise ValueError(
@@ -936,12 +943,19 @@ class RemoteHilOracle:
         temp_model_dir: tempfile.TemporaryDirectory[str] | None = None
         try:
             if isinstance(model_path_or_proto, (bytes, bytearray)):
+                raw_bytes = bytes(model_path_or_proto)
+                proto = onnx.load_from_string(raw_bytes)
+                if _has_external_data(proto):
+                    raise ValueError(
+                        "ONNX bytes store weights in external data; pass the .onnx file path "
+                        "instead so RemoteHilOracle can attach sidecar files."
+                    )
                 temp_model_dir = tempfile.TemporaryDirectory(
                     prefix="markat_hil_bytes_",
                     ignore_cleanup_errors=True,
                 )
                 tmp_onnx = Path(temp_model_dir.name) / "model.onnx"
-                tmp_onnx.write_bytes(bytes(model_path_or_proto))
+                tmp_onnx.write_bytes(raw_bytes)
                 model_payload: dict[str, Any] = {"model_path": str(tmp_onnx)}
             elif isinstance(model_path_or_proto, onnx.ModelProto):
                 if _has_external_data(model_path_or_proto):
@@ -1424,7 +1438,11 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             if eps_tensor is not None:
                 patched.graph.initializer.append(eps_tensor)
             tensor_dtypes[out_name] = x_dt
-            mean_out = f"{prefix}_mean"
+            mean_out_name = node.output[1] if len(node.output) >= 2 and node.output[1] else ""
+            inv_std_out_name = node.output[2] if len(node.output) >= 3 and node.output[2] else ""
+            mean_out = mean_out_name or f"{prefix}_mean"
+            if mean_out_name:
+                tensor_dtypes[mean_out_name] = x_dt
             diff_out = f"{prefix}_diff"
             sq_out = f"{prefix}_sq"
             var_out = f"{prefix}_var"
@@ -1454,6 +1472,11 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             new_nodes.append(
                 onnx.helper.make_node("Sqrt", [var_eps_out], [std_out], name=f"{prefix}_sqrt_n")
             )
+            if inv_std_out_name:
+                tensor_dtypes[inv_std_out_name] = x_dt
+                new_nodes.append(
+                    onnx.helper.make_node("Reciprocal", [std_out], [inv_std_out_name], name=f"{prefix}_inv_std_n")
+                )
             new_nodes.append(
                 onnx.helper.make_node("Div", [diff_out, std_out], [norm_out], name=f"{prefix}_div_n")
             )
@@ -2110,4 +2133,6 @@ __all__ = [
     "compare_latencies",
     "compute_latency_stats",
     "create_oracle",
+    "iter_oracle_chain",
+    "unwrap_oracle",
 ]

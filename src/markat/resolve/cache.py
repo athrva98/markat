@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -22,7 +23,13 @@ from onnx import ModelProto, TensorProto
 import onnxruntime as ort
 import torch
 
-from markat.benchmark.oracle import LatencyStats, OrtEpOracle, RuntimeOracle, unwrap_oracle
+from markat.benchmark.oracle import (
+    LatencyStats,
+    OrtEpOracle,
+    RuntimeOracle,
+    iter_oracle_chain,
+    unwrap_oracle,
+)
 from markat.benchmark.runner import _has_external_data
 from markat.resolve.screener import (
     Stage1ScreeningResult,
@@ -381,38 +388,65 @@ def _detect_tpu_device_name() -> str:
 
 
 def _extract_provider_options_from_oracle(oracle: RuntimeOracle) -> tuple[tuple[str, str], ...]:
-    target: Any = unwrap_oracle(oracle)
+    chain = iter_oracle_chain(oracle)
+    target: Any = chain[-1]
 
+    base_opts: list[tuple[str, str]] = []
     providers = getattr(target, "providers", None)
     if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
         first = providers[0]
         if isinstance(first, tuple) and len(first) == 2 and isinstance(first[1], Mapping):
-            return _normalize_provider_options(first[1])
+            base_opts.extend(_normalize_provider_options(first[1]))
+    else:
+        from markat.benchmark.oracle import JaxXlaOracle, RemoteHilOracle, TrtexecOracle
 
-    from markat.benchmark.oracle import JaxXlaOracle, RemoteHilOracle, TrtexecOracle
+        if isinstance(target, TrtexecOracle):
+            base_opts.extend(
+                _normalize_provider_options(
+                    {
+                        "extra_args": json.dumps(list(target.extra_args)),
+                        "timing_cache_file": str(target.timing_cache_file or ""),
+                        "trtexec_bin": str(target.trtexec_bin),
+                    }
+                )
+            )
+        elif isinstance(target, JaxXlaOracle):
+            base_opts.extend(
+                _normalize_provider_options(
+                    {
+                        "backend": str(target.backend or ""),
+                        "converter": str(target.converter),
+                    }
+                )
+            )
+        elif isinstance(target, RemoteHilOracle):
+            base_opts.extend(_normalize_provider_options({"target": str(target.target)}))
+        else:
+            opts = getattr(target, "provider_options", None)
+            if isinstance(opts, Mapping):
+                base_opts.extend(_normalize_provider_options(opts))
 
-    if isinstance(target, TrtexecOracle):
-        return _normalize_provider_options(
-            {
-                "extra_args": json.dumps(list(target.extra_args)),
-                "timing_cache_file": str(target.timing_cache_file or ""),
-                "trtexec_bin": str(target.trtexec_bin),
-            }
-        )
-    if isinstance(target, JaxXlaOracle):
-        return _normalize_provider_options(
-            {
-                "backend": str(target.backend or ""),
-                "converter": str(target.converter),
-            }
-        )
-    if isinstance(target, RemoteHilOracle):
-        return _normalize_provider_options({"target": str(target.target)})
+    from markat.benchmark.runner import _KNOWN_SESSION_CONFIG_KEYS
 
-    opts = getattr(target, "provider_options", None)
-    if isinstance(opts, Mapping):
-        return _normalize_provider_options(opts)
-    return ()
+    session_cfg: dict[str, str] = {}
+    for layer in reversed(chain):
+        sess_opts = getattr(layer, "session_options", None)
+        if sess_opts is not None and hasattr(sess_opts, "get_session_config_entry"):
+            for cfg_key in _KNOWN_SESSION_CONFIG_KEYS:
+                try:
+                    val = sess_opts.get_session_config_entry(cfg_key)
+                except (RuntimeError, KeyError, AttributeError, ValueError):
+                    continue
+                if val is not None and str(val) != "":
+                    session_cfg[cfg_key] = str(val)
+        raw_cfg = getattr(layer, "session_config_entries", None)
+        if isinstance(raw_cfg, Mapping):
+            for k, v in raw_cfg.items():
+                session_cfg[str(k)] = str(v)
+    if session_cfg:
+        for k, v in sorted(session_cfg.items()):
+            base_opts.append((f"__session_config__:{k}", v))
+    return _normalize_provider_options(base_opts)
 
 
 @dataclass(frozen=True)
@@ -556,6 +590,15 @@ class TimingCacheKey:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TimingCacheKey:
         """Deserialize a :class:`TimingCacheKey` from a dictionary."""
+        raw_warmup = data.get("warmup_iters", 0)
+        raw_timed = data.get("timed_iters", 0)
+        raw_prof = data.get("enable_profiling", False)
+        if isinstance(raw_warmup, bool) or not isinstance(raw_warmup, int) or raw_warmup < 0:
+            raise ValueError(f"warmup_iters must be an integer >= 0, got {raw_warmup!r}")
+        if isinstance(raw_timed, bool) or not isinstance(raw_timed, int) or raw_timed < 0:
+            raise ValueError(f"timed_iters must be an integer >= 0, got {raw_timed!r}")
+        if not isinstance(raw_prof, bool):
+            raise ValueError(f"enable_profiling must be a bool, got {raw_prof!r}")
         return cls(
             subgraph_hash=str(data["subgraph_hash"]),
             input_shapes=data["input_shapes"],
@@ -563,9 +606,9 @@ class TimingCacheKey:
             ep_version=str(data["ep_version"]),
             device_fingerprint=str(data["device_fingerprint"]),
             provider_options=_normalize_provider_options(data.get("provider_options", ())),
-            warmup_iters=int(data.get("warmup_iters", 0)),
-            timed_iters=int(data.get("timed_iters", 0)),
-            enable_profiling=bool(data.get("enable_profiling", False)),
+            warmup_iters=raw_warmup,
+            timed_iters=raw_timed,
+            enable_profiling=raw_prof,
         )
 
     def cache_id(self) -> str:
@@ -837,6 +880,9 @@ class TimingCache:
                 and (target_ep is None or rec.key.ep_name == target_ep)
                 and (target_ep_ver is None or rec.key.ep_version == target_ep_ver)
                 and (target_opts is None or rec.key.provider_options == target_opts)
+                and not rec.key.enable_profiling
+                and math.isfinite(rec.stats.p50_ms)
+                and rec.stats.p50_ms > 0.0
             )
 
         matching_records = [rec for rec in self._records.values() if _hw_matches(rec)]
@@ -909,6 +955,9 @@ def _predict_candidate_latency(
             for rec in hash_bucket.values()
             if (hw_filter is None or hw_filter(rec))
             and rec.key.input_shapes == cand_shapes
+            and not rec.key.enable_profiling
+            and math.isfinite(rec.stats.p50_ms)
+            and rec.stats.p50_ms > 0.0
         ]
     else:
         exact_matches = [
@@ -916,6 +965,9 @@ def _predict_candidate_latency(
             for rec in records
             if rec.key.subgraph_hash == cand_hash
             and rec.key.input_shapes == cand_shapes
+            and not rec.key.enable_profiling
+            and math.isfinite(rec.stats.p50_ms)
+            and rec.stats.p50_ms > 0.0
         ]
     if exact_matches:
         return float(np.median(exact_matches))
@@ -923,15 +975,20 @@ def _predict_candidate_latency(
 
 
 def _infer_ep_from_oracle(oracle: RuntimeOracle) -> str:
-    ep_name = getattr(oracle, "ep_name", None)
-    if isinstance(ep_name, str) and ep_name.strip():
-        return canonical_ep_name(ep_name)
-    providers = getattr(oracle, "providers", None)
-    if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
-        first = providers[0]
-        if isinstance(first, tuple) and first:
-            return canonical_ep_name(str(first[0]))
-        return canonical_ep_name(str(first))
+    for obj in iter_oracle_chain(oracle):
+        if isinstance(obj, CachedRuntimeOracle):
+            fp_ep = str(obj.fingerprint.ep_name).strip()
+            if fp_ep:
+                return canonical_ep_name(fp_ep)
+        ep_name = getattr(obj, "ep_name", None)
+        if isinstance(ep_name, str) and ep_name.strip():
+            return canonical_ep_name(ep_name)
+        providers = getattr(obj, "providers", None)
+        if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
+            first = providers[0]
+            if isinstance(first, tuple) and first:
+                return canonical_ep_name(str(first[0]))
+            return canonical_ep_name(str(first))
     return "CPUExecutionProvider"
 
 

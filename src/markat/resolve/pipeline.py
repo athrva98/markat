@@ -172,6 +172,15 @@ def _validate_caller_oracle_ep(oracle: Any, canonical_ep: str) -> None:
             )
 
 
+def _is_valid_positive_latency(val: Any) -> bool:
+    return (
+        not isinstance(val, (bool, np.bool_))
+        and isinstance(val, (int, float, np.number))
+        and bool(np.isfinite(val))
+        and float(val) > 0.0
+    )
+
+
 def _filter_priors_to_allowed(
     priors: WarmStartPriors,
     allowed_candidates_by_group: Mapping[str, Sequence[int]] | None,
@@ -187,7 +196,7 @@ def _filter_priors_to_allowed(
             priors.matched_groups
             and all(
                 any(
-                    np.isfinite(val) and val > 0.0
+                    _is_valid_positive_latency(val)
                     for val in priors.predicted_latency_ms.get(gid, {}).values()
                 )
                 for gid in priors.matched_groups
@@ -213,7 +222,7 @@ def _filter_priors_to_allowed(
             for idx, val in priors.predicted_latency_ms.get(gid, {}).items()
             if idx in allowed
         }
-        matched = sum(1 for val in preds.values() if np.isfinite(val) and val > 0.0)
+        matched = sum(1 for val in preds.values() if _is_valid_positive_latency(val))
         filt_rankings[gid] = kept_rank
         filt_preds[gid] = preds
         filt_matched[gid] = matched
@@ -305,7 +314,7 @@ def _apply_legality_and_trt_filters(
                 for orig_idx in priors.rankings.get(gid, [])
                 if orig_idx in orig_to_local
             ]
-            local_matched = sum(1 for val in local_lats.values() if np.isfinite(val))
+            local_matched = sum(1 for val in local_lats.values() if _is_valid_positive_latency(val))
             remapped_prior_lats[gid] = local_lats
             remapped_prior_rankings[gid] = local_rank
             remapped_matched[gid] = local_matched

@@ -114,7 +114,9 @@ def _graph_has_trt_unsupported_op(graph: Any) -> bool:
 
 
 def _has_trt_unsupported_op(model: ModelProto) -> bool:
-    return _graph_has_trt_unsupported_op(model.graph)
+    if _graph_has_trt_unsupported_op(model.graph):
+        return True
+    return any(_graph_has_trt_unsupported_op(func) for func in getattr(model, "functions", ()))
 
 
 def _score_graph_trt(
@@ -191,13 +193,22 @@ def score_trt_candidate(
     :func:`prune_trt_candidates`.
     """
     _ = prior_latency_ms
-    return _score_graph_trt(
+    total = _score_graph_trt(
         model.graph,
         reformat_penalty=reformat_penalty,
         cast_penalty=cast_penalty,
         epilogue_rebate=epilogue_rebate,
         unsupported_op_penalty=unsupported_op_penalty,
     )
+    for func in getattr(model, "functions", ()):
+        total += _score_graph_trt(
+            func,
+            reformat_penalty=reformat_penalty,
+            cast_penalty=cast_penalty,
+            epilogue_rebate=epilogue_rebate,
+            unsupported_op_penalty=unsupported_op_penalty,
+        )
+    return total
 
 
 def _collect_graph_precision_signals(graph: Any) -> tuple[set[str], set[int]]:
@@ -205,11 +216,17 @@ def _collect_graph_precision_signals(graph: Any) -> tuple[set[str], set[int]]:
 
     ops: set[str] = set()
     dtypes: set[int] = set()
-    for vi in (*graph.input, *graph.value_info):
+    for vi in (
+        *getattr(graph, "input", ()),
+        *getattr(graph, "value_info", ()),
+        *getattr(graph, "output", ()),
+    ):
+        if not hasattr(vi, "type"):
+            continue
         et = vi.type.tensor_type.elem_type
         if et in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
             dtypes.add(int(et))
-    for init in graph.initializer:
+    for init in getattr(graph, "initializer", ()):
         if init.data_type in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
             dtypes.add(int(init.data_type))
     for node in graph.node:
@@ -238,6 +255,10 @@ def _candidate_precision_tag(model: ModelProto, meta: Mapping[str, Any] | None =
         if isinstance(raw, str) and raw:
             return raw
     ops, dtypes = _collect_graph_precision_signals(model.graph)
+    for func in getattr(model, "functions", ()):
+        f_ops, f_dts = _collect_graph_precision_signals(func)
+        ops.update(f_ops)
+        dtypes.update(f_dts)
     if "QuantizeLinear" in ops or "DequantizeLinear" in ops:
         return "int8_static_qdq"
     if "DynamicQuantizeLinear" in ops or "MatMulInteger" in ops:

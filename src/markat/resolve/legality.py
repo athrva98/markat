@@ -292,30 +292,71 @@ def _collect_local_constant_tensors(graph: Any, outer_inits: Mapping[str, Any] |
     return inits
 
 
-def _tensor_numel(tensor: Any) -> int:
+def _collect_declared_tensor_shapes(
+    graph: Any,
+    outer_shapes: Mapping[str, tuple[int | None, ...]] | None = None,
+) -> dict[str, tuple[int | None, ...]]:
+    shapes: dict[str, tuple[int | None, ...]] = dict(outer_shapes) if outer_shapes is not None else {}
+    for vi in (*graph.input, *graph.value_info):
+        if vi.name and vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+            dims = tuple(
+                int(d.dim_value) if d.HasField("dim_value") and d.dim_value > 0 else None
+                for d in vi.type.tensor_type.shape.dim
+            )
+            shapes[vi.name] = dims
+    return shapes
+
+
+def _tensor_numel(tensor: Any) -> int | None:
     if tensor.dims:
         total = 1
         for d in tensor.dims:
-            total *= int(d)
+            dim = int(d)
+            if dim <= 0:
+                return None
+            total *= dim
         return total
     try:
         arr = numpy_helper.to_array(tensor)
         return int(arr.size)
     except Exception:
-        return 0
+        return None
 
 
-def _graph_has_per_channel_qdq(graph: Any, outer_inits: Mapping[str, Any] | None = None) -> bool:
+def _graph_has_per_channel_qdq(
+    graph: Any,
+    outer_inits: Mapping[str, Any] | None = None,
+    outer_shapes: Mapping[str, tuple[int | None, ...]] | None = None,
+) -> bool:
     inits = _collect_local_constant_tensors(graph, outer_inits)
+    shapes = _collect_declared_tensor_shapes(graph, outer_shapes)
     for node in graph.node:
-        if node.op_type in _QDQ_OPS and len(node.input) >= 2 and node.input[1] in inits:
-            s_init = inits[node.input[1]]
-            if _tensor_numel(s_init) > 1:
-                return True
+        if node.op_type in _QDQ_OPS and len(node.input) >= 2 and node.input[1]:
+            scale_name = node.input[1]
+            if scale_name in inits:
+                numel = _tensor_numel(inits[scale_name])
+                if numel is None or numel > 1:
+                    return True
+            else:
+                has_axis = any(a.name == "axis" for a in node.attribute)
+                if scale_name in shapes:
+                    shape = shapes[scale_name]
+                    if len(shape) == 0:
+                        pass
+                    elif all(d is not None and d > 0 for d in shape):
+                        total = 1
+                        for d in shape:
+                            total *= int(d)  # type: ignore[arg-type]
+                        if total > 1:
+                            return True
+                    else:
+                        return True
+                elif has_axis:
+                    return True
         for attr in node.attribute:
-            if attr.HasField("g") and _graph_has_per_channel_qdq(attr.g, inits):
+            if attr.HasField("g") and _graph_has_per_channel_qdq(attr.g, inits, shapes):
                 return True
-            if attr.graphs and any(_graph_has_per_channel_qdq(g, inits) for g in attr.graphs):
+            if attr.graphs and any(_graph_has_per_channel_qdq(g, inits, shapes) for g in attr.graphs):
                 return True
     return False
 
@@ -325,13 +366,14 @@ def _graph_has_asymmetric_qdq(graph: Any, outer_inits: Mapping[str, Any] | None 
     for node in graph.node:
         if node.op_type in _QDQ_OPS and len(node.input) >= 3 and node.input[2]:
             zp_init = inits.get(node.input[2])
-            if zp_init is not None:
-                try:
-                    zp_arr = numpy_helper.to_array(zp_init)
-                    if zp_arr.size > 0 and bool((zp_arr != 0).any()):
-                        return True
-                except Exception:
+            if zp_init is None:
+                return True
+            try:
+                zp_arr = numpy_helper.to_array(zp_init)
+                if zp_arr.size > 0 and bool((zp_arr != 0).any()):
                     return True
+            except Exception:
+                return True
         for attr in node.attribute:
             if attr.HasField("g") and _graph_has_asymmetric_qdq(attr.g, inits):
                 return True

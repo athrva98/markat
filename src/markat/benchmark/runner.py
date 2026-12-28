@@ -12,6 +12,7 @@ The reported percentiles are computed from those measured samples only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import gc
@@ -111,17 +112,28 @@ def _has_external_data(proto: onnx.ModelProto) -> bool:
     return model_has_external_tensors(proto)
 
 
+_KNOWN_SESSION_CONFIG_KEYS: tuple[str, ...] = (
+    "session.disable_cpu_ep_fallback",
+    "session.use_env_allocators",
+    "session.set_denormal_as_zero",
+    "session.intra_op.allow_spinning",
+    "session.inter_op.allow_spinning",
+)
+
+
 def _clone_session_options(
     src: ort.SessionOptions | None,
     *,
-    session_config_entries: dict[str, str] | None = None,
+    session_config_entries: Mapping[str, str] | None = None,
     disable_cpu_ep_fallback: bool = False,
 ) -> ort.SessionOptions:
     """Create a fresh ``ort.SessionOptions`` copying readable fields from *src*.
 
-    Replays explicit *session_config_entries* and sets
-    ``session.disable_cpu_ep_fallback = "1"`` when *disable_cpu_ep_fallback* is
-    requested, without assuming ORT exposes a config-entry enumerator.
+    ONNX Runtime's Python ``SessionOptions`` does not expose a key enumerator for
+    arbitrary session config entries, so only known config keys are copied from
+    *src* via ``get_session_config_entry``. Explicit *session_config_entries*
+    are replayed on top, and ``session.disable_cpu_ep_fallback = "1"`` is set
+    when *disable_cpu_ep_fallback* is requested.
     """
     cloned = ort.SessionOptions()
     if src is not None:
@@ -144,6 +156,16 @@ def _clone_session_options(
                     setattr(cloned, attr, getattr(src, attr))
             except (AttributeError, TypeError, ValueError):
                 continue
+        if hasattr(src, "get_session_config_entry") and hasattr(
+            cloned, "add_session_config_entry"
+        ):
+            for cfg_key in _KNOWN_SESSION_CONFIG_KEYS:
+                try:
+                    val = src.get_session_config_entry(cfg_key)
+                except (RuntimeError, KeyError, AttributeError, ValueError):
+                    continue
+                if val is not None and str(val) != "":
+                    cloned.add_session_config_entry(cfg_key, str(val))
     if session_config_entries and hasattr(cloned, "add_session_config_entry"):
         for key, value in session_config_entries.items():
             cloned.add_session_config_entry(str(key), str(value))
@@ -195,6 +217,7 @@ def benchmark_onnx_artifact(
     warmup: int = 10,
     iters: int = 50,
     session_options: ort.SessionOptions | None = None,
+    session_config_entries: Mapping[str, str] | None = None,
     fusion_audit: dict[str, int] | None = None,
 ) -> BenchmarkResult:
     """Measure ``session.run`` latency for an ONNX artifact on this machine.
@@ -223,10 +246,10 @@ def benchmark_onnx_artifact(
     interpolation; ``p50 <= p95 <= p99`` holds by construction. Two runs of the
     same artifact differ only in timings and the timestamp.
     """
-    if warmup < 0:
-        raise ValueError(f"warmup must be non-negative, got {warmup}")
-    if iters < 1:
-        raise ValueError(f"iters must be at least 1, got {iters}")
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        raise ValueError(f"warmup must be a non-negative integer, got {warmup!r}")
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise ValueError(f"iters must be an integer >= 1, got {iters!r}")
     if not providers:
         raise ValueError("at least one execution provider is required")
 
@@ -244,8 +267,12 @@ def benchmark_onnx_artifact(
                 f"is not active first in InferenceSession (available: {available_providers})."
             )
     effective_session_options = (
-        _clone_session_options(session_options, disable_cpu_ep_fallback=True)
-        if expected_primary != "CPUExecutionProvider"
+        _clone_session_options(
+            session_options,
+            session_config_entries=session_config_entries,
+            disable_cpu_ep_fallback=(expected_primary != "CPUExecutionProvider"),
+        )
+        if (expected_primary != "CPUExecutionProvider" or session_config_entries)
         else session_options
     )
     effective_providers = (

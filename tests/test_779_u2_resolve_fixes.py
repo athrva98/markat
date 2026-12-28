@@ -1510,7 +1510,49 @@ def test_u2r3_f009_and_f014_stage2_profiling_and_external_cost_vecs() -> None:
     from markat.resolve.stage2 import _build_group_cost_vecs
     from markat.resolve.screener import Stage1ScreeningResult
 
-    ponnx = _make_simple_ponnx()
+    c0_a = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["h"], name="c0_a_relu")],
+        "c0_a",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 4])],
+    )
+    c1_a = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["h"], name="c1_a_id")],
+        "c1_a",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 4])],
+    )
+    c0_b = helper.make_graph(
+        [helper.make_node("Relu", ["h"], ["y"], name="c0_b_relu")],
+        "c0_b",
+        [helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    c1_b = helper.make_graph(
+        [helper.make_node("Identity", ["h"], ["y"], name="c1_b_id")],
+        "c1_b",
+        [helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    s0 = make_choice_site_node(
+        site_id="s0", choice_group_id="g0", candidates=[c0_a, c1_a], candidate_meta=[{}, {}], inputs=["x"], outputs=["h"]
+    )
+    s1_node = make_choice_site_node(
+        site_id="s1", choice_group_id="g1", candidates=[c0_b, c1_b], candidate_meta=[{}, {}], inputs=["h"], outputs=["y"]
+    )
+    ponnx = helper.make_model(
+        helper.make_graph(
+            [s0, s1_node],
+            "p2",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[
+            helper.make_opsetid("", 19),
+            helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
+        ],
+    )
     calls: list[tuple[bool, int]] = []
 
     class _ProfOracle:
@@ -1531,9 +1573,9 @@ def test_u2r3_f009_and_f014_stage2_profiling_and_external_cost_vecs() -> None:
             return compute_latency_stats([2.0] * timed_iters)
 
     s1 = Stage1ScreeningResult(
-        winner_choices={"g0": 0},
-        rankings={"g0": [0, 1]},
-        relative_latency_shares={"g0": 1.0},
+        winner_choices={"g0": 0, "g1": 0},
+        rankings={"g0": [0, 1], "g1": [0, 1]},
+        relative_latency_shares={"g0": 0.5, "g1": 0.5},
     )
     res = resolve_whole_graph(
         ponnx,
@@ -1801,4 +1843,623 @@ def test_u2r3_f015_additional_round2_branches() -> None:
     oracle = JaxXlaOracle(backend=None, converter="jaxonnxruntime", converter_module=conv)
     oracle._lower_onnx_to_jax(_tiny_relu_model(), "jaxonnxruntime", conv, [])
     assert cfg.updated is False
+
+
+def test_u2r4_f001_nested_cached_non_cpu_oracle_fails_closed() -> None:
+    """U2R4-F-001: _resolve_oracle_providers walks full iter_oracle_chain and fails closed."""
+    from markat.benchmark.oracle import MockRuntimeOracle
+
+    fp_cuda = HardwareFingerprint(
+        os_name="Linux", arch="x86_64", cpu_model="cpu",
+        ep_name="CUDAExecutionProvider", ep_version="1.0", device_name="gpu0",
+    )
+    cached_cuda = CachedRuntimeOracle(MockRuntimeOracle(), TimingCache(), fingerprint=fp_cuda)
+    nested = types.SimpleNamespace(oracle=cached_cuda)
+    with pytest.raises(RuntimeError, match="CUDAExecutionProvider"):
+        _resolve_oracle_providers(nested)
+
+
+def test_u2r4_f002_session_config_entries_keyed_and_replayed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U2R4-F-002: session_config_entries are namespaced in cache keys and replayed in parity/runner."""
+    import onnxruntime as ort
+    from markat.benchmark.runner import _clone_session_options
+    from markat.resolve.cache import _extract_provider_options_from_oracle
+    from markat.resolve.stage2 import _run_parity_outputs
+
+    # _clone_session_options preserves known config keys from src SessionOptions.
+    src_so = ort.SessionOptions()
+    src_so.add_session_config_entry("session.use_env_allocators", "1")
+    cloned = _clone_session_options(src_so, session_config_entries={"session.set_denormal_as_zero": "1"})
+    assert cloned.get_session_config_entry("session.use_env_allocators") == "1"
+    assert cloned.get_session_config_entry("session.set_denormal_as_zero") == "1"
+
+    # Distinct session_config_entries produce distinct TimingCacheKeys and do not collide with EP options.
+    o_a = OrtEpOracle(
+        providers=[("CPUExecutionProvider", {"intra_op_num_threads": "1"})],
+        session_config_entries={"session.set_denormal_as_zero": "1"},
+    )
+    o_b = OrtEpOracle(
+        providers=[("CPUExecutionProvider", {"intra_op_num_threads": "1"})],
+        session_config_entries={"session.set_denormal_as_zero": "0"},
+    )
+    o_collide = OrtEpOracle(
+        providers=[("CPUExecutionProvider", {"session.set_denormal_as_zero": "1"})],
+    )
+    opts_a = _extract_provider_options_from_oracle(o_a)
+    opts_b = _extract_provider_options_from_oracle(o_b)
+    opts_c = _extract_provider_options_from_oracle(o_collide)
+    assert ("__session_config__:session.set_denormal_as_zero", "1") in opts_a
+    assert opts_a != opts_b
+    assert opts_a != opts_c
+
+    k_a = TimingCacheKey("h", {"x": (1, 4)}, "CPUExecutionProvider", "1.0", "dev", provider_options=opts_a)
+    k_b = TimingCacheKey("h", {"x": (1, 4)}, "CPUExecutionProvider", "1.0", "dev", provider_options=opts_b)
+    k_c = TimingCacheKey("h", {"x": (1, 4)}, "CPUExecutionProvider", "1.0", "dev", provider_options=opts_c)
+    assert len({k_a.cache_id(), k_b.cache_id(), k_c.cache_id()}) == 3
+
+    # Also extracted when set directly on OrtEpOracle.session_options.
+    o_so = OrtEpOracle(providers=["CPUExecutionProvider"], session_options=src_so)
+    assert ("__session_config__:session.use_env_allocators", "1") in _extract_provider_options_from_oracle(o_so)
+
+    # Parity session replay (_run_parity_outputs).
+    seen_cfg: dict[str, str] = {}
+    orig_sess = ort.InferenceSession
+
+    def _spy_sess(src: Any, sess_options: Any = None, providers: Any = None) -> Any:
+        if sess_options is not None and hasattr(sess_options, "get_session_config_entry"):
+            for key in ("session.set_denormal_as_zero", "session.use_env_allocators"):
+                try:
+                    seen_cfg[key] = sess_options.get_session_config_entry(key)
+                except RuntimeError:
+                    pass
+        return orig_sess(src, sess_options=sess_options, providers=providers)
+
+    monkeypatch.setattr(ort, "InferenceSession", _spy_sess)
+    o_parity = OrtEpOracle(
+        providers=["CPUExecutionProvider"],
+        session_options=src_so,
+        session_config_entries={"session.set_denormal_as_zero": "1"},
+    )
+    outs = _run_parity_outputs(
+        _tiny_relu_model(),
+        {"x": np.array([[-1.0, 2.0, -3.0, 4.0]], dtype=np.float32)},
+        providers=["CPUExecutionProvider"],
+        oracle=o_parity,
+    )
+    assert outs is not None
+    assert np.allclose(outs[0], [[0.0, 2.0, 0.0, 4.0]])
+    assert seen_cfg.get("session.set_denormal_as_zero") == "1"
+    assert seen_cfg.get("session.use_env_allocators") == "1"
+
+    # hw_speedup_gate._run_outputs_strict replays session_config_entries.
+    gate = _load_script_module("hw_speedup_gate_r4", "scripts/hw_speedup_gate.py")
+    seen_cfg.clear()
+    g_outs = gate._run_outputs_strict(
+        _tiny_relu_model(),
+        {"x": np.array([[-1.0, 2.0, -3.0, 4.0]], dtype=np.float32)},
+        o_parity,
+        "cpu_mlas",
+    )
+    assert np.allclose(g_outs[0], [[0.0, 2.0, 0.0, 4.0]])
+    assert seen_cfg.get("session.set_denormal_as_zero") == "1"
+    assert seen_cfg.get("session.use_env_allocators") == "1"
+
+    # runner.benchmark_onnx_artifact replays session_config_entries.
+    seen_cfg.clear()
+    bres = benchmark_onnx_artifact(
+        _tiny_relu_model(),
+        {"x": np.ones((1, 4), dtype=np.float32)},
+        warmup=0,
+        iters=1,
+        session_options=src_so,
+        session_config_entries={"session.set_denormal_as_zero": "1"},
+    )
+    assert bres.latency_ms_p50 >= 0.0
+    assert seen_cfg.get("session.set_denormal_as_zero") == "1"
+    assert seen_cfg.get("session.use_env_allocators") == "1"
+
+
+def test_u2r4_f003_and_u3r4_f003_legality_qdq_fail_closed() -> None:
+    """U2R4-F-003 & U3R4-F-003: unreadable/dynamic/derived QDQ scale & unresolved zp fail closed."""
+    from markat.resolve.legality import (
+        _graph_has_asymmetric_qdq,
+        _graph_has_per_channel_qdq,
+        _tensor_numel,
+    )
+
+    # Unreadable scale tensor fails closed (None -> per-channel True).
+    bad_tensor = TensorProto()
+    bad_tensor.name = "bad_s"
+    bad_tensor.data_type = TensorProto.FLOAT
+    bad_tensor.raw_data = b"\x01\x02"  # invalid length for float32
+    assert _tensor_numel(bad_tensor) is None
+
+    # Zero/negative dim in scale tensor fails closed.
+    bad_dim = TensorProto()
+    bad_dim.name = "bad_d"
+    bad_dim.data_type = TensorProto.FLOAT
+    bad_dim.dims.extend([0])
+    assert _tensor_numel(bad_dim) is None
+
+    g_bad_scale = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "bad_s", "zp"], ["xq"])],
+        "bad_scale",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+        initializer=[bad_tensor, numpy_helper.from_array(np.array(0, dtype=np.int8), "zp")],
+    )
+    assert _graph_has_per_channel_qdq(g_bad_scale) is True
+
+    # Declared scale input with dim > 1 -> per-channel True.
+    g_dyn_scale_vec = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s_vec", "zp"], ["xq"])],
+        "dyn_scale_vec",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("s_vec", TensorProto.FLOAT, [4]),
+        ],
+        [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+        initializer=[numpy_helper.from_array(np.array(0, dtype=np.int8), "zp")],
+    )
+    assert _graph_has_per_channel_qdq(g_dyn_scale_vec) is True
+
+    # Declared scale input with dynamic dim -> fail closed True.
+    g_dyn_scale_sym = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s_sym", "zp"], ["xq"])],
+        "dyn_scale_sym",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("s_sym", TensorProto.FLOAT, ["C"]),
+        ],
+        [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+        initializer=[numpy_helper.from_array(np.array(0, dtype=np.int8), "zp")],
+    )
+    assert _graph_has_per_channel_qdq(g_dyn_scale_sym) is True
+
+    # Scalar declared scale input -> allowed (False).
+    g_scalar_scale = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s_sc", "zp"], ["xq"])],
+        "scalar_scale",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("s_sc", TensorProto.FLOAT, []),
+        ],
+        [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+        initializer=[numpy_helper.from_array(np.array(0, dtype=np.int8), "zp")],
+    )
+    assert _graph_has_per_channel_qdq(g_scalar_scale) is False
+
+    # Unresolved scale with axis attribute -> fail closed True.
+    g_axis_scale = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "derived_s", "zp"], ["xq"], axis=1)],
+        "axis_scale",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+        initializer=[numpy_helper.from_array(np.array(0, dtype=np.int8), "zp")],
+    )
+    assert _graph_has_per_channel_qdq(g_axis_scale) is True
+
+    # Unresolved y_zero_point -> fail closed True (cannot prove all-zero).
+    g_dyn_zp = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s", "dyn_zp"], ["xq"])],
+        "dyn_zp",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4]),
+            helper.make_tensor_value_info("dyn_zp", TensorProto.INT8, [1]),
+        ],
+        [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+        initializer=[numpy_helper.from_array(np.array(0.1, dtype=np.float32), "s")],
+    )
+    assert _graph_has_asymmetric_qdq(g_dyn_zp) is True
+
+
+def test_u2r4_f004_jaxort_layernorm_three_outputs() -> None:
+    """U2R4-F-004: 3-output LayerNormalization lowers with Y, Mean, and InvStdDev bound."""
+    import onnxruntime as ort
+
+    g = helper.make_graph(
+        [helper.make_node("LayerNormalization", ["x", "g", "b"], ["y", "mean_o", "inv_std_o"], axis=-1, epsilon=1e-5)],
+        "ln3",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])],
+        [
+            helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4]),
+            helper.make_tensor_value_info("mean_o", TensorProto.FLOAT, [2, 1]),
+            helper.make_tensor_value_info("inv_std_o", TensorProto.FLOAT, [2, 1]),
+        ],
+        initializer=[
+            numpy_helper.from_array(np.array([1.0, 1.5, 0.5, 2.0], dtype=np.float32), "g"),
+            numpy_helper.from_array(np.array([0.1, -0.2, 0.3, 0.0], dtype=np.float32), "b"),
+        ],
+    )
+    m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 19)])
+    lowered = _lower_unsupported_ops_for_jaxort(m)
+    onnx.checker.check_model(lowered)
+    produced = {out for n in lowered.graph.node for out in n.output}
+    assert {"y", "mean_o", "inv_std_o"}.issubset(produced)
+    assert any(n.op_type == "Reciprocal" and n.output[0] == "inv_std_o" for n in lowered.graph.node)
+
+    x_np = np.array([[1.0, 2.0, 3.0, 4.0], [-2.0, 0.0, 2.0, 4.0]], dtype=np.float32)
+    ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x_np})
+    got = ort.InferenceSession(lowered.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x_np})
+    for r, g_arr in zip(ref, got):
+        assert np.allclose(r, g_arr, atol=1e-5, rtol=1e-5)
+
+
+def test_u2r4_f005_no_group_unprofiled_and_cache_excludes_profiled(tmp_path: Path) -> None:
+    """U2R4-F-005: no-group fast paths run enable_profiling=False; warm-start excludes profiled/non-positive."""
+    from markat.resolve.cache import _CacheRecord, _predict_candidate_latency, canonical_model_hash, extract_input_shapes
+
+    # Both in-memory and disk-backed no-group fast paths call oracle with enable_profiling=False.
+    flags: list[bool] = []
+
+    class _NoGroupOracle:
+        ep_name = "CPUExecutionProvider"
+
+        def benchmark(
+            self, _m: Any, _f: Any, warmup_iters: int = 0, timed_iters: int = 1, enable_profiling: bool = False
+        ) -> LatencyStats:
+            flags.append(enable_profiling)
+            return compute_latency_stats([1.5] * max(1, timed_iters))
+
+    plain = _tiny_relu_model()
+    s1_empty = Stage1ScreeningResult({}, {}, {})
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+    resolve_whole_graph(plain, s1_empty, _NoGroupOracle(), feed, warmup_iters=0, timed_iters=1)
+    ext_model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Add", ["x", "w"], ["y"])],
+            "ext_no_grp",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            initializer=[numpy_helper.from_array(np.ones((1, 4), dtype=np.float32), "w")],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    from markat.ponnx.external_data import DiskBackedWorkspace
+
+    with DiskBackedWorkspace() as ws:
+        resolve_whole_graph(
+            ext_model, s1_empty, _NoGroupOracle(), feed,
+            warmup_iters=0, timed_iters=1, disk_workspace=ws,
+        )
+    assert flags == [False, False]
+
+    # Cache warm-start & _predict_candidate_latency exclude enable_profiling=True and non-positive/non-finite.
+    fp = HardwareFingerprint(
+        os_name="Linux", arch="x86_64", cpu_model="cpu",
+        ep_name="CPUExecutionProvider", ep_version="1.0", device_name="d0",
+    )
+    from markat.resolve.screener import extract_choice_group_candidates
+
+    ponnx = _make_simple_ponnx()
+    c0 = extract_choice_group_candidates(ponnx)["g0"][0]
+    c_hash = canonical_model_hash(c0)
+    c_shapes = extract_input_shapes(c0, None)
+    k_prof = TimingCacheKey(c_hash, c_shapes, fp.ep_name, fp.ep_version, fp.fingerprint_id(), enable_profiling=True)
+    k_zero = TimingCacheKey(c_hash, c_shapes, fp.ep_name, fp.ep_version, fp.fingerprint_id(), warmup_iters=1, enable_profiling=False)
+    k_ok = TimingCacheKey(c_hash, c_shapes, fp.ep_name, fp.ep_version, fp.fingerprint_id(), warmup_iters=2, enable_profiling=False)
+
+    cache = TimingCache(cache_dir=tmp_path / "c")
+    cache.put(k_prof, compute_latency_stats([999.0]))
+    cache.put(k_zero, LatencyStats(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1))
+    priors_empty = cache.warm_start_priors(ponnx, fp)
+    assert priors_empty.total_matched == 0
+
+    # Direct _predict_candidate_latency call also excludes profiled and zero records.
+    rec_prof = _CacheRecord(k_prof, compute_latency_stats([999.0]), (), {})
+    rec_zero = _CacheRecord(k_zero, LatencyStats(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1), (), {})
+    rec_ok = _CacheRecord(k_ok, compute_latency_stats([3.0]), (), {})
+    assert _predict_candidate_latency(c0, [rec_prof, rec_zero]) is None
+    assert _predict_candidate_latency(c0, [rec_prof, rec_zero, rec_ok]) == pytest.approx(3.0)
+
+    cache.put(k_ok, compute_latency_stats([3.0]))
+    priors_ok = cache.warm_start_priors(ponnx, fp)
+    assert priors_ok.predicted_latency_ms["g0"][0] == pytest.approx(3.0)
+
+
+def test_u2r4_f006_trtexec_and_hil_reject_external_data_bytes() -> None:
+    """U2R4-F-006: TrtexecOracle and RemoteHilOracle reject serialized bytes with external data."""
+    ext_t = TensorProto()
+    ext_t.name = "w"
+    ext_t.data_type = TensorProto.FLOAT
+    ext_t.dims.extend([4])
+    ext_t.data_location = TensorProto.EXTERNAL
+    ext_t.external_data.add(key="location", value="w.data")
+    m_ext = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Add", ["x", "w"], ["y"])],
+            "ext_m",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+            initializer=[ext_t],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    raw = m_ext.SerializeToString()
+
+    trt = TrtexecOracle(trtexec_bin="trtexec")
+    with pytest.raises(ValueError, match="external data"):
+        trt.benchmark(raw, {"x": np.ones(4, dtype=np.float32)}, warmup_iters=0, timed_iters=1)
+
+    hil = RemoteHilOracle(transport=lambda req: compute_latency_stats([1.0]))
+    with pytest.raises(ValueError, match="external data"):
+        hil.benchmark(raw, {"x": np.ones(4, dtype=np.float32)}, warmup_iters=0, timed_iters=1)
+
+
+def test_u2r4_f007_trt_recurses_model_functions_and_outputs() -> None:
+    """U2R4-F-007: TRT helpers recurse model.functions and scan graph.output precision signals."""
+    from markat.resolve.trt import (
+        _candidate_precision_tag,
+        _has_trt_unsupported_op,
+        score_trt_candidate,
+    )
+
+    fn_scan = helper.make_function(
+        domain="local",
+        fname="WrapScan",
+        inputs=["x"],
+        outputs=["y"],
+        nodes=[helper.make_node("Scan", ["x"], ["y"])],
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    m_fn_unsup = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("WrapScan", ["x"], ["y"], domain="local")],
+            "m_fn",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid("local", 1)],
+        functions=[fn_scan],
+    )
+    assert _has_trt_unsupported_op(m_fn_unsup) is True
+    assert score_trt_candidate(m_fn_unsup) >= 100.0
+
+    # Precision tag reads model.functions ops (QDQ inside function) and graph.output dtypes (FP16 output).
+    fn_qdq = helper.make_function(
+        domain="local",
+        fname="WrapQdq",
+        inputs=["x", "s", "z"],
+        outputs=["y"],
+        nodes=[helper.make_node("QuantizeLinear", ["x", "s", "z"], ["y"])],
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    m_fn_qdq = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("WrapQdq", ["x", "s", "z"], ["y"], domain="local")],
+            "m_fn_qdq",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.INT8, [1, 4])],
+            initializer=[
+                numpy_helper.from_array(np.array(0.1, dtype=np.float32), "s"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "z"),
+            ],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid("local", 1)],
+        functions=[fn_qdq],
+    )
+    assert _candidate_precision_tag(m_fn_qdq) == "int8_static_qdq"
+
+    m_out_fp16 = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["x"], ["y"])],
+            "m_out_fp16",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    assert _candidate_precision_tag(m_out_fp16) == "fp16"
+
+
+def test_u2r4_f008_bool_rejections() -> None:
+    """U2R4-F-008: reject bool in pipeline priors, runner warmup/iters, and TimingCacheKey.from_dict."""
+    from markat.resolve.cache import WarmStartPriors
+    from markat.resolve.pipeline import _apply_legality_and_trt_filters, _filter_priors_to_allowed
+
+    bad_priors = WarmStartPriors(
+        rankings={"g0": [0, 1]},
+        predicted_latency_ms={"g0": {0: True, 1: False}},  # type: ignore[dict-item]
+        matched_groups={"g0": 2},
+        total_matched=2,
+    )
+    filt, ok = _filter_priors_to_allowed(bad_priors, {"g0": [0, 1]})
+    assert ok is False
+    assert filt.total_matched == 0
+
+    filt_none, ok_none = _filter_priors_to_allowed(bad_priors, None)
+    assert ok_none is False
+    assert filt_none.matched_groups["g0"] == 2
+
+    # local_matched in _apply_legality_and_trt_filters rejects bool and non-positive.
+    ponnx = _make_simple_ponnx()
+    c0 = _tiny_relu_model()
+    seen_priors: list[Any] = []
+    with patch("markat.resolve.pipeline.prune_trt_candidates") as mock_prune:
+        mock_prune.side_effect = lambda _c, **kw: (seen_priors.append(kw["warm_start_priors"]) or ({"g0": [0]}, {"g0": {0: 1.0}}))
+        _apply_legality_and_trt_filters(
+            ponnx,
+            {"g0": [c0, c0]},
+            canonical_ep="TensorrtExecutionProvider",
+            active_profile=None,
+            probe_ep=False,
+            use_trt=True,
+            trt_prune_candidates=True,
+            trt_max_candidates_per_group=1,
+            priors=WarmStartPriors(
+                rankings={"g0": [0, 1]},
+                predicted_latency_ms={"g0": {0: True, 1: 0.0}},  # type: ignore[dict-item]
+                matched_groups={"g0": 2},
+                total_matched=2,
+            ),
+        )
+    assert seen_priors[0].matched_groups["g0"] == 0
+
+    with pytest.raises(ValueError, match="warmup"):
+        benchmark_onnx_artifact(c0, {"x": np.ones((1, 4), dtype=np.float32)}, warmup=True, iters=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="iters"):
+        benchmark_onnx_artifact(c0, {"x": np.ones((1, 4), dtype=np.float32)}, warmup=0, iters=True)  # type: ignore[arg-type]
+
+    base_d = TimingCacheKey("h", {"x": (1, 4)}, "CPUExecutionProvider", "1.0", "dev").to_dict()
+    for field_name, bad_val in [("warmup_iters", True), ("timed_iters", False), ("enable_profiling", "false")]:
+        bad_d = dict(base_d)
+        bad_d[field_name] = bad_val
+        with pytest.raises(ValueError, match=field_name):
+            TimingCacheKey.from_dict(bad_d)
+
+
+def test_u2r4_f009_f010_infer_ep_chain_and_exports() -> None:
+    """U2R4-F-009 & F-010: _infer_ep_from_oracle walks chain; oracle.__all__ exports chain helpers."""
+    import markat.benchmark.oracle as oracle_mod
+    from markat.resolve.cache import _infer_ep_from_oracle
+
+    assert "iter_oracle_chain" in oracle_mod.__all__
+    assert "unwrap_oracle" in oracle_mod.__all__
+
+    inner = types.SimpleNamespace(providers=["CUDAExecutionProvider"])
+    nested = types.SimpleNamespace(oracle=types.SimpleNamespace(_oracle=inner))
+    assert _infer_ep_from_oracle(nested) == "CUDAExecutionProvider"
+
+    fp_trt = HardwareFingerprint("Linux", "x86_64", "cpu", "TensorrtExecutionProvider", "1.0", "g0")
+    cached_trt = CachedRuntimeOracle(oracle_mod.MockRuntimeOracle(), TimingCache(), fingerprint=fp_trt)
+    assert _infer_ep_from_oracle(types.SimpleNamespace(oracle=cached_trt)) == "TensorrtExecutionProvider"
+
+
+def test_u2r4_f011_profiling_gated_on_multi_group_and_budget() -> None:
+    """U2R4-F-011: dedicated profiling call is skipped for 1-group or exhausted budget (mem & disk)."""
+    ponnx = _make_simple_ponnx()
+    calls_1g: list[bool] = []
+
+    class _ProfOracle:
+        ep_name = "CPUExecutionProvider"
+        supports_profiling = True
+
+        def benchmark(
+            self, _m: Any, _f: Any, warmup_iters: int = 0, timed_iters: int = 1, enable_profiling: bool = False
+        ) -> LatencyStats:
+            calls_1g.append(enable_profiling)
+            return compute_latency_stats([1.0] * max(1, timed_iters), profile_trace_opt=None)
+
+    s1 = Stage1ScreeningResult({"g0": 0}, {"g0": [0, 1]}, {"g0": 1.0})
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+    resolve_whole_graph(ponnx, s1, _ProfOracle(), feed, max_evaluations=4, warmup_iters=0, timed_iters=1)
+    assert True not in calls_1g
+
+    from markat.ponnx.external_data import DiskBackedWorkspace
+
+    calls_1g.clear()
+    with DiskBackedWorkspace() as ws:
+        resolve_whole_graph(
+            ponnx, s1, _ProfOracle(), feed,
+            max_evaluations=4, warmup_iters=0, timed_iters=1, disk_workspace=ws,
+        )
+    assert True not in calls_1g
+
+    # 2-group ponnx with exhausted budget (max_evaluations=1 -> only baseline runs).
+    c0_a = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["h"], name="c0a")], "c0a",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 4])],
+    )
+    c0_b = helper.make_graph(
+        [helper.make_node("Relu", ["h"], ["y"], name="c0b")], "c0b",
+        [helper.make_tensor_value_info("h", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    s0 = make_choice_site_node("s0", "g0", [c0_a], [{}], inputs=["x"], outputs=["h"])
+    s1_n = make_choice_site_node("s1", "g1", [c0_b], [{}], inputs=["h"], outputs=["y"])
+    ponnx_2g = helper.make_model(
+        helper.make_graph(
+            [s0, s1_n], "p2b",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    s1_2g = Stage1ScreeningResult({"g0": 0, "g1": 0}, {"g0": [0], "g1": [0]}, {"g0": 0.5, "g1": 0.5})
+    calls_1g.clear()
+    resolve_whole_graph(ponnx_2g, s1_2g, _ProfOracle(), feed, max_evaluations=1, warmup_iters=0, timed_iters=1)
+    assert True not in calls_1g
+
+    calls_1g.clear()
+    with DiskBackedWorkspace() as ws:
+        resolve_whole_graph(
+            ponnx_2g, s1_2g, _ProfOracle(), feed,
+            max_evaluations=1, warmup_iters=0, timed_iters=1, disk_workspace=ws,
+        )
+    assert True not in calls_1g
+
+
+def test_u2r4_f012_resolve_regimes_shares_resolved_trt_cache_dir(tmp_path: Path) -> None:
+    """U2R4-F-012: resolve_regimes uses resolve_trt_cache_dir and passes it to create_oracle & resolve_ponnx."""
+    from markat.resolve.regimes import resolve_regimes as rr_fn
+
+    c0 = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"])], "c0",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    c1 = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])], "c1",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    ponnx = helper.make_model(
+        helper.make_graph(
+            [make_choice_site_node("s0", "g0", [c0, c1], [{}, {}], inputs=["x"], outputs=["y"])],
+            "p_reg",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["B", 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["B", 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    seen_create_dir: list[Any] = []
+    seen_resolve_dir: list[Any] = []
+
+    class _TrtStub:
+        ep_name = "TensorrtExecutionProvider"
+        providers = [("TensorrtExecutionProvider", {})]
+
+        def run_outputs(self, _m: Any, feed: Any) -> list[np.ndarray]:
+            return [np.maximum(0.0, feed["x"])]
+
+        def benchmark(self, _m: Any, _f: Any, **_kw: Any) -> LatencyStats:
+            return compute_latency_stats([1.0])
+
+    def _fake_create_oracle(*_a: Any, **kw: Any) -> Any:
+        seen_create_dir.append(kw.get("trt_cache_dir"))
+        return _TrtStub()
+
+    def _fake_resolve_ponnx(*_a: Any, **kw: Any) -> Any:
+        seen_resolve_dir.append(kw.get("trt_cache_dir"))
+        return types.SimpleNamespace(
+            winning_model=_tiny_relu_model(),
+            stage2_result=types.SimpleNamespace(winning_stats=compute_latency_stats([1.0])),
+            fingerprint=HardwareFingerprint("Linux", "x86_64", "cpu", "TensorrtExecutionProvider", "1.0", "g0"),
+        )
+
+    cache_dir = tmp_path / "shared_cache"
+    with (
+        patch("markat.resolve.regimes.create_oracle", side_effect=_fake_create_oracle),
+        patch("markat.resolve.regimes.resolve_ponnx", side_effect=_fake_resolve_ponnx),
+    ):
+        rr_fn(
+            ponnx,
+            [RegimeSpec(name="b1", input_shapes={"x": [1, 4]})],
+            output_dir=tmp_path / "out",
+            backend="trt",
+            cache_dir=cache_dir,
+        )
+    expected = cache_dir / "trt"
+    assert expected.is_dir()
+    assert seen_create_dir == [expected]
+    assert seen_resolve_dir == [expected]
+
 

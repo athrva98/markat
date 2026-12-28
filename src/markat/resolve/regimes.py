@@ -11,6 +11,7 @@ and provides deterministic host-side bucket selection.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 from math import prod
@@ -32,7 +33,11 @@ from markat.ponnx.external_data import (
 from markat.ponnx.schema import validate_ponnx
 from markat.resolve.cache import CachedRuntimeOracle, HardwareFingerprint, TimingCache, canonical_ep_name
 from markat.resolve.pipeline import _validate_caller_oracle_ep, resolve_ponnx
-from markat.resolve.trt import DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP
+from markat.resolve.trt import (
+    DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
+    is_trt_backend,
+    resolve_trt_cache_dir,
+)
 
 _ONNX_ELEM_TO_NP: dict[int, np.dtype[Any]] = {
     TensorProto.FLOAT: np.dtype(np.float32),
@@ -529,82 +534,91 @@ def resolve_regimes(
     canonical_ep = canonical_ep_name(backend)
     if oracle is not None:
         _validate_caller_oracle_ep(oracle, canonical_ep)
-    raw_oracle: RuntimeOracle = (
-        oracle
-        if oracle is not None
-        else create_oracle(
-            backend,
-            fallback_to_cpu=fallback_to_cpu,
-            warmup_cv_threshold=0.1,
-            alpha=alpha,
-            trt_cache_dir=trt_cache_dir,
-            trt_fp16_enable=trt_fp16_enable,
-        )
-    )
     shared_cache = TimingCache(cache_dir=cache_dir)
     hw_fp = HardwareFingerprint.detect(ep_name=canonical_ep)
-    active_oracle: RuntimeOracle = (
-        raw_oracle
-        if isinstance(raw_oracle, CachedRuntimeOracle)
-        else CachedRuntimeOracle(raw_oracle, shared_cache, fingerprint=hw_fp)
-    )
+    use_trt = is_trt_backend(canonical_ep)
 
     artifacts: list[RegimeArtifact] = []
-    for regime in regimes:
-        specialized_model, feed = _specialize_model_for_regime(
-            base_model, regime, seed=seed
-        )
-        onnx_out = out_dir / f"{model_name}.{regime.name}.onnx"
-        lock_out = out_dir / f"{model_name}.{regime.name}.ponnx.lock.json"
-
-        pipeline_res = resolve_ponnx(
-            specialized_model,
-            backend=backend,
-            budget=budget,
-            input_feed=feed,
-            oracle=active_oracle,
-            cache=shared_cache,
-            cache_dir=cache_dir,
-            fingerprint=hw_fp,
-            output_path=onnx_out,
-            lock_path=lock_out,
-            base_weights=base_weights,
-            base_dir=base_dir,
-            adjacent_pairs=adjacent_pairs,
-            initial_iters=initial_iters,
-            max_iters=max_iters,
-            halving_factor=halving_factor,
-            warmup_iters=warmup_iters,
-            timed_iters=timed_iters,
-            alpha=alpha,
-            seed=seed,
-            check_output_finite=check_output_finite,
-            min_sqnr_db=min_sqnr_db,
-            min_cosine=min_cosine,
-            trt_cache_dir=trt_cache_dir,
-            trt_fp16_enable=trt_fp16_enable,
-            trt_max_candidates_per_group=trt_max_candidates_per_group,
-            trt_prune_candidates=trt_prune_candidates,
-            fallback_to_cpu=fallback_to_cpu,
-            disk_backed_threshold_bytes=disk_backed_threshold_bytes,
-            target_profile=target_profile,
-            probe_ep=probe_ep,
-        )
-
-        if any(node.op_type == "If" for node in pipeline_res.winning_model.graph.node):
-            raise RuntimeError(
-                f"Resolved model for regime {regime.name!r} unexpectedly contains ONNX If ops"
-            )
-
-        artifacts.append(
-            RegimeArtifact(
-                spec=regime,
-                onnx_path=str(onnx_out),
-                lock_path=str(lock_out),
-                measured_latency_ms=pipeline_res.stage2_result.winning_stats.p50_ms,
-                hardware_fingerprint=pipeline_res.fingerprint.fingerprint_id(),
+    with ExitStack() as stack:
+        resolved_trt_dir: Path | str | None = trt_cache_dir
+        if use_trt and oracle is None:
+            trt_dir_path, tmp_trt_dir = resolve_trt_cache_dir(cache_dir, trt_cache_dir)
+            if tmp_trt_dir is not None:
+                stack.enter_context(tmp_trt_dir)
+            resolved_trt_dir = trt_dir_path
+        raw_oracle: RuntimeOracle = (
+            oracle
+            if oracle is not None
+            else create_oracle(
+                backend,
+                fallback_to_cpu=fallback_to_cpu,
+                warmup_cv_threshold=0.1,
+                alpha=alpha,
+                trt_cache_dir=resolved_trt_dir,
+                trt_fp16_enable=trt_fp16_enable,
             )
         )
+        active_oracle: RuntimeOracle = (
+            raw_oracle
+            if isinstance(raw_oracle, CachedRuntimeOracle)
+            else CachedRuntimeOracle(raw_oracle, shared_cache, fingerprint=hw_fp)
+        )
+
+        for regime in regimes:
+            specialized_model, feed = _specialize_model_for_regime(
+                base_model, regime, seed=seed
+            )
+            onnx_out = out_dir / f"{model_name}.{regime.name}.onnx"
+            lock_out = out_dir / f"{model_name}.{regime.name}.ponnx.lock.json"
+
+            pipeline_res = resolve_ponnx(
+                specialized_model,
+                backend=backend,
+                budget=budget,
+                input_feed=feed,
+                oracle=active_oracle,
+                cache=shared_cache,
+                cache_dir=cache_dir,
+                fingerprint=hw_fp,
+                output_path=onnx_out,
+                lock_path=lock_out,
+                base_weights=base_weights,
+                base_dir=base_dir,
+                adjacent_pairs=adjacent_pairs,
+                initial_iters=initial_iters,
+                max_iters=max_iters,
+                halving_factor=halving_factor,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
+                alpha=alpha,
+                seed=seed,
+                check_output_finite=check_output_finite,
+                min_sqnr_db=min_sqnr_db,
+                min_cosine=min_cosine,
+                trt_cache_dir=resolved_trt_dir,
+                trt_fp16_enable=trt_fp16_enable,
+                trt_max_candidates_per_group=trt_max_candidates_per_group,
+                trt_prune_candidates=trt_prune_candidates,
+                fallback_to_cpu=fallback_to_cpu,
+                disk_backed_threshold_bytes=disk_backed_threshold_bytes,
+                target_profile=target_profile,
+                probe_ep=probe_ep,
+            )
+
+            if any(node.op_type == "If" for node in pipeline_res.winning_model.graph.node):
+                raise RuntimeError(
+                    f"Resolved model for regime {regime.name!r} unexpectedly contains ONNX If ops"
+                )
+
+            artifacts.append(
+                RegimeArtifact(
+                    spec=regime,
+                    onnx_path=str(onnx_out),
+                    lock_path=str(lock_out),
+                    measured_latency_ms=pipeline_res.stage2_result.winning_stats.p50_ms,
+                    hardware_fingerprint=pipeline_res.fingerprint.fingerprint_id(),
+                )
+            )
 
     manifest = RegimeManifest(regimes=artifacts, default_regime=resolved_default)
     resolved_manifest_path = (
