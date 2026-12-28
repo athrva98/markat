@@ -1671,12 +1671,26 @@ fn flat_mul_const_assoc(eg: &mut EGraph, cid: usize, cid_meta: ClassMeta) -> Opt
         return None;
     }
     if any_interval {
-        let non_finite = non_consts.iter().chain(consts.iter()).any(|&t| {
+        let mut all_metas: Vec<ClassMeta> = Vec::with_capacity(non_consts.len() + consts.len());
+        for &t in non_consts.iter().chain(consts.iter()) {
             let mt = meta(eg, t);
-            matches!(derived_interval(&mt), Some((lo, hi)) if !lo.is_finite() || !hi.is_finite())
-        });
-        if non_finite {
-            return None;
+            let iv = derived_interval(&mt)?;
+            if !interval_is_finite_valid(iv) || interval_has_nan(iv) {
+                return None;
+            }
+            all_metas.push(mt);
+        }
+        let check_tag = const_float_tag(&cid_meta.dtype, &all_metas[0].dtype);
+        let mut acc_m = all_metas[0].clone();
+        for pair in all_metas[1..].chunks(2) {
+            let m_b = &pair[0];
+            let m_c = if pair.len() == 2 { &pair[1] } else { &acc_m };
+            if interval_reassoc_check("mul", [&acc_m, m_b, m_c], &check_tag, 1, 1).is_err() {
+                return None;
+            }
+            let acc_iv = derived_interval(&acc_m)?;
+            let next_iv = interval_mul(derived_interval(m_b)?, derived_interval(m_c)?);
+            acc_m.interval = Some(interval_mul(acc_iv, next_iv));
         }
     }
     let mut step_metas: Vec<ClassMeta> = Vec::with_capacity(consts.len() - 1);
@@ -3305,12 +3319,19 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         "trailing_scale_linear_fold" => return apply_trailing_scale_linear(eg, cid, x, y?),
         "detach_elision" => return Some(x),
         "decomposed_silu_to_silu_left" | "decomposed_silu_to_silu_right" => {
-            if eg.class(x).is_some_and(|cls| {
-                cls.meta.dtype.as_deref().is_some_and(|raw_dt| {
-                    let dt = raw_dt.strip_prefix("torch.").unwrap_or(raw_dt);
-                    dt.starts_with("int") || dt.starts_with("uint") || dt == "bool"
+            if is_complex_meta(&meta(eg, x))
+                || is_complex_meta(&meta(eg, cid))
+                || eg.class(x).is_some_and(|cls| {
+                    cls.meta.dtype.as_deref().is_some_and(|raw_dt| {
+                        let dt = raw_dt.strip_prefix("torch.").unwrap_or(raw_dt);
+                        dt.starts_with("int")
+                            || dt.starts_with("uint")
+                            || dt == "bool"
+                            || dt == "complex64"
+                            || dt == "complex128"
+                    })
                 })
-            }) {
+            {
                 return None;
             }
             let x_root = eg.find(x);
@@ -3387,6 +3408,11 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             let half = subst_get(subst, "half")?;
             let one = subst_get(subst, "one")?;
             let inv_sqrt2 = subst_get(subst, "inv_sqrt2")?;
+            if !identity_preserves_dtype(eg, cid, x)
+                || !is_float_dtype_tag(dtype_tag_of(&meta(eg, cid).dtype))
+            {
+                return None;
+            }
             let is_close = |c: usize, target: f64, tol: f64| -> bool {
                 eg.class(c)
                     .and_then(|cls| cls.meta.scalar_val)
@@ -3436,6 +3462,15 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                     None
                 }
             })?;
+            let out_tag = dtype_tag_of(&meta(eg, cid).dtype).to_string();
+            if out_tag.is_empty()
+                || dtype_tag_of(&meta(eg, x).dtype) != out_tag
+                || dtype_tag_of(&meta(eg, w_cid).dtype) != out_tag
+                || dtype_tag_of(&meta(eg, b_cid).dtype) != out_tag
+                || dtype_tag_of(&meta(eg, inner_cid).dtype) != out_tag
+            {
+                return None;
+            }
             let attrs = eg.class(inner_cid)?.nodes.iter().find_map(|n| {
                 if n.op == target_op && n.args.len() == 2 {
                     Some(n.attrs.clone())
@@ -3454,6 +3489,9 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "pow_two_to_mul" => {
             let exp = subst_get(subst, "exp")?;
+            if !identity_preserves_dtype(eg, cid, x) {
+                return None;
+            }
             if eg
                 .class(exp)
                 .and_then(|c| c.meta.scalar_val)
@@ -3469,7 +3507,7 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             if eg
                 .class(exp)
                 .and_then(|c| c.meta.scalar_val)
-                .is_some_and(|v| (v - 1.0).abs() <= 1e-6)
+                .is_some_and(|v| v == 1.0)
                 && identity_preserves_dtype(eg, cid, x)
             {
                 return Some(x);
@@ -3478,6 +3516,11 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
         }
         "pow_half_to_sqrt" => {
             let exp = subst_get(subst, "exp")?;
+            if !identity_preserves_dtype(eg, cid, x)
+                || !is_float_dtype_tag(dtype_tag_of(&meta(eg, cid).dtype))
+            {
+                return None;
+            }
             if eg
                 .class(exp)
                 .and_then(|c| c.meta.scalar_val)
@@ -3531,22 +3574,54 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             return None;
         }
         "log_exp_cancel" | "exp_log_cancel" => {
-            return identity_preserves_dtype(eg, cid, x).then_some(x);
-        }
-        "add_self_to_mul_two" => {
-            if eg.find(x) == eg.find(cid) || eg.class(x).is_some_and(|c| c.meta.is_const) {
+            if !identity_preserves_dtype(eg, cid, x) {
                 return None;
             }
-            let meta = eg.class(cid)?.meta.clone();
+            let x_meta = meta(eg, x);
+            let tag = dtype_tag_of(&x_meta.dtype);
+            if !is_float_dtype_tag(tag) {
+                return None;
+            }
+            let iv = derived_interval(&x_meta)?;
+            if !interval_is_finite_valid(iv) || interval_has_nan(iv) {
+                return None;
+            }
+            let (max_finite, _, min_normal) = float_extremes(tag)?;
+            let safe = if name == "log_exp_cancel" {
+                iv.0 >= min_normal.ln()
+                    && iv.1 <= max_finite.ln()
+                    && iv.0.exp().is_finite()
+                    && iv.1.exp().is_finite()
+            } else {
+                iv.0 >= min_normal && iv.1 <= max_finite && iv.0.ln().is_finite()
+            };
+            return safe.then_some(x);
+        }
+        "add_self_to_mul_two" => {
+            if eg.find(x) == eg.find(cid)
+                || eg.class(x).is_some_and(|c| c.meta.is_const)
+                || !identity_preserves_dtype(eg, cid, x)
+            {
+                return None;
+            }
+            let out_meta = eg.class(cid)?.meta.clone();
+            let out_tag = dtype_tag_of(&out_meta.dtype);
+            let attr = if is_float_dtype_tag(out_tag) {
+                Attr::float(2.0)
+            } else {
+                Attr::Int(2)
+            };
             let two = eg.add(
-                ENode::new("scalar", vec![], vec![Attr::float(2.0)]),
+                ENode::new("scalar", vec![], vec![attr]),
                 Some(ClassMeta {
+                    shape: Some(Vec::new()),
+                    dtype: out_meta.dtype.clone(),
                     scalar_val: Some(2.0),
                     is_const: true,
                     ..ClassMeta::default()
                 }),
             );
-            return Some(add_node(eg, "mul", vec![x, two], meta));
+            return Some(add_node(eg, "mul", vec![x, two], out_meta));
         }
         "neg_mul_left" | "neg_mul_right" => {
             let y_cid = y?;
@@ -6530,27 +6605,27 @@ fn apply_add_sub_cancel(
         {
             return None;
         }
-        if surv_meta.interval.is_some() || canc_meta.interval.is_some() {
-            let is = derived_interval(&surv_meta)?;
-            let ic = derived_interval(&canc_meta)?;
-            if interval_max_abs(is) > max_finite || interval_max_abs(ic) > max_finite {
-                return None;
-            }
-            let inner_iv = if inner_op == "add" {
-                interval_add(is, ic)
-            } else {
-                (is.0 - ic.1, is.1 - ic.0)
-            };
-            if !interval_is_finite_valid(inner_iv) || interval_max_abs(inner_iv) > max_finite {
-                return None;
-            }
-            let sum_mag = interval_max_abs(is) + interval_max_abs(ic);
-            let err_bound = 2.0 * unit_roundoff * sum_mag;
-            let res_mag = interval_max_abs(is);
-            if (res_mag > 0.0 && err_bound / res_mag > 0.05) || (res_mag == 0.0 && err_bound > 0.05)
-            {
-                return None;
-            }
+        let is = derived_interval(&surv_meta)?;
+        let ic = derived_interval(&canc_meta)?;
+        if !interval_is_finite_valid(is) || !interval_is_finite_valid(ic) {
+            return None;
+        }
+        if interval_max_abs(is) > max_finite || interval_max_abs(ic) > max_finite {
+            return None;
+        }
+        let inner_iv = if inner_op == "add" {
+            interval_add(is, ic)
+        } else {
+            (is.0 - ic.1, is.1 - ic.0)
+        };
+        if !interval_is_finite_valid(inner_iv) || interval_max_abs(inner_iv) > max_finite {
+            return None;
+        }
+        let sum_mag = interval_max_abs(is) + interval_max_abs(ic);
+        let err_bound = 2.0 * unit_roundoff * sum_mag;
+        let res_mag = interval_max_abs(is);
+        if (res_mag > 0.0 && err_bound / res_mag > 0.05) || (res_mag == 0.0 && err_bound > 0.05) {
+            return None;
         }
     }
 
@@ -6581,7 +6656,11 @@ fn apply_add_mul_factor(
 
     let c_meta = meta(eg, c_root);
     let c_val = c_meta.scalar_val?;
-    if !c_meta.is_const || !c_val.is_finite() || !is_scalar_shape(&c_meta.shape) {
+    if !c_meta.is_const
+        || !c_val.is_finite()
+        || (c_val == 0.0 && c_val.is_sign_negative())
+        || !is_scalar_shape(&c_meta.shape)
+    {
         return None;
     }
 
@@ -6640,22 +6719,20 @@ fn apply_add_mul_factor(
         {
             return None;
         }
-        if x_meta.interval.is_some() || y_meta.interval.is_some() {
-            let ix = derived_interval(&x_meta)?;
-            let iy = derived_interval(&y_meta)?;
-            let ic = (c_val, c_val);
-            let sum_iv = interval_add(ix, iy);
-            let out_iv = interval_mul(ic, sum_iv);
-            let cx_iv = interval_mul(ic, ix);
-            let cy_iv = interval_mul(ic, iy);
-            for stage in [ix, iy, sum_iv, cx_iv, cy_iv, out_iv] {
-                if !interval_is_finite_valid(stage) || interval_max_abs(stage) > max_finite {
+        let ix = derived_interval(&x_meta)?;
+        let iy = derived_interval(&y_meta)?;
+        let ic = (c_val, c_val);
+        let sum_iv = interval_add(ix, iy);
+        let out_iv = interval_mul(ic, sum_iv);
+        let cx_iv = interval_mul(ic, ix);
+        let cy_iv = interval_mul(ic, iy);
+        for stage in [ix, iy, sum_iv, cx_iv, cy_iv, out_iv] {
+            if !interval_is_finite_valid(stage) || interval_max_abs(stage) > max_finite {
+                return None;
+            }
+            if let Some(min_nz) = interval_min_nonzero_abs(stage) {
+                if min_nz < min_normal {
                     return None;
-                }
-                if let Some(min_nz) = interval_min_nonzero_abs(stage) {
-                    if min_nz < min_normal {
-                        return None;
-                    }
                 }
             }
         }
@@ -11242,21 +11319,26 @@ mod tests {
         // 1b. decomposed_silu_to_silu (left & right) and decomposed_gelu_to_gelu
         {
             let mut eg_act = EGraph::new();
+            let f32_meta = ClassMeta {
+                shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                ..ClassMeta::default()
+            };
             let ax = eg_act.add(
                 ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
-                Some(ClassMeta::default()),
+                Some(f32_meta.clone()),
             );
             let sig = eg_act.add(
                 ENode::new("sigmoid", vec![ax], vec![]),
-                Some(ClassMeta::default()),
+                Some(f32_meta.clone()),
             );
             let silu_l = eg_act.add(
                 ENode::new("mul", vec![ax, sig], vec![]),
-                Some(ClassMeta::default()),
+                Some(f32_meta.clone()),
             );
             let silu_r = eg_act.add(
                 ENode::new("mul", vec![sig, ax], vec![]),
-                Some(ClassMeta::default()),
+                Some(f32_meta.clone()),
             );
             let half = eg_act.add(
                 ENode::new("scalar", vec![], vec![Attr::Float(0.5_f64.to_bits())]),
@@ -11304,7 +11386,7 @@ mod tests {
             );
             let gelu_dec = eg_act.add(
                 ENode::new("mul", vec![half_x, add_one], vec![]),
-                Some(ClassMeta::default()),
+                Some(f32_meta),
             );
             let fired_act = saturate(
                 &mut eg_act,
@@ -11345,21 +11427,25 @@ mod tests {
         // 1c. MKT-1849: strength reduction, bias fold, relu idempotence, squeeze/unsqueeze, log(exp), neg*mul
         {
             let mut eg_s = EGraph::new();
+            let sx_meta = ClassMeta {
+                shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
+                interval: Some((-2.0, 2.0)),
+                ..ClassMeta::default()
+            };
             let sx = eg_s.add(
                 ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
-                Some(ClassMeta {
-                    dtype: Some("torch.float32".into()),
-                    ..ClassMeta::default()
-                }),
+                Some(sx_meta.clone()),
             );
             let sy = eg_s.add(
                 ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
-                Some(ClassMeta::default()),
+                Some(sx_meta.clone()),
             );
             let sw = eg_s.add(
                 ENode::new("w_ref", vec![], vec![Attr::Str("w".into())]),
                 Some(ClassMeta {
                     shape: Some(vec![Dim::Int(8), Dim::Int(4)]),
+                    dtype: Some("torch.float32".into()),
                     is_const: true,
                     ..ClassMeta::default()
                 }),
@@ -11368,17 +11454,26 @@ mod tests {
                 ENode::new("w_ref", vec![], vec![Attr::Str("b".into())]),
                 Some(ClassMeta {
                     shape: Some(vec![Dim::Int(8)]),
+                    dtype: Some("torch.float32".into()),
                     is_const: true,
                     ..ClassMeta::default()
                 }),
             );
             let lin = eg_s.add(
                 ENode::new("linear", vec![sx, sw], vec![]),
-                Some(ClassMeta::default()),
+                Some(ClassMeta {
+                    shape: Some(vec![Dim::Int(2), Dim::Int(8)]),
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                }),
             );
             let lin_bias = eg_s.add(
                 ENode::new("add", vec![lin, sb], vec![]),
-                Some(ClassMeta::default()),
+                Some(ClassMeta {
+                    shape: Some(vec![Dim::Int(2), Dim::Int(8)]),
+                    dtype: Some("torch.float32".into()),
+                    ..ClassMeta::default()
+                }),
             );
             let c2 = eg_s.add(
                 ENode::new("scalar", vec![], vec![Attr::Float(2.0_f64.to_bits())]),
@@ -11406,18 +11501,15 @@ mod tests {
             );
             let p2 = eg_s.add(
                 ENode::new("pow", vec![sx, c2], vec![]),
-                Some(ClassMeta::default()),
+                Some(sx_meta.clone()),
             );
             let p1 = eg_s.add(
                 ENode::new("pow", vec![sx, c1], vec![]),
-                Some(ClassMeta {
-                    dtype: Some("torch.float32".into()),
-                    ..ClassMeta::default()
-                }),
+                Some(sx_meta.clone()),
             );
             let ph = eg_s.add(
                 ENode::new("pow", vec![sx, ch], vec![]),
-                Some(ClassMeta::default()),
+                Some(sx_meta.clone()),
             );
             let sq = eg_s.add(
                 ENode::new("sqrt", vec![sy], vec![]),
@@ -11443,20 +11535,8 @@ mod tests {
                 ENode::new("squeeze", vec![us], vec![Attr::Int(0)]),
                 Some(ClassMeta::default()),
             );
-            let ex = eg_s.add(
-                ENode::new("exp", vec![sx], vec![]),
-                Some(ClassMeta {
-                    dtype: Some("torch.float32".into()),
-                    ..ClassMeta::default()
-                }),
-            );
-            let lgex = eg_s.add(
-                ENode::new("log", vec![ex], vec![]),
-                Some(ClassMeta {
-                    dtype: Some("torch.float32".into()),
-                    ..ClassMeta::default()
-                }),
-            );
+            let ex = eg_s.add(ENode::new("exp", vec![sx], vec![]), Some(sx_meta.clone()));
+            let lgex = eg_s.add(ENode::new("log", vec![ex], vec![]), Some(sx_meta));
             let nx = eg_s.add(
                 ENode::new("neg", vec![sx], vec![]),
                 Some(ClassMeta::default()),
@@ -11989,13 +12069,18 @@ mod tests {
                 }),
             )
         };
+        let f32_2_4 = ClassMeta {
+            shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+            dtype: Some("torch.float32".into()),
+            ..ClassMeta::default()
+        };
         let x = eg.add(
             ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
         let y = eg.add(
             ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
         let c_half = sc(&mut eg, 0.5);
         let c_one = sc(&mut eg, 1.0);
@@ -12040,7 +12125,7 @@ mod tests {
         );
         let gelu_ok = eg.add(
             ENode::new("mul", vec![half_x, one_p_erf], vec![]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
         let bad_hx = eg.add(
             ENode::new("mul", vec![x, c_two], vec![]),
@@ -12116,6 +12201,7 @@ mod tests {
             ENode::new("w_ref", vec![], vec![Attr::Str("w1".into())]),
             Some(ClassMeta {
                 shape: Some(vec![Dim::Int(4), Dim::Int(2), Dim::Int(3)]),
+                dtype: Some("torch.float32".into()),
                 is_const: true,
                 ..ClassMeta::default()
             }),
@@ -12124,6 +12210,7 @@ mod tests {
             ENode::new("w_ref", vec![], vec![Attr::Str("b4".into())]),
             Some(ClassMeta {
                 shape: Some(vec![Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
                 is_const: true,
                 ..ClassMeta::default()
             }),
@@ -12132,6 +12219,7 @@ mod tests {
             ENode::new("leaf", vec![], vec![Attr::Str("bnc".into())]),
             Some(ClassMeta {
                 shape: Some(vec![Dim::Int(4)]),
+                dtype: Some("torch.float32".into()),
                 is_const: false,
                 ..ClassMeta::default()
             }),
@@ -12140,6 +12228,7 @@ mod tests {
             ENode::new("w_ref", vec![], vec![Attr::Str("bsh".into())]),
             Some(ClassMeta {
                 shape: Some(vec![Dim::Int(3)]),
+                dtype: Some("torch.float32".into()),
                 is_const: true,
                 ..ClassMeta::default()
             }),
@@ -12148,45 +12237,44 @@ mod tests {
             ENode::new("w_ref", vec![], vec![Attr::Str("w2".into())]),
             Some(ClassMeta {
                 shape: Some(vec![Dim::Int(4), Dim::Int(2), Dim::Int(3), Dim::Int(3)]),
+                dtype: Some("torch.float32".into()),
                 is_const: true,
                 ..ClassMeta::default()
             }),
         );
         let c1d = eg.add(
             ENode::new("conv1d", vec![x, w1d], vec![Attr::Int(1)]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
         let c1d_b = eg.add(
             ENode::new("add", vec![c1d, b4], vec![]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
         let _c1d_nc = eg.add(
             ENode::new("add", vec![c1d, b_bad_nc], vec![]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
         let _c1d_sh = eg.add(
             ENode::new("add", vec![c1d, b_bad_sh], vec![]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
         let c2d = eg.add(
             ENode::new("conv2d", vec![x, w2d], vec![Attr::Int(1)]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
         let c2d_b = eg.add(
             ENode::new("add", vec![c2d, b4], vec![]),
-            Some(ClassMeta::default()),
+            Some(f32_2_4.clone()),
         );
 
         // Algebraic cancellations & sign rules (+ declines)
-        let add_self = eg.add(
-            ENode::new("add", vec![x, x], vec![]),
-            Some(ClassMeta::default()),
-        );
+        let add_self = eg.add(ENode::new("add", vec![x, x], vec![]), Some(f32_2_4.clone()));
         let xf = eg.add(
             ENode::new("leaf", vec![], vec![Attr::Str("xf".into())]),
             Some(ClassMeta {
                 shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
                 dtype: Some("torch.float32".into()),
+                interval: Some((0.5, 4.0)),
                 ..ClassMeta::default()
             }),
         );
@@ -12260,11 +12348,17 @@ mod tests {
         );
         let xt_c = eg.add(
             ENode::new("leaf", vec![], vec![Attr::Str("xt_c".into())]),
-            Some(tensor_meta(&[4], "torch.float32", false)),
+            Some(ClassMeta {
+                interval: Some((-2.0, 2.0)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
         );
         let yt_c = eg.add(
             ENode::new("leaf", vec![], vec![Attr::Str("yt_c".into())]),
-            Some(tensor_meta(&[4], "torch.float32", false)),
+            Some(ClassMeta {
+                interval: Some((-1.0, 3.0)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
         );
         let x_sub_yt = eg.add(
             ENode::new("sub", vec![xt_c, yt_c], vec![]),
@@ -13366,11 +13460,17 @@ mod tests {
         let mut eg = EGraph::new();
         let x = eg.add(
             ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
-            tm(&[1, 16, 8, 8], "torch.float32"),
+            Some(ClassMeta {
+                interval: Some((-2.0, 2.0)),
+                ..tensor_meta(&[1, 16, 8, 8], "torch.float32", false)
+            }),
         );
         let y = eg.add(
             ENode::new("leaf", vec![], vec![Attr::Str("y".into())]),
-            tm(&[1, 16, 8, 8], "torch.float32"),
+            Some(ClassMeta {
+                interval: Some((-1.0, 3.0)),
+                ..tensor_meta(&[1, 16, 8, 8], "torch.float32", false)
+            }),
         );
         let xy = eg.add(
             ENode::new("add", vec![x, y], vec![]),
@@ -13659,11 +13759,17 @@ mod tests {
         let mut eg_f = EGraph::new();
         let fx = eg_f.add(
             ENode::new("leaf", vec![], vec![Attr::Str("fx".into())]),
-            tm(&[1, 6, 16], "torch.float32"),
+            Some(ClassMeta {
+                interval: Some((-2.0, 2.0)),
+                ..tensor_meta(&[1, 6, 16], "torch.float32", false)
+            }),
         );
         let fy = eg_f.add(
             ENode::new("leaf", vec![], vec![Attr::Str("fy".into())]),
-            tm(&[1, 6, 16], "torch.float32"),
+            Some(ClassMeta {
+                interval: Some((-1.0, 3.0)),
+                ..tensor_meta(&[1, 6, 16], "torch.float32", false)
+            }),
         );
         let half = sc(&mut eg_f, 0.5, "torch.float32", &[], true);
         let m_cx = eg_f.add(
@@ -13901,5 +14007,195 @@ mod tests {
             saturate(&mut eg_fd, &factor_rules, 2, 300),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn u4_soundness_guards_refuse_unsafe_rewrites() {
+        // 1. decomposed_silu_to_silu_* rejects complex64/complex128.
+        let mut eg_c = EGraph::new();
+        let cx = eg_c.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("cx".into())]),
+            Some(tensor_meta(&[4], "torch.complex64", false)),
+        );
+        let csig = eg_c.add(
+            ENode::new("sigmoid", vec![cx], vec![]),
+            Some(tensor_meta(&[4], "torch.complex64", false)),
+        );
+        let _csilu = eg_c.add(
+            ENode::new("mul", vec![cx, csig], vec![]),
+            Some(tensor_meta(&[4], "torch.complex64", false)),
+        );
+        assert!(saturate(
+            &mut eg_c,
+            &[
+                "decomposed_silu_to_silu_left".to_string(),
+                "decomposed_silu_to_silu_right".to_string(),
+            ],
+            2,
+            100
+        )
+        .is_empty());
+
+        // 2. log_exp_cancel / exp_log_cancel refuse missing, non-positive, or overflow intervals.
+        let mut eg_le = EGraph::new();
+        let lx_no_iv = eg_le.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("no_iv".into())]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let lx_neg = eg_le.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("neg".into())]),
+            Some(ClassMeta {
+                interval: Some((-1.0, 2.0)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let lx_ovf = eg_le.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ovf".into())]),
+            Some(ClassMeta {
+                interval: Some((0.0, 100.0)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        for v in [lx_no_iv, lx_ovf] {
+            let e = eg_le.add(
+                ENode::new("exp", vec![v], vec![]),
+                Some(tensor_meta(&[4], "torch.float32", false)),
+            );
+            let _ = eg_le.add(
+                ENode::new("log", vec![e], vec![]),
+                Some(tensor_meta(&[4], "torch.float32", false)),
+            );
+        }
+        for v in [lx_no_iv, lx_neg] {
+            let l = eg_le.add(
+                ENode::new("log", vec![v], vec![]),
+                Some(tensor_meta(&[4], "torch.float32", false)),
+            );
+            let _ = eg_le.add(
+                ENode::new("exp", vec![l], vec![]),
+                Some(tensor_meta(&[4], "torch.float32", false)),
+            );
+        }
+        assert!(saturate(
+            &mut eg_le,
+            &["log_exp_cancel".to_string(), "exp_log_cancel".to_string()],
+            2,
+            100
+        )
+        .is_empty());
+
+        // 3. pow_one_identity requires exact v == 1.0 (rejects 1.0 + 1e-7).
+        let mut eg_p = EGraph::new();
+        let px = eg_p.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("px".into())]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let almost_one = eg_p.add(
+            ENode::new("scalar", vec![], vec![Attr::float(1.0 + 1e-7)]),
+            Some(ClassMeta {
+                scalar_val: Some(1.0 + 1e-7),
+                is_const: true,
+                dtype: Some("torch.float32".into()),
+                shape: Some(vec![]),
+                ..ClassMeta::default()
+            }),
+        );
+        let _p = eg_p.add(
+            ENode::new("pow", vec![px, almost_one], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        assert!(saturate(&mut eg_p, &["pow_one_identity".to_string()], 2, 100).is_empty());
+
+        // 4. apply_add_sub_cancel and apply_add_mul_factor refuse float operands without intervals,
+        // and apply_add_mul_factor refuses -0.0.
+        let mut eg_cf = EGraph::new();
+        let ux = eg_cf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("ux".into())]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let uy = eg_cf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("uy".into())]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let u_add = eg_cf.add(
+            ENode::new("add", vec![ux, uy], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let _ = eg_cf.add(
+            ENode::new("sub", vec![u_add, uy], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let neg_zero = eg_cf.add(
+            ENode::new("scalar", vec![], vec![Attr::float(-0.0)]),
+            Some(ClassMeta {
+                scalar_val: Some(-0.0),
+                is_const: true,
+                dtype: Some("torch.float32".into()),
+                shape: Some(vec![]),
+                ..ClassMeta::default()
+            }),
+        );
+        let bx = eg_cf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("bx".into())]),
+            Some(ClassMeta {
+                interval: Some((-1.0, 1.0)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let by = eg_cf.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("by".into())]),
+            Some(ClassMeta {
+                interval: Some((-1.0, 1.0)),
+                ..tensor_meta(&[4], "torch.float32", false)
+            }),
+        );
+        let mx = eg_cf.add(
+            ENode::new("mul", vec![neg_zero, bx], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let my = eg_cf.add(
+            ENode::new("mul", vec![neg_zero, by], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        let _ = eg_cf.add(
+            ENode::new("add", vec![mx, my], vec![]),
+            Some(tensor_meta(&[4], "torch.float32", false)),
+        );
+        assert!(saturate(
+            &mut eg_cf,
+            &[
+                "add_sub_cancel_right".to_string(),
+                "add_mul_factor_left".to_string(),
+            ],
+            2,
+            100
+        )
+        .is_empty());
+
+        // 5. add_self_to_mul_two emits typed scalar(2.0) with dtype matching output.
+        let mut eg_two = EGraph::new();
+        let tx = eg_two.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("tx".into())]),
+            Some(tensor_meta(&[4], "torch.float16", false)),
+        );
+        let add_tx = eg_two.add(
+            ENode::new("add", vec![tx, tx], vec![]),
+            Some(tensor_meta(&[4], "torch.float16", false)),
+        );
+        assert_eq!(
+            saturate(&mut eg_two, &["add_self_to_mul_two".to_string()], 2, 100),
+            vec!["add_self_to_mul_two".to_string()]
+        );
+        let root = eg_two.find(add_tx);
+        let two_cid = eg_two.class(root).and_then(|cls| {
+            cls.nodes
+                .iter()
+                .find_map(|n| (n.op == "mul").then_some(n.args[1]))
+        });
+        assert!(two_cid.is_some_and(|cid| {
+            eg_two.class(cid).is_some_and(|cls| {
+                cls.meta.dtype.as_deref() == Some("torch.float16") && cls.meta.shape == Some(vec![])
+            })
+        }));
     }
 }

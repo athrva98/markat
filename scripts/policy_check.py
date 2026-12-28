@@ -163,14 +163,29 @@ def check_ci_step_guards(ci_text: str) -> list[str]:
     return errors
 
 # Banned coverage and linter suppressions in Python (AGENTS.md Section 3).
-PYTHON_SUPPRESSION_PATTERNS = (
-    (r"#\s*pragma\s*:\s*no\s+cover\b", "pragma: no cover added"),
-    (r"#\s*noqa\b(?!\s*:\s*[A-Z0-9,\s]+)", "bare # noqa without rule code added"),
-    (r"#\s*type\s*:\s*ignore\b(?!\s*\[[^\]]+\])", "bare # type: ignore without rule code added"),
-    (r"#\s*pylint\s*:\s*disable\b", "pylint: disable added"),
+# Tuples are (pattern, label, regex_flags).
+PYTHON_SUPPRESSION_PATTERNS: tuple[tuple[str, str, int], ...] = (
+    (r"#\s*pragma\s*:\s*no\s+cover\b", "pragma: no cover added", re.IGNORECASE),
     (
-        r"warnings\.filterwarnings\(\s*[\"']ignore[\"']\s*\)",
-        "unfiltered warnings.filterwarnings('ignore') added",
+        r"#\s*noqa\b(?!\s*:\s*[A-Z][A-Z0-9]*(?:\s*,\s*[A-Z][A-Z0-9]*)*\b)",
+        "bare # noqa without rule code added",
+        0,
+    ),
+    (
+        r"#\s*type\s*:\s*ignore\b(?!\s*\[[^\]]+\])",
+        "bare # type: ignore without rule code added",
+        re.IGNORECASE,
+    ),
+    (r"#\s*pylint\s*:\s*disable\b", "pylint: disable added", re.IGNORECASE),
+    (
+        r"warnings\.(?:filterwarnings|simplefilter)\(\s*[\"']ignore[\"']\s*(?:,|\))",
+        "unfiltered warnings filter('ignore') added",
+        re.IGNORECASE,
+    ),
+    (
+        r"warnings\.filterwarnings\([^)]*\baction\s*=\s*[\"']ignore[\"']",
+        "unfiltered warnings.filterwarnings(action='ignore') added",
+        re.IGNORECASE,
     ),
 )
 
@@ -187,10 +202,13 @@ RUST_PROD_BANNED_PATTERNS = (
     (r"\b(?:todo|unimplemented|dbg)!\s*\(", "Rust todo!/unimplemented!/dbg! added"),
     (r"//.*\b(?:TODO|FIXME|HACK|XXX)\b", "Rust TODO/FIXME/HACK/XXX added"),
     (
-        r"#!?\s*\[\s*allow\s*\(\s*(?:warnings|clippy::all|dead_code|unused[a-z_]*)\s*\)\s*\]",
+        r"#!?\s*\[\s*allow\s*\([^)]*\b(?:warnings|clippy::all|clippy::unwrap_used|dead_code|unused[a-z_]*)\b[^)]*\)\s*\]",
         "Rust blanket #[allow(...)] suppression added",
     ),
     (r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)", "Rust unsafe block/item added"),
+    (r"\.unwrap\s*\(\s*\)", "Rust .unwrap() added in production source"),
+    (r"\.expect\s*\(", "Rust .expect() added in production source"),
+    (r"\bpanic!\s*\(", "Rust panic!() added in production source"),
 )
 
 RUST_TEST_SKIP_RE = re.compile(r"#\[\s*ignore(?:\s*=\s*\"[^\"]*\")?\s*\]")
@@ -225,10 +243,20 @@ FORBIDDEN_COMMIT_PATHS = (
     "scripts/.preflight_base_stamp",
 )
 
+# Explicit allowlist of benchmark-only test files exempt from MKT-217 timing checks.
+BENCHMARK_TEST_PATHS: frozenset[str] = frozenset(
+    {
+        "tests/test_egraph_rs_benchmark.py",
+        "crates/markat-egraph/tests/benchmark.rs",
+    }
+)
+
 # Release Model Registry Gate paths (AGENTS.md Sections 1, 5, 6).
 REGISTRY_MANIFEST_PATH = "benchmarks/registry_manifest.yaml"
 RELEASE_PROOF_PATH = "benchmarks/release_registry_proof.json"
 MODEL_REGISTRY_DOC_PATH = "docs/model_registry.md"
+RELEASE_DOCS_START_MARKER = "<!-- RELEASE_REGISTRY_START -->"
+RELEASE_DOCS_END_MARKER = "<!-- RELEASE_REGISTRY_END -->"
 VERSION_FILE_SECTIONS: tuple[tuple[str, str], ...] = (
     ("pyproject.toml", "project"),
     ("crates/markat-egraph/Cargo.toml", "package"),
@@ -425,6 +453,104 @@ def detect_release_version_bump(base: str, head: str, changed: list[str]) -> str
     return None
 
 
+def _check_manifest_no_regression(
+    base: str,
+    manifest_path: Path,
+    gate,
+) -> list[str]:
+    """Reject manifest changes that lower floors or silently drop backends/models."""
+    errors: list[str] = []
+    base_show = _git("show", f"{base}:{REGISTRY_MANIFEST_PATH}", check=False)
+    if base_show.returncode != 0 or not base_show.stdout.strip():
+        return errors
+    try:
+        base_raw = gate._load_yaml_document(base_show.stdout)
+        head_manifest = gate.load_manifest(manifest_path)
+    except ValueError as exc:
+        return [f"registry manifest regression check failed: {exc}"]
+
+    if not isinstance(base_raw, dict) or not isinstance(base_raw.get("models"), list):
+        return errors
+
+    head_by_key = {m["key"]: m for m in head_manifest["models"]}
+    excluded_by_key = {
+        b["key"]: b for b in head_manifest.get("excluded_known_blockers", [])
+    }
+    for entry in base_raw["models"]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+            continue
+        key = entry["key"]
+        if key not in head_by_key:
+            blocker = excluded_by_key.get(key)
+            if not blocker or not str(blocker.get("reason", "")).strip():
+                errors.append(
+                    f"registry manifest dropped model '{key}' without a tracked "
+                    f"excluded_known_blockers entry and reason"
+                )
+            continue
+        cur = head_by_key[key]
+        base_sqnr = entry.get("min_sqnr_db")
+        if isinstance(base_sqnr, (int, float)) and not isinstance(base_sqnr, bool):
+            if float(cur["min_sqnr_db"]) < float(base_sqnr):
+                errors.append(
+                    f"registry manifest lowered min_sqnr_db for '{key}' from "
+                    f"{float(base_sqnr):.2f} to {float(cur['min_sqnr_db']):.2f}"
+                )
+        base_cos = entry.get("min_cosine")
+        if isinstance(base_cos, (int, float)) and not isinstance(base_cos, bool):
+            if float(cur["min_cosine"]) < float(base_cos):
+                errors.append(
+                    f"registry manifest lowered min_cosine for '{key}' from "
+                    f"{float(base_cos):.6f} to {float(cur['min_cosine']):.6f}"
+                )
+        base_be = entry.get("required_backends")
+        if isinstance(base_be, list):
+            dropped = sorted(set(base_be) - set(cur["required_backends"]))
+            if dropped:
+                errors.append(
+                    f"registry manifest dropped required_backends {dropped} for '{key}'"
+                )
+    return errors
+
+
+def _check_docs_release_markers(docs_path: Path) -> list[str]:
+    if not docs_path.is_file():
+        return [f"docs file missing required release markers: {MODEL_REGISTRY_DOC_PATH}"]
+    text = docs_path.read_text(encoding="utf-8")
+    start = text.find(RELEASE_DOCS_START_MARKER)
+    end = text.find(RELEASE_DOCS_END_MARKER)
+    if start == -1 or end == -1 or start >= end:
+        return [
+            f"{MODEL_REGISTRY_DOC_PATH} missing ordered {RELEASE_DOCS_START_MARKER} / "
+            f"{RELEASE_DOCS_END_MARKER} markers"
+        ]
+    return []
+
+
+def _check_version_files_match(root: Path) -> list[str]:
+    versions: dict[str, str | None] = {}
+    for rel_path, section in VERSION_FILE_SECTIONS:
+        file_path = root / rel_path
+        if file_path.is_file():
+            versions[rel_path] = _parse_version_from_toml(
+                file_path.read_text(encoding="utf-8"), section
+            )
+    if len(versions) == 2:
+        py_ver = versions["pyproject.toml"]
+        rs_ver = versions["crates/markat-egraph/Cargo.toml"]
+        if py_ver is None or rs_ver is None:
+            return [
+                f"unable to parse versions from pyproject.toml ({py_ver!r}) or "
+                f"crates/markat-egraph/Cargo.toml ({rs_ver!r})"
+            ]
+        if py_ver != rs_ver:
+            return [
+                f"version mismatch on release bump: pyproject.toml={py_ver!r} != "
+                f"crates/markat-egraph/Cargo.toml={rs_ver!r}"
+            ]
+    return []
+
+
 def check_release_registry_gate(
     base: str,
     head: str,
@@ -448,8 +574,13 @@ def check_release_registry_gate(
 
     manifest_path = root / REGISTRY_MANIFEST_PATH
     proof_path = root / RELEASE_PROOF_PATH
+    docs_path = root / MODEL_REGISTRY_DOC_PATH
+
+    if touches_manifest and manifest_path.is_file():
+        errors.extend(_check_manifest_no_regression(base, manifest_path, gate))
 
     if bumped_version is not None:
+        errors.extend(_check_version_files_match(root))
         if not touches_proof:
             errors.append(
                 f"release version bump to {bumped_version} must update "
@@ -460,6 +591,7 @@ def check_release_registry_gate(
                 f"release version bump to {bumped_version} must update "
                 f"{MODEL_REGISTRY_DOC_PATH} from the verified proof"
             )
+        errors.extend(_check_docs_release_markers(docs_path))
         if touches_proof:
             if not proof_path.is_file():
                 errors.append(f"release proof file missing: {RELEASE_PROOF_PATH}")
@@ -486,12 +618,15 @@ def check_release_registry_gate(
             errors.append(f"registry manifest validation failed: {exc}")
 
     if touches_proof:
+        errors.extend(_check_docs_release_markers(docs_path))
         try:
-            gate.verify_release_registry_proof(
+            proof = gate.verify_release_registry_proof(
                 proof_path,
                 manifest_path=manifest_path,
                 strict=True,
             )
+            if not isinstance(proof.get("markat_version"), str) or not proof["markat_version"].strip():
+                errors.append("release proof missing non-empty 'markat_version'")
         except ValueError as exc:
             errors.append(f"release registry proof validation failed: {exc}")
 
@@ -572,8 +707,8 @@ def matches_skip(line: str) -> bool:
 
 
 def is_benchmark_test_path(path: str) -> bool:
-    """True for test files that record benchmark measurements for the trend."""
-    return "benchmark" in Path(path).name
+    """True only for explicitly allowlisted benchmark-only test files."""
+    return path.replace("\\", "/") in BENCHMARK_TEST_PATHS
 
 
 def matches_timing_assertion(line: str) -> bool:
@@ -623,11 +758,88 @@ def check_python_suppressions(diff_text: str, *, path: str) -> list[str]:
     """Detect banned coverage/linter suppressions added in Python files."""
     errors: list[str] = []
     for line in added_lines(diff_text):
-        for pattern, label in PYTHON_SUPPRESSION_PATTERNS:
-            if re.search(pattern, line, re.IGNORECASE):
+        for pattern, label, flags in PYTHON_SUPPRESSION_PATTERNS:
+            if re.search(pattern, line, flags):
                 errors.append(f"{label} in {path}: {line.strip()}")
                 break
     return errors
+
+
+def _expr_uses_clock(node: ast.AST, clock_vars: set[str]) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id in clock_vars:
+            return True
+        if isinstance(child, ast.Call):
+            target = child.func
+            name = (
+                target.attr
+                if isinstance(target, ast.Attribute)
+                else target.id
+                if isinstance(target, ast.Name)
+                else ""
+            )
+            if name in {"process_time", "perf_counter", "time", "monotonic"}:
+                if (
+                    name != "time"
+                    or (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "time")
+                ):
+                    return True
+    return False
+
+
+def check_python_multiline_timing_assertions(source: str, *, path: str) -> list[str]:
+    """Detect multi-line wall-clock assertions inside Python test functions (MKT-217)."""
+    try:
+        tree = ast.parse(source, filename=path)
+    except SyntaxError:
+        return []
+    errors: list[str] = []
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or not func.name.startswith("test_"):
+            continue
+        clock_vars: set[str] = set()
+        for node in ast.walk(func):
+            if isinstance(node, ast.Assign) and _expr_uses_clock(node.value, clock_vars):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        clock_vars.add(tgt.id)
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and node.value is not None
+                and isinstance(node.target, ast.Name)
+                and _expr_uses_clock(node.value, clock_vars)
+            ):
+                clock_vars.add(node.target.id)
+        if not clock_vars:
+            continue
+        for node in ast.walk(func):
+            if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare):
+                if any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in node.test.ops):
+                    operands = [node.test.left, *node.test.comparators]
+                    if any(_expr_uses_clock(expr, clock_vars) for expr in operands):
+                        errors.append(
+                            f"multi-line wall-clock assertion in {path}:{node.lineno} ({func.name})"
+                        )
+    return errors
+
+
+def _strip_policy_regex_literals(source: str) -> str:
+    """Return *source* with string literals inside BANNED_WORDING_PATTERNS blanked."""
+    lines = source.splitlines()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    blank_ranges: list[tuple[int, int]] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "BANNED_WORDING_PATTERNS":
+                    blank_ranges.append((node.lineno, node.end_lineno or node.lineno))
+    for start, end in blank_ranges:
+        for idx in range(max(0, start - 1), min(len(lines), end)):
+            lines[idx] = ""
+    return "\n".join(lines)
 
 
 def check_python_stubs(diff_text: str, *, path: str) -> list[str]:
@@ -692,22 +904,29 @@ def _has_assert_helper_call(func: ast.FunctionDef | ast.AsyncFunctionDef) -> boo
     return False
 
 
+def _is_broad_except_type(exc_type: ast.expr | None) -> bool:
+    if exc_type is None:
+        return True
+    if isinstance(exc_type, ast.Name) and exc_type.id in {"Exception", "BaseException"}:
+        return True
+    if isinstance(exc_type, ast.Tuple):
+        return any(_is_broad_except_type(elt) for elt in exc_type.elts)
+    return False
+
+
 def _is_swallowed_except(handler: ast.ExceptHandler) -> bool:
-    # Bare except: or except (Exception|BaseException): with only pass/...
-    is_broad = handler.type is None or (
-        isinstance(handler.type, ast.Name) and handler.type.id in {"Exception", "BaseException"}
-    )
-    if not is_broad:
+    # Bare except:, except Exception:, or except (Exception, ...): with trivial no-op body.
+    if not _is_broad_except_type(handler.type):
         return False
     if len(handler.body) == 1:
         stmt = handler.body[0]
-        if isinstance(stmt, ast.Pass):
+        if isinstance(stmt, (ast.Pass, ast.Continue)):
             return True
-        if (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Constant)
-            and stmt.value.value is Ellipsis
+        if isinstance(stmt, ast.Return) and (
+            stmt.value is None or isinstance(stmt.value, ast.Constant)
         ):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             return True
     return False
 
@@ -981,22 +1200,36 @@ def validate_pr_body(
     errors.extend(check_banned_wording(body, context="PR body"))
 
     # Live GitHub API issue verification when running in CI with token + repo.
-    if issue_number is not None and repo and token:
-        try:
-            payload = issue_fetcher(repo, issue_number, token)
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            errors.append(f"failed to verify linked GitHub issue #{issue_number} via API: {exc}")
+    if issue_number is not None:
+        if repo and token:
+            try:
+                payload = issue_fetcher(repo, issue_number, token)
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                errors.append(
+                    f"failed to verify linked GitHub issue #{issue_number} via API: {exc}"
+                )
+            else:
+                if "pull_request" in payload:
+                    errors.append(
+                        f"linked reference #{issue_number} is a pull request, not a GitHub issue"
+                    )
+                title = str(payload.get("title") or "")
+                issue_body = str(payload.get("body") or "")
+                if ticket_id and ticket_id not in f"{title}\n{issue_body}".upper():
+                    errors.append(
+                        f"linked GitHub issue #{issue_number} ('{title}') does not reference {ticket_id}"
+                    )
+        elif os.environ.get("GITHUB_ACTIONS") == "true":
+            errors.append(
+                f"live GitHub issue verification for #{issue_number} requires "
+                "GITHUB_TOKEN and GITHUB_REPOSITORY in CI"
+            )
         else:
-            if "pull_request" in payload:
-                errors.append(
-                    f"linked reference #{issue_number} is a pull request, not a GitHub issue"
-                )
-            title = str(payload.get("title") or "")
-            issue_body = str(payload.get("body") or "")
-            if ticket_id and ticket_id not in f"{title}\n{issue_body}".upper():
-                errors.append(
-                    f"linked GitHub issue #{issue_number} ('{title}') does not reference {ticket_id}"
-                )
+            print(
+                f"WARNING: skipping live GitHub issue verification for #{issue_number} "
+                "(GITHUB_TOKEN or GITHUB_REPOSITORY not set)",
+                file=sys.stderr,
+            )
 
     return errors
 
@@ -1035,12 +1268,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Enforce the repository merge policy.")
     parser.add_argument("--base-ref", default="origin/main", help="Base ref to compare against")
     parser.add_argument("--head-ref", default="HEAD", help="Head ref to check")
+    parser.add_argument(
+        "--allow-no-base",
+        action="store_true",
+        help="Allow running without a resolvable base ref (fails closed by default)",
+    )
     args = parser.parse_args(argv)
 
     errors: list[str] = []
     notes: list[str] = []
     head = args.head_ref
     base = resolve_base(args.base_ref, head)
+
+    if base is None and not args.allow_no_base:
+        errors.append(
+            f"unable to resolve base ref '{args.base_ref}' (pass --allow-no-base to bypass)"
+        )
 
     current_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     floor, branch = parse_coverage_settings(current_text)
@@ -1088,9 +1331,12 @@ def main(argv: list[str] | None = None) -> int:
                 errors.extend(check_python_suppressions(path_diff, path=path))
                 test_file = ROOT / path
                 if test_file.is_file():
-                    errors.extend(
-                        check_test_file_ast(test_file.read_text(encoding="utf-8"), path=path)
-                    )
+                    source = test_file.read_text(encoding="utf-8")
+                    errors.extend(check_test_file_ast(source, path=path))
+                    if not is_benchmark_test_path(path):
+                        errors.extend(
+                            check_python_multiline_timing_assertions(source, path=path)
+                        )
             elif path.startswith("src/markat/") and path.endswith(".py"):
                 path_diff = _diff(base, head, [path])
                 errors.extend(check_python_suppressions(path_diff, path=path))
@@ -1115,12 +1361,32 @@ def main(argv: list[str] | None = None) -> int:
                 check_ci_step_guards(ci_workflow.read_text(encoding="utf-8"))
             )
 
-        # Banned wording / AI attribution scan on added diff lines (excluding policy_check.py itself).
+        # Banned wording / AI attribution scan on added diff lines, including
+        # scripts/policy_check.py outside its BANNED_WORDING_PATTERNS literals.
         wording_paths = [p for p in changed if p != "scripts/policy_check.py"]
         if wording_paths:
             wording_diff = _diff(base, head, wording_paths)
             added_text = "\n".join(added_lines(wording_diff))
             errors.extend(check_banned_wording(added_text, context="diff"))
+        if "scripts/policy_check.py" in changed:
+            pc_file = ROOT / "scripts/policy_check.py"
+            if pc_file.is_file():
+                stripped_pc = set(
+                    _strip_policy_regex_literals(
+                        pc_file.read_text(encoding="utf-8")
+                    ).splitlines()
+                )
+                pc_added = [
+                    line
+                    for line in added_lines(_diff(base, head, ["scripts/policy_check.py"]))
+                    if line in stripped_pc
+                ]
+                if pc_added:
+                    errors.extend(
+                        check_banned_wording(
+                            "\n".join(pc_added), context="scripts/policy_check.py"
+                        )
+                    )
 
         # Banned wording / AI trailers in commit messages.
         log_proc = _git("log", "--format=%B", f"{base}..{head}", check=False)
@@ -1185,14 +1451,20 @@ def main(argv: list[str] | None = None) -> int:
                 executable_sources.append(path)
 
         if executable_sources:
-            tests_changed = any(
-                path.startswith("tests/") and path.endswith(".py") for path in changed
+            py_tests_substantive = any(
+                path.startswith("tests/")
+                and path.endswith(".py")
+                and any(
+                    not is_ignorable(line)
+                    for line in changed_lines(_diff(base, head, [path]))
+                )
+                for path in changed
             )
-            if not tests_changed:
+            if not py_tests_substantive:
                 joined = ", ".join(executable_sources)
                 errors.append(f"executable source changes without a test change: {joined}")
 
-        # Executable Rust source changes require a Rust or Python test change.
+        # Executable Rust source changes require a Rust test change (matching language).
         rust_sources = [
             path
             for path in changed
@@ -1208,17 +1480,25 @@ def main(argv: list[str] | None = None) -> int:
 
         if executable_rust:
             rust_tests_changed = any(
-                (path.startswith("crates/") and "/tests/" in path.replace("\\", "/") and path.endswith(".rs"))
-                or (path.startswith("tests/") and path.endswith(".py"))
+                path.startswith("crates/")
+                and "/tests/" in path.replace("\\", "/")
+                and path.endswith(".rs")
+                and any(
+                    not is_rust_ignorable(line)
+                    for line in changed_lines(_diff(base, head, [path]))
+                )
                 for path in changed
             )
             inline_rust_tests = any(
-                "#[test]" in _diff(base, head, [path]) or "#[cfg(test)]" in _diff(base, head, [path])
+                any(
+                    "#[test]" in line or "#[cfg(test)]" in line
+                    for line in added_lines(_diff(base, head, [path]))
+                )
                 for path in executable_rust
             )
             if not rust_tests_changed and not inline_rust_tests:
                 joined = ", ".join(executable_rust)
-                errors.append(f"executable Rust changes without a test change: {joined}")
+                errors.append(f"executable Rust changes without a Rust test change: {joined}")
 
         # Changes to examples/ or docs/examples/ must update README.md in the same PR.
         examples_changed = any(

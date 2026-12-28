@@ -325,13 +325,16 @@ pub fn dtype_bytes(tag: Option<&str>, known: bool) -> i64 {
         return 4;
     }
     match tag.map(|tag| tag.strip_prefix("torch.").unwrap_or(tag)) {
-        Some("float64") => 8,
-        Some("float32") => 4,
-        Some("float16") | Some("bfloat16") => 2,
-        Some("int64") => 8,
-        Some("int32") => 4,
-        Some("int16") => 2,
-        Some("int8") | Some("uint8") | Some("bool") => 1,
+        Some("float64") | Some("int64") => 8,
+        Some("float32") | Some("int32") => 4,
+        Some("float16") | Some("bfloat16") | Some("int16") => 2,
+        Some("int8")
+        | Some("uint8")
+        | Some("bool")
+        | Some("float8_e4m3fn")
+        | Some("float8_e5m2") => 1,
+        Some("complex64") => 8,
+        Some("complex128") => 16,
         _ => 4,
     }
 }
@@ -761,9 +764,7 @@ fn price_one_inner(
             Some(f64::INFINITY),
         ));
     }
-    if matches!(node.op.as_str(), "leaf" | "scalar" | "const")
-        || crate::lazy_weights::is_symbolic_weight_op(&node.op)
-    {
+    if node.op == "const" || crate::lazy_weights::is_symbolic_weight_op(&node.op) {
         return Ok((CostVec::zero(), Some(0.0)));
     }
     if !arg_classes.is_empty() && arg_classes.iter().all(|class| class.is_const) {
@@ -1508,7 +1509,11 @@ mod tests {
         assert_eq!(dtype_bytes(Some("torch.bfloat16"), true), 2);
         assert_eq!(dtype_bytes(Some("torch.int64"), true), 8);
         assert_eq!(dtype_bytes(Some("torch.bool"), true), 1);
-        assert_eq!(dtype_bytes(Some("torch.float8_e4m3fn"), true), 4);
+        assert_eq!(dtype_bytes(Some("torch.float8_e4m3fn"), true), 1);
+        assert_eq!(dtype_bytes(Some("torch.float8_e5m2"), true), 1);
+        assert_eq!(dtype_bytes(Some("torch.complex64"), true), 8);
+        assert_eq!(dtype_bytes(Some("torch.complex128"), true), 16);
+        assert_eq!(dtype_bytes(Some("torch.unknown_dtype"), true), 4);
         // Mirror strings never hit the table in the oracle.
         assert_eq!(dtype_bytes(Some("torch.float64"), false), 4);
         assert_eq!(dtype_bytes(None, true), 4);

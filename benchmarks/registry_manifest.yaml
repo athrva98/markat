@@ -86,12 +86,12 @@ models:
     repo: AutowareFoundation/diffusion_planner
     domain: av_planning
     loader: av_onnx
-    input_shape: [1, 1530]
+    input_shape: [1]
     min_sqnr_db: 35.0
     min_cosine: 0.999
     required_backends: [cuda, trt, openvino, cpu]
     colab_gpu: T4
-    notes: "diffusion_planner_encoder.onnx (1,530 nodes, 28.8 MB), direct ONNX import"
+    notes: "diffusion_planner_encoder.onnx (1,530 nodes, 28.8 MB); multi-input ONNX (input_shape [1] is a schema placeholder, real feeds are derived from ONNX graph inputs)"
 
   - key: bevformer_tiny
     repo: AXERA-TECH/bevformer
@@ -108,12 +108,12 @@ models:
     repo: PeterBaker/uniad-trt-model
     domain: av_planning
     loader: av_onnx
-    input_shape: [1, 366]
+    input_shape: [1]
     min_sqnr_db: 35.0
     min_cosine: 0.999
     required_backends: [cuda, trt, openvino, cpu]
     colab_gpu: T4
-    notes: "stage6.onnx (366 nodes, 12.9 MB), direct ONNX-to-.ponnx import"
+    notes: "stage6.onnx (366 nodes, 12.9 MB); multi-input ONNX (input_shape [1] is a schema placeholder, real feeds are derived from ONNX graph inputs)"
 
   - key: qcnet_mlp_layer_n2048
     repo: ZikangZhou/QCNet
@@ -292,17 +292,6 @@ models:
     colab_gpu: T4
     notes: "ConvNeXtV2-Pico 224x224"
 
-  - key: fastvit_sa12
-    repo: timm/fastvit_sa12.apple_in1k
-    domain: vision_backbone
-    loader: timm
-    input_shape: [1, 3, 256, 256]
-    min_sqnr_db: 6.0
-    min_cosine: 0.89
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: T4
-    notes: "ORT CUDA EP FP32 baseline exhibits 6.25 dB vs PyTorch (CPU=109.60 dB, FX=999.00 dB); documented runtime behavior"
-
   - key: cvt_13
     repo: microsoft/cvt-13
     domain: vision_backbone
@@ -444,7 +433,7 @@ models:
     min_cosine: 0.999
     required_backends: [cuda, trt, openvino, cpu]
     colab_gpu: T4
-    notes: "Pending re-verification after PR #746/#747 dtype guards"
+    notes: "Full repo ID reconciled with docs/model_registry.md; pending re-verification after PR #746/#747 dtype guards"
 
   - key: segformer_b0
     repo: nvidia/segformer-b0-finetuned-ade-512-512
@@ -455,7 +444,7 @@ models:
     min_cosine: 0.999
     required_backends: [cuda, trt, openvino, cpu]
     colab_gpu: T4
-    notes: "Pending re-verification after PR #746/#747 dtype guards"
+    notes: "Full repo ID reconciled with docs/model_registry.md; pending re-verification after PR #746/#747 dtype guards"
 
   - key: swin_tiny_224
     repo: microsoft/swin-tiny-patch4-window7-224
@@ -477,7 +466,7 @@ models:
     min_cosine: 0.999
     required_backends: [cuda, trt, openvino, cpu]
     colab_gpu: T4
-    notes: "Pending re-verification after PR #746/#747 dtype guards"
+    notes: "Full repo ID reconciled with docs/model_registry.md; pending re-verification after PR #746/#747 dtype guards"
 
   - key: resnet_50
     repo: microsoft/resnet-50
@@ -622,29 +611,7 @@ models:
     min_cosine: 0.999
     required_backends: [cuda, trt, cpu]
     colab_gpu: T4
-    notes: "RT-DETRv2 R18vd 640x640; OpenVINO EP fails on Cos(7) float64 positional embedding"
-
-  - key: efficientformerv2_s0
-    repo: timm/efficientformerv2_s0.snap_dist_in1k
-    domain: vision_backbone
-    loader: timm
-    input_shape: [1, 3, 224, 224]
-    min_sqnr_db: 24.0
-    min_cosine: 0.998
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: T4
-    notes: "Measured T4 FP16 parity: CUDA 25.61 dB, TRT10 24.38 dB / cos 0.998206"
-
-  - key: dfine_small_coco
-    repo: ustc-community/dfine-small-coco
-    domain: object_detection
-    loader: hf_det
-    input_shape: [1, 3, 640, 640]
-    min_sqnr_db: 22.0
-    min_cosine: 0.997
-    required_backends: [cuda, trt, cpu]
-    colab_gpu: T4
-    notes: "D-FINE Small COCO 640x640; TRT10 FP16 22.80 dB / cos 0.997416; OpenVINO EP fails on Cos(7) float64"
+    notes: "RT-DETRv2 R18vd 640x640; OpenVINO EP excluded in excluded_known_blockers (rtdetr_v2_r18vd_openvino: Cos(7) float64 positional embedding, #779)"
 
   - key: siglip2_base_patch16_224
     repo: google/siglip2-base-patch16-224
@@ -658,17 +625,6 @@ models:
     notes: "vision_model submodule; OOM on 12 GB T4 CPU RAM, assigned L4"
 
   # --- Section 7.2: Embodied Robotics Policies & Visual SLAM (Phase 2) ---
-  - key: lightglue_superpoint
-    repo: ETH-CVG/lightglue_superpoint
-    domain: slam_matcher
-    loader: slam_matcher
-    input_shape: [1, 128, 256]
-    min_sqnr_db: 28.0
-    min_cosine: 0.999
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: T4
-    notes: "LightGlue SuperPoint matcher N=128; measured T4 TRT10 29.07 dB / cos 0.999381"
-
   - key: act_aloha_insertion
     repo: lerobot/act_aloha_sim_insertion_human
     domain: robotics_policy
@@ -789,7 +745,7 @@ models:
     min_cosine: 0.999
     required_backends: [cuda, openvino, cpu]
     colab_gpu: L4
-    notes: "prefill; v1.2 RMSNorm FP32 fence achieves 70.39 dB CUDA; global TRT10 trt_fp16_enable overrides FP32 RMSNorm reductions (0.19 dB); OOM on T4 12.7 GB CPU RAM"
+    notes: "prefill; v1.2 RMSNorm FP32 fence achieves 70.39 dB CUDA; TRT10 excluded in excluded_known_blockers (smollm2_135m_instruct_trt: global trt_fp16_enable overrides FP32 RMSNorm reductions to 0.19 dB, #779); OOM on T4 12.7 GB CPU RAM"
 
   - key: wav2vec2_base_960h
     repo: facebook/wav2vec2-base-960h
@@ -970,3 +926,39 @@ excluded_known_blockers:
     domain: av_planning
     blocker_type: input_shape
     reason: "Dummy zero/ones sampled_trajectories shape mismatch inside /dit/Reshape_1 and /model/decoder/Reshape_2 (diffusion_planner_decoder.onnx / diffusion_planner.onnx)"
+
+  - key: fastvit_sa12
+    repo: timm/fastvit_sa12.apple_in1k
+    domain: vision_backbone
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (relaxed 6.0 dB / 0.89 floor removed): ORT CUDA EP FP32 baseline exhibits 6.25 dB vs PyTorch (CPU=109.60 dB, FX=999.00 dB)"
+
+  - key: efficientformerv2_s0
+    repo: timm/efficientformerv2_s0.snap_dist_in1k
+    domain: vision_backbone
+    blocker_type: fp16_parity
+    reason: "Tracked #779 (relaxed 24.0 dB / 0.998 floor removed): measured T4 FP16 CUDA 25.61 dB, TRT10 24.38 dB / cos 0.998206 below strict 35.0 dB / 0.999 floor"
+
+  - key: dfine_small_coco
+    repo: ustc-community/dfine-small-coco
+    domain: object_detection
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (relaxed 22.0 dB / 0.997 floor removed): TRT10 FP16 22.80 dB / cos 0.997416 below strict 35.0 dB / 0.999 floor; OpenVINO EP fails on Cos(7) float64 positional embedding"
+
+  - key: lightglue_superpoint
+    repo: ETH-CVG/lightglue_superpoint
+    domain: slam_matcher
+    blocker_type: fp16_parity
+    reason: "Tracked #779 (relaxed 28.0 dB floor removed): measured T4 TRT10 FP16 29.07 dB / cos 0.999381 below strict 35.0 dB / 0.999 floor"
+
+  - key: rtdetr_v2_r18vd_openvino
+    repo: PekingU/rtdetr_v2_r18vd
+    domain: object_detection
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (openvino backend excluded while cuda/trt/cpu remain gated at 35.0 dB / 0.999): OpenVINO EP fails on Cos(7) float64 positional embedding"
+
+  - key: smollm2_135m_instruct_trt
+    repo: HuggingFaceTB/SmolLM2-135M-Instruct
+    domain: timeseries_slm
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (trt backend excluded while cuda/openvino/cpu remain gated at 35.0 dB / 0.999): global TRT10 trt_fp16_enable=True overrides FP32 RMSNorm reduction fence (0.19 dB)"

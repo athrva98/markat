@@ -1063,9 +1063,20 @@ fn contiguity_and_fanout_semilattice_laws() {
 #[test]
 fn eager_scalar_dtype_and_overflow_guards() {
     let mut eg = EGraph::new().with_eager_simplify(true);
+    let is_int = |dt: &str| {
+        matches!(
+            dt.strip_prefix("torch.").unwrap_or(dt),
+            "int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "int64" | "uint64"
+        )
+    };
     let mk_s = |eg: &mut EGraph, v: f64, dt: &str| {
+        let attr = if is_int(dt) {
+            Attr::Int(v as i64)
+        } else {
+            Attr::float(v)
+        };
         eg.add(
-            ENode::new("scalar", Vec::new(), vec![Attr::float(v)]),
+            ENode::new("scalar", Vec::new(), vec![attr]),
             Some(scalar_meta(v, dt)),
         )
     };

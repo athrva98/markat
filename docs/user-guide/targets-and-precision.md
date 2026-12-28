@@ -36,12 +36,17 @@ For live GPU/TPU tuning, `.ponnx` + `resolve_ponnx()` measures candidate graphs 
 
 Export gating runs before `torch.onnx.export` and again on the produced ONNX graph before serialization:
 
-| Profile | `conv_dtypes` | `matmul_dtypes` | `quant_format` | `int8_kernels` |
-|---|---|---|---|---|
-| `tensorrt_orin()` / `tensorrt_thor()` | `FP32`, `FP16` | `FP32`, `FP16`, `BF16` | `qdq` | `True` |
-| `qnn_htp()` | `FP32`, `FP16` | `FP32`, `FP16` | `qdq` | `True` |
-| `openvino_cpu()` | `FP32`, `FP16` | `FP32`, `FP16` | `qdq` | `True` |
-| `resolve_profile(None)` | `FP32`, `FP16` | `FP32`, `FP16` | `qdq` | `False` |
+| Profile | `conv_dtypes` | `matmul_dtypes` | `quant_format` | `int8_kernels` | `ponnx_precision_candidates` |
+|---|---|---|---|---|---|
+| `tensorrt_gpu` (`tensorrt_gpu.yaml`) | `FP32`, `FP16` | `FP32`, `FP16`, `BF16` | `qdq` | `True` | `fp16`, `int8_static_qdq` |
+| `cuda_gpu` (`cuda_gpu.yaml`) | `FP32`, `FP16` | `FP32`, `FP16` | `qdq` | `True` | `fp16` |
+| `tensorrt_orin()` / `tensorrt_thor()` | `FP32`, `FP16` | `FP32`, `FP16`, `BF16` | `qdq` | `True` | `fp16` |
+| `qnn_htp()` | `FP32`, `FP16` | `FP32`, `FP16` | `qdq` | `True` | `fp16` |
+| `TargetBackendProfile.mlas_cpu()` (`mlas_cpu.yaml`) | `FP32` | `FP32` | `qdq` | `True` | `int8_dynamic` |
+| `openvino_cpu()` | `FP32`, `FP16` | `FP32`, `FP16` | `qdq` | `True` | `fp16` |
+| `resolve_profile(None)` (generic ORT CPU) | `FP32`, `FP16` | `FP32`, `FP16` | `qdq` | `False` | `fp16` |
+
+- **`resolve_profile(None)` vs `TargetBackendProfile.mlas_cpu()`:** Leaving `target_backend=None` resolves to the built-in generic ORT CPU singleton (`generic_ort_cpu`: `conv_dtypes`/`matmul_dtypes` allow `FP32` and `FP16`, `int8_kernels=False`, `ponnx_precision_candidates=("fp16",)`). By contrast, `TargetBackendProfile.mlas_cpu()` loads `targets/mlas_cpu.yaml` (`conv_dtypes`/`matmul_dtypes` restricted to `FP32`, `int8_kernels=True`, `ponnx_precision_candidates=("int8_dynamic",)`, `qdq_symmetry="symmetric_weight_asymmetric_act"`).
 
 - **ONNX `Conv` never carries `BF16`:** The ONNX schema admits only `float16`, `float`, and `double`, so BF16 `Conv`/`ConvTranspose` weights are rejected for every profile.
 - **`BF16` Linear/MatMul is gated per provider:** Accepted only on profiles that declare `torch.bfloat16` in `matmul_dtypes`.

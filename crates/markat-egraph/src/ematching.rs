@@ -185,7 +185,9 @@ fn match_candidates_ro(
 /// Parallel candidate-class variant of [`ematch_delta_ro`].
 ///
 /// Candidate roots are collected in ascending class-id order and fanned out
-/// across scoped threads when `num_threads > 1` and `candidates.len() >= 64`.
+/// across scoped threads when `num_threads > 1` and
+/// `candidates.len() >= PAR_CANDIDATE_MIN` (`1024`), assigning at least
+/// `PAR_CANDIDATES_PER_THREAD` (`512`) candidates per worker thread.
 /// Results are flattened in exact candidate order, guaranteeing bit-for-bit
 /// identical matches and intra-iteration rule semantics across thread counts.
 pub fn ematch_delta_ro_with_threads(

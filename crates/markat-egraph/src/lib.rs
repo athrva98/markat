@@ -1536,11 +1536,7 @@ mod python_api {
         node_ops: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
         let count = node_classes.len();
-        if selection.len() != num_classes {
-            return Err(PyValueError::new_err(
-                "selection length must match num_classes",
-            ));
-        }
+        validate_baseline_selection(Some(&selection), num_classes, &node_classes)?;
         let zero_costs = vec![0.0_f64; count];
         let island = build_island_from_py(
             num_classes,
@@ -1596,20 +1592,30 @@ mod python_api {
             &roots,
             class_bytes,
         )?;
-        let cost_vecs: Vec<CostVec> = node_costs
+        let mut cost_vecs: Vec<CostVec> = Vec::with_capacity(node_costs.len());
+        for (flops, mem_bytes, op_launches, layout_copies, peak_live_bytes) in node_costs {
+            if [
+                flops,
+                mem_bytes,
+                op_launches,
+                layout_copies,
+                peak_live_bytes,
+            ]
             .into_iter()
-            .map(
-                |(flops, mem_bytes, op_launches, layout_copies, peak_live_bytes)| {
-                    CostVec::new(
-                        flops,
-                        mem_bytes,
-                        op_launches,
-                        layout_copies,
-                        peak_live_bytes,
-                    )
-                },
-            )
-            .collect();
+            .any(|v| v.is_nan() || v < 0.0)
+            {
+                return Err(PyValueError::new_err(
+                    "node_costs entries must be non-NaN and non-negative",
+                ));
+            }
+            cost_vecs.push(CostVec::new(
+                flops,
+                mem_bytes,
+                op_launches,
+                layout_copies,
+                peak_live_bytes,
+            ));
+        }
         let threads = crate::parallel::resolve_num_threads(num_threads);
         let frontier = py.allow_threads(move || {
             crate::extract_dag::extract_pareto_k_with_threads(

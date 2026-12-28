@@ -116,7 +116,11 @@ def test_non_asserting_clock_lines_are_not_flagged() -> None:
 
 
 def test_benchmark_test_paths_are_exempt() -> None:
+    # 2. Check benchmark test allowlist (explicit allowlist, not substring match).
     assert policy.is_benchmark_test_path("tests/test_egraph_rs_benchmark.py")
+    assert policy.is_benchmark_test_path("crates/markat-egraph/tests/benchmark.rs")
+    assert not policy.is_benchmark_test_path("tests/test_benchmark.py")
+    assert not policy.is_benchmark_test_path("tests/test_my_benchmark_hack.py")
     assert not policy.is_benchmark_test_path("tests/test_egraph_extract_dag.py")
     assert not policy.is_benchmark_test_path("src/markat/benchmark/runner.py")
 
@@ -251,7 +255,8 @@ def test_rust_parity_checks() -> None:
 
     assert len(policy.check_rust_diff(rs_ignore, path="crates/x/tests/t.rs", is_prod=False)) == 1
     assert len(policy.check_rust_diff(rs_clock, path="crates/x/tests/t.rs", is_prod=False)) == 1
-    assert policy.check_rust_diff(rs_clock, path="crates/x/tests/benchmark.rs", is_prod=False) == []
+    assert len(policy.check_rust_diff(rs_clock, path="crates/x/tests/benchmark.rs", is_prod=False)) == 1
+    assert policy.check_rust_diff(rs_clock, path="crates/markat-egraph/tests/benchmark.rs", is_prod=False) == []
     assert len(policy.check_rust_diff(rs_cov, path="crates/x/src/lib.rs", is_prod=True)) == 1
     assert len(policy.check_rust_diff(rs_todo, path="crates/x/src/lib.rs", is_prod=True)) == 1
     assert len(policy.check_rust_diff(rs_allow, path="crates/x/src/lib.rs", is_prod=True)) == 1
@@ -645,7 +650,10 @@ def test_check_release_registry_gate(monkeypatch, tmp_path: Path) -> None:
     proof_path = tmp_path / "benchmarks" / "release_registry_proof.json"
     docs_path = tmp_path / "docs" / "model_registry.md"
     docs_path.parent.mkdir(parents=True)
-    docs_path.write_text("# Model Registry\n", encoding="utf-8")
+    docs_path.write_text(
+        "# Model Registry\n<!-- RELEASE_REGISTRY_START -->\n<!-- RELEASE_REGISTRY_END -->\n",
+        encoding="utf-8",
+    )
 
     def _write_proof(version: str = "1.2.0", *, emulated: bool = False, speedup: float = 1.5) -> None:
         payload = {
@@ -750,5 +758,180 @@ def test_check_release_registry_gate(monkeypatch, tmp_path: Path) -> None:
         "base", "head", ["benchmarks/release_registry_proof.json"], root=tmp_path
     )
     assert any("release registry proof validation failed" in e for e in errs)
+
+
+def test_u4_f007_f008_policy_hardening(monkeypatch, tmp_path: Path, capsys) -> None:
+    # 1. Fail closed when base is None unless --allow-no-base is passed.
+    def _no_base_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return _completed(128, "")
+
+    monkeypatch.setattr(policy, "_git", _no_base_git)
+    monkeypatch.delenv("PR_BODY", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    assert policy.main(["--base-ref", "nonexistent"]) == 1
+    assert "unable to resolve base ref" in capsys.readouterr().out
+    assert policy.main(["--base-ref", "nonexistent", "--allow-no-base"]) == 0
+
+    # 2. Case-sensitive noqa code check, simplefilter, and keyword action="ignore".
+    assert len(policy.check_python_suppressions("+x = 1  # " + "noqa: e402\n", path="a.py")) == 1
+    assert policy.check_python_suppressions("+x = 1  # " + "noqa: E402\n", path="a.py") == []
+    assert len(
+        policy.check_python_suppressions("+warnings." + 'simplefilter("ignore")\n', path="a.py")
+    ) == 1
+    assert len(
+        policy.check_python_suppressions(
+            "+warnings." + 'filterwarnings("default", action="ignore")\n', path="a.py"
+        )
+    ) == 1
+
+    # 3. Rust multi-item #[allow(...)], .unwrap(), .expect(), panic!() in prod.
+    assert len(
+        policy.check_rust_diff(
+            "+#[" + "allow(missing_docs, clippy::unwrap_used)]\n",
+            path="crates/x/src/lib.rs",
+            is_prod=True,
+        )
+    ) == 1
+    assert len(
+        policy.check_rust_diff(
+            "+let v = opt." + "unwrap();\n", path="crates/x/src/lib.rs", is_prod=True
+        )
+    ) == 1
+    assert len(
+        policy.check_rust_diff(
+            "+let v = opt." + 'expect("msg");\n', path="crates/x/src/lib.rs", is_prod=True
+        )
+    ) == 1
+    assert len(
+        policy.check_rust_diff(
+            "+" + 'panic!("boom");\n', path="crates/x/src/lib.rs", is_prod=True
+        )
+    ) == 1
+    assert policy.check_rust_diff(
+        "+let v = opt." + "unwrap();\n", path="crates/x/tests/t.rs", is_prod=False
+    ) == []
+
+    # 4. Multi-line timing assertions in Python tests.
+    ml_bad = (
+        "import time\n"
+        "def test_slow():\n"
+        "    t0 = time." + "perf_counter()\n"
+        "    elapsed = time." + "perf_counter() - t0\n"
+        "    assert elapsed < 1.0\n"
+    )
+    assert any(
+        "multi-line wall-clock assertion" in e
+        for e in policy.check_python_multiline_timing_assertions(ml_bad, path="tests/t.py")
+    )
+
+    # 5. Broadened _is_swallowed_except: tuple (Exception, ValueError) and trivial no-ops.
+    for body in ("pass", "continue", "return None", "123", "..."):
+        src = (
+            "def test_sw():\n"
+            "    try:\n"
+            "        x = 1\n"
+            "    except (ValueError, Exception):\n"
+            f"        {body}\n"
+            "    assert x == 1\n"
+        )
+        assert any("swallowed" in e for e in policy.check_test_file_ast(src, path="tests/t.py")), body
+
+    # 6. _strip_policy_regex_literals removes BANNED_WORDING_PATTERNS only.
+    sample_pc = (
+        'BANNED_WORDING_PATTERNS = (\n'
+        '    (r"own' + 'er[- ]directed", "desc"),\n'
+        ')\n'
+        'COMMENT = "ok line"\n'
+    )
+    stripped = policy._strip_policy_regex_literals(sample_pc)
+    assert "COMMENT = \"ok line\"" in stripped
+    assert "er[- ]directed" not in stripped
+
+    # 7. Live issue check fails in CI without GITHUB_TOKEN, warns locally.
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    errs_ci = policy.validate_pr_body(_valid_pr_body(), repo=None, token=None)
+    assert any("requires GITHUB_TOKEN and GITHUB_REPOSITORY in CI" in e for e in errs_ci)
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    errs_local = policy.validate_pr_body(_valid_pr_body(), repo=None, token=None)
+    assert not any("GITHUB_TOKEN" in e for e in errs_local)
+    assert "WARNING: skipping live GitHub issue verification" in capsys.readouterr().err
+
+    # 8. Manifest regression check rejects lowered floors / dropped backends / silent removals.
+    base_yaml = (
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: m1\n"
+        "    repo: org/m1\n"
+        "    domain: vision_backbone\n"
+        "    loader: hf_image\n"
+        "    input_shape: [1, 3, 224, 224]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [cuda, cpu]\n"
+        "    colab_gpu: T4\n"
+        "    notes: base\n"
+    )
+    manifest_path = tmp_path / "benchmarks" / "registry_manifest.yaml"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(
+        base_yaml.replace("35.0", "20.0").replace("[cuda, cpu]", "[cuda]").replace("0.999", "0.95"),
+        encoding="utf-8",
+    )
+
+    def _manifest_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args[0] == "show" and args[1].endswith("registry_manifest.yaml"):
+            return _completed(0, base_yaml)
+        return _completed(1, "")
+
+    monkeypatch.setattr(policy, "_git", _manifest_git)
+    gate = policy._load_registry_gate_module()
+    m_errs = policy._check_manifest_no_regression("base", manifest_path, gate)
+    assert any("lowered min_sqnr_db" in e for e in m_errs)
+    assert any("lowered min_cosine" in e for e in m_errs)
+    assert any("dropped required_backends" in e for e in m_errs)
+
+    # Silent removal rejected; tracked excluded_known_blockers move accepted.
+    silent_rm = "schema: markat-registry-manifest/v1\nmodels:\n  - key: m2\n    repo: o/m2\n    domain: d\n    loader: l\n    input_shape: [1]\n    min_sqnr_db: 35.0\n    min_cosine: 0.999\n    required_backends: [cpu]\n    colab_gpu: T4\n    notes: n\n"
+    manifest_path.write_text(silent_rm, encoding="utf-8")
+    assert any("dropped model 'm1'" in e for e in policy._check_manifest_no_regression("base", manifest_path, gate))
+    tracked_rm = (
+        silent_rm
+        + "excluded_known_blockers:\n"
+        + "  - key: m1\n"
+        + "    repo: org/m1\n"
+        + "    domain: vision_backbone\n"
+        + "    blocker_type: runtime_bug\n"
+        + "    reason: tracked #779\n"
+    )
+    manifest_path.write_text(tracked_rm, encoding="utf-8")
+    assert policy._check_manifest_no_regression("base", manifest_path, gate) == []
+
+    # 9. Version mismatch check between pyproject.toml and Cargo.toml.
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.2.0"\n', encoding="utf-8")
+    cargo_p = tmp_path / "crates" / "markat-egraph" / "Cargo.toml"
+    cargo_p.parent.mkdir(parents=True)
+    cargo_p.write_text('[package]\nversion = "1.1.0"\n', encoding="utf-8")
+    assert any("version mismatch" in e for e in policy._check_version_files_match(tmp_path))
+    cargo_p.write_text('[package]\nversion = "1.2.0"\n', encoding="utf-8")
+    assert policy._check_version_files_match(tmp_path) == []
+
+    # 10. Language-matched substantive test check: Rust src change rejected with only Python test change.
+    def _rust_only_py_test(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args[0] == "merge-base":
+            return _completed(0, "a" * 40)
+        if args[0] == "diff" and "--name-only" in args:
+            return _completed(
+                0,
+                "crates/markat-egraph/src/rules.rs\ntests/test_policy_check.py\nCHANGELOG.md\n",
+            )
+        if args[0] == "diff" and "crates/markat-egraph/src/rules.rs" in args:
+            return _completed(0, "+let x = 1;\n")
+        if args[0] == "diff" and "CHANGELOG.md" in args:
+            return _completed(0, "+- Fixed rule.\n")
+        return _completed(0, "")
+
+    monkeypatch.setattr(policy, "_git", _rust_only_py_test)
+    assert policy.main(["--base-ref", "origin/main"]) == 1
+    assert "executable Rust changes without a Rust test change" in capsys.readouterr().out
 
 

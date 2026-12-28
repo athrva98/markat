@@ -2,7 +2,7 @@
 
 Single living source of truth for verified **`.ponnx` ChoiceGraph** compilation, latency, and numerical parity measurements across autonomous-vehicle (AV), robotics, vision, and dense-prediction models.
 
-Every row in this registry comes from **real runtime measurements** (`resolve_ponnx()` on real hardware). No estimates or extrapolations are recorded.
+Every row in this registry comes from **real runtime measurements** on real hardware. Sections explicitly marked as **`cand_last` diagnostic** pin every `ChoiceSite` to its last candidate rather than running monotonic `resolve_ponnx()` Stage-2 fallback. No estimates or extrapolations are recorded.
 
 ---
 
@@ -15,7 +15,7 @@ Every row in this registry comes from **real runtime measurements** (`resolve_po
 
 ---
 
-## 1. Autonomous Vehicle Perception, Prediction & ML Planning (Tesla T4)
+## 1. Autonomous Vehicle Perception, Prediction & ML Planning (Tesla T4, `v0.5.0`–`v1.0.0` Era)
 
 All runs below execute on NVIDIA **Tesla T4** with `onnxruntime-gpu` (`CUDAExecutionProvider`, FP16 ChoiceGraph candidates).
 
@@ -47,7 +47,7 @@ All runs below execute on NVIDIA **Tesla T4** with `onnxruntime-gpu` (`CUDAExecu
 
 ---
 
-## 2. Vision, Foundation & Dense Prediction (Tesla T4)
+## 2. Vision, Foundation & Dense Prediction (Tesla T4, `v0.5.0`–`v1.0.0` Era)
 
 Measured with `export_ponnx(..., enable_precision_choices=True, precision_choices=("fp32", "fp16"))` and `resolve_ponnx(..., backend="cuda", budget=20)` on real pretrained Hugging Face weights (`bench_10_matrix_t4.json` + `bench_verify_743.json`, plus `vit-base-patch16-224` and `eva02_base_patch14_448` from the `0.5.0` T4 sweep).
 
@@ -85,11 +85,11 @@ Measured with `export_ponnx(..., enable_precision_choices=True, precision_choice
 | Model | Prior Issue | Fixing PR |
 |---|---|---|
 | `google/efficientnet-b3`, `timm/regnety_032.ra_in1k` | FP16 overflow returned `finite=False` when CUDA probe returned `None` | PR #746 (fail-closed `_passes_parity` + CPU EP fallback) |
-| `nvidia/segformer-b2/b0`, `microsoft/swin-tiny`, `timm/coatnet_nano`, `microsoft/resnet-50` | Mixed `(float, float16)` dtype errors across site boundaries | PR #746 (`_prec_of_exit_cast`, `Pow`/`Clip`/`Pad` guards) + PR #747 (`ConstantOfShape`, `ScatterND`/`Where`) |
+| `nvidia/segformer-b2-finetuned-ade-512-512`, `nvidia/segformer-b0-finetuned-ade-512-512`, `microsoft/swin-tiny-patch4-window7-224`, `timm/coatnet_nano_rw_224.sw_in1k`, `microsoft/resnet-50` | Mixed `(float, float16)` dtype errors across site boundaries | PR #746 (`_prec_of_exit_cast`, `Pow`/`Clip`/`Pad` guards) + PR #747 (`ConstantOfShape`, `ScatterND`/`Where`) |
 
 ---
 
-## 3. Additional Verified GPU (L4 / T4) & Google TPU `v5e1` Latency Results
+## 3. Additional Verified GPU (L4 / T4) & Google TPU `v5e1` Latency Results (`v0.5.0`)
 
 Earlier `0.5.0` real-weight sweep records measured latency only (numerical parity metrics were not recorded in those runs and are intentionally omitted rather than estimated):
 
@@ -106,12 +106,12 @@ Earlier `0.5.0` real-weight sweep records measured latency only (numerical parit
 | `google/mobilenet_v2_1.0_224` | NVIDIA L4 | `1.91 → 1.60 ms` | **1.20x** |
 | `facebook/dinov2-base` | Google TPU `v5e1` | `3.48 → 3.28 ms` | **1.06x** |
 | `microsoft/resnet-50` | Google TPU `v5e1` | `0.465 → 0.449 ms` | **1.04x** |
-| `facebook/deit-tiny-patch16-224` | Google TPU `v5e1` | `0.406 → 0.393 ms` (`cand_last` 1.12x) | **1.03x** |
+| `facebook/deit-tiny-patch16-224` | Google TPU `v5e1` | `0.406 → 0.393 ms` (diagnostic `cand_last`: 1.12x, not `resolve_ponnx()`) | **1.03x** |
 | `google/mobilenet_v2_1.0_224` | Google TPU `v5e1` | `0.321 → 0.312 ms` | **1.03x** |
 
 ---
 
-## 4. Head-to-Head vs `onnx/optimizer` (Tesla T4)
+## 4. Head-to-Head vs `onnx/optimizer` (Tesla T4, `v0.5.0`–`v1.0.0` Era)
 
 Same GPU (`Tesla T4`), same `input_feed`, same warmup/runs, comparing ORT-CUDA FP32 baseline vs `onnxoptimizer 0.4.2` (`get_fuse_and_elimination_passes()`, 39 passes) vs Markat (`resolve_ponnx()` FP16 ChoiceGraph):
 
@@ -128,7 +128,7 @@ Same GPU (`Tesla T4`), same `input_feed`, same warmup/runs, comparing ORT-CUDA F
 
 ---
 
-## 5. TensorRT EP FP16 (Myelin) vs Markat FP16 (Tesla T4)
+## 5. TensorRT EP FP16 (Myelin) vs Markat FP16 (Tesla T4, `v1.0.0`–`v1.1.0`)
 
 Measured on NVIDIA **Tesla T4** with `onnxruntime-gpu 1.32.0` + TensorRT 10 (`libnvinfer.so.10`, `trt_fp16_enable=True` verified active on all runs). Compares CUDA EP FP32 baseline, native TensorRT EP FP16 (Myelin) baseline, and Markat's `.ponnx` FP16 graph executed on TensorRT EP FP16:
 
@@ -144,9 +144,9 @@ Measured on NVIDIA **Tesla T4** with `onnxruntime-gpu 1.32.0` + TensorRT 10 (`li
 
 *(Reproduce with `python examples/ponnx_vision_demo.py --model facebook/deit-small-patch16-224 --ep trt-fp16`.)*
 
-### OpenVINO EP (CPU) & MLAS (Windows Local CPU)
+### OpenVINO EP (CPU) & MLAS Diagnostic `cand_last` (Local Windows CPU, `v1.0.0`–`v1.1.0`)
 
-Measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"`, provider activation verified on both baseline and Markat sessions). Compares baseline candidate `0` (FP32) against all-FP16 candidate `1` (without `resolve_ponnx()` Stage-2 monotonicity fallback):
+Measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"`, provider activation verified on both baseline and Markat sessions). **Diagnostic `cand_last` only** — compares baseline candidate `0` (FP32) against pinned all-FP16 candidate `1` **without** `resolve_ponnx()` Stage-2 monotonicity fallback:
 
 | Model | MLAS Base | MLAS All-FP16 | MLAS Ratio | MLAS SQNR | OpenVINO Base | OpenVINO All-FP16 | OV Ratio | OV SQNR | OV Cosine | Finite |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -157,9 +157,9 @@ Measured locally with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`Open
 
 *(Note: Pinning all sites to FP16 without monotonicity fallback regresses on x86 MLAS — reinforcing why `resolve_ponnx()` enforces `L(c*) <= L(c_base)`. OpenVINO EP is 1.6x–2.3x faster than MLAS on `convnext_tiny`, `swin_tiny`, and `dinov2_base`. Separately, on ORT `1.32.0` MLAS below:)*
 
-### CPU-Native `.ponnx` INT8 Candidates (`1.1.0`, Local Windows CPU)
+### CPU-Native `.ponnx` INT8 Diagnostic `cand_last` Candidates (`v1.1.0`, Local Windows CPU)
 
-Measured locally comparing baseline candidate `0` (FP32) against pinned `int8_dynamic` (`DynamicQuantizeLinear + MatMulInteger`, targeting ORT MLAS) and calibrated `int8_static_qdq` (`uint8` asymmetric activations + `int8` per-channel weights, depthwise `Conv` `group > 1` kept FP32, targeting OpenVINO LPT) with `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"` verified active):
+Measured locally comparing baseline candidate `0` (FP32) against pinned **`cand_last`** `int8_dynamic` (`DynamicQuantizeLinear + MatMulInteger`, targeting ORT MLAS) and calibrated **`cand_last`** `int8_static_qdq` (`uint8` asymmetric activations + `int8` per-channel weights, depthwise `Conv` `group > 1` kept FP32, targeting OpenVINO LPT) **without** `resolve_ponnx()` monotonicity/SQNR gating, using `onnxruntime-openvino 1.24.1` + `openvino 2025.4.1` (`OpenVINOExecutionProvider` with `device_type="CPU"` verified active):
 
 | Model | Sites (`MMI` / `QL`) | MLAS Base | MLAS `int8_dynamic` | MLAS `dyn` SQNR / Cos | OV Base | OV `int8_static_qdq` | OV `sqdq` SQNR / Cos | Finite |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -184,7 +184,7 @@ Measured locally comparing baseline candidate `0` (FP32) against pinned `int8_dy
 
 All rows below verify **exact determinism** (`deterministic_match=True` / SHA-256 byte-identical `.ponnx` output) across thread and worker counts with zero `unsafe` Rust.
 
-### Tuned Rust E-Graph Micro-Benchmarks (`scratch/pyd_101_tuned`, commit `50eb4c5`)
+### Tuned Rust E-Graph Micro-Benchmarks (`v1.0.1`, commit `50eb4c5`)
 
 | Benchmark | Workload | `1T` | `2T` | `4T` | `8T` | Exact Match |
 |---|---|---:|---:|---:|---:|---|
@@ -195,20 +195,25 @@ All rows below verify **exact determinism** (`deterministic_match=True` / SHA-25
 
 *(Gating Pareto parallelism on `has_sharing && nodes >= 64 || nodes >= 128` capped at 8 threads eliminated the pre-tune `depth=10` tree thread-spawn regression of `1.02 → 6.98 ms` / `0.15x`.)*
 
-### Real Hugging Face `export_ponnx()` Byte-Identity & Wall Time
+### Real Hugging Face `export_ponnx()` Byte-Identity & Wall Time — Tuned (`v1.0.1`, commit `50eb4c5`)
 
-| Model | Repo | Build | Sites (Groups / Cands) | `1w` | `4w` | `8w` | Best vs `1w` | SHA-256 (16 hex) | Byte-Identical |
-|---|---|---|---:|---:|---:|---:|---:|---|---|
-| `mit_b2_512` | `nvidia/mit-b2` | Tuned (`50eb4c5`) | 29 (13 / 58) | `36.918 s` | `35.895 s` (1.03x) | **`30.999 s`** | **1.19x** | `a050d7e959fcd09a` | `True` |
-| `swin_tiny_224` | `microsoft/swin-tiny-patch4-window7-224` | Tuned (`50eb4c5`) | 21 (18 / 42) | `75.652 s` | **`73.434 s`** (1.03x) | `74.585 s` (1.01x) | **1.03x** | `85b708c9db5d5349` | `True` |
-| `convnext_tiny_224` | `facebook/convnext-tiny-224` | Pre-tune | 25 (13 / 50) | `23.706 s` | `25.351 s` (0.94x) | **`22.201 s`** | **1.07x** | `7804b41037ea0c3f` | `True` |
-| `deit_small_224` | `facebook/deit-small-patch16-224` | Pre-tune | 15 (4 / 30) | `25.811 s` | `25.070 s` (1.03x) | **`24.998 s`** | **1.03x** | `7fa24857abf23cbb` | `True` |
+| Model | Repo | Sites (Groups / Cands) | `1w` | `4w` | `8w` | Best vs `1w` | SHA-256 (16 hex) | Byte-Identical |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| `mit_b2_512` | `nvidia/mit-b2` | 29 (13 / 58) | `36.918 s` | `35.895 s` (1.03x) | **`30.999 s`** | **1.19x** | `a050d7e959fcd09a` | `True` |
+| `swin_tiny_224` | `microsoft/swin-tiny-patch4-window7-224` | 21 (18 / 42) | `75.652 s` | **`73.434 s`** (1.03x) | `74.585 s` (1.01x) | **1.03x** | `85b708c9db5d5349` | `True` |
+
+### Real Hugging Face `export_ponnx()` Byte-Identity & Wall Time — Pre-tune (`v1.0.1`, before `50eb4c5`)
+
+| Model | Repo | Sites (Groups / Cands) | `1w` | `4w` | `8w` | Best vs `1w` | SHA-256 (16 hex) | Byte-Identical |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| `convnext_tiny_224` | `facebook/convnext-tiny-224` | 25 (13 / 50) | `23.706 s` | `25.351 s` (0.94x) | **`22.201 s`** | **1.07x** | `7804b41037ea0c3f` | `True` |
+| `deit_small_224` | `facebook/deit-small-patch16-224` | 15 (4 / 30) | `25.811 s` | `25.070 s` (1.03x) | **`24.998 s`** | **1.03x** | `7fa24857abf23cbb` | `True` |
 
 *(Note: End-to-end `export_ponnx()` wall time is dominated by sequential PyTorch FX lifting and ONNX tracing (~22s on `deit-small`), while the GIL-released Rust e-graph search accounts for ~1–2s. The Pareto thread-gating fix in PR #759 (`50eb4c5`) turned `swin_tiny_224` from a pre-tune `0.93x/0.91x` regression into `1.03x/1.01x` and lifted `mit_b2_512` from `1.05x` to `1.19x` at 8 workers, with 100% byte-identical `.ponnx` output across all tested worker counts.)*
 
 ---
 
-## 7. EPIC 20 Expansion: Detection, Robotics, SLAM, Audio & Edge Backbones (`#765`)
+## 7. EPIC 20 Expansion: Detection, Robotics, SLAM, Audio & Edge Backbones (`v1.1.x` / `epic20-dev`, `#765`)
 
 All rows below are **real hardware measurements** on `epic20-dev` (with the `torch.export` inline-guard fix, divergent `choice_group_id` split fix, and mutable-op functionalization fix):
 
@@ -347,7 +352,7 @@ Across EPIC 20 Phases 1–3, **38 unique real-weight Hugging Face models** verif
 
 ## 8. v1.2 E-Graph Structural Depth & Blocker Fixes (MKT-1836, MKT-1850)
 
-Measured directly on `v12-dev` (`dece303` on Tesla T4 / `8c63892` on local CPU) with the rebuilt safe Rust extension (`44` unified ported rules, complete `aten.*` / `timm.BatchNormAct2d` lifting, `swiglu_horizontal_fuse`, `geglu_horizontal_fuse`, `layernorm_affine_absorption_linear[_no_bias]`, `rmsnorm_affine_absorption_linear`, `decomposed_attn` FX lowering, `w_neg` / `w_matmul` weight recipes, Option A precision slot reservation + `c_uniform_base_prec` seed, `OUTPUT_TYPE_MISMATCH` guard, `int8_static_qdq` derived-weight calibration, `stage2.py` `ModelProto` RAM-leak fix & strict Welch CI gate, `>2 GiB` end-to-end external-data streaming hash/spill, FP16 RMSNorm FP32 reduction fencing, and `torch 2.13+` `get_attr` unwrapping).
+Measured directly on `v1.2-dev` (`dece303` on Tesla T4 / `8c63892` on local CPU) with the rebuilt safe Rust extension (`50` unified ported rules, complete `aten.*` / `timm.BatchNormAct2d` lifting, `swiglu_horizontal_fuse`, `geglu_horizontal_fuse`, `layernorm_affine_absorption_linear[_no_bias]`, `rmsnorm_affine_absorption_linear`, `decomposed_attn` FX lowering, `w_neg` / `w_matmul` weight recipes, Option A precision slot reservation + `c_uniform_base_prec` seed, `OUTPUT_TYPE_MISMATCH` guard, `int8_static_qdq` derived-weight calibration, `stage2.py` `ModelProto` RAM-leak fix & strict Welch CI gate, `>2 GiB` end-to-end external-data streaming hash/spill, FP16 RMSNorm FP32 reduction fencing, and `torch 2.13+` `get_attr` unwrapping).
 
 ### 8.1 E-Graph Structural Audit (6 Real HF Models, Before vs After)
 
@@ -381,13 +386,22 @@ Measured directly on `v12-dev` (`dece303` on Tesla T4 / `8c63892` on local CPU) 
 | `facebook/deit-small-patch16-224` | `724 → 786` | `7/9` | `0` | `6.412 → 2.513 ms` (**`2.552x`**, v1.1: `1.69x`) | `58.42 dB / 0.999999` | `2.212 → 3.128 ms` (`0.707x`) | `52.08 dB` | `True` |
 | `openai/clip-vit-base-patch16` (`vision_model`) | `578 → 616` | `1/5` | `0` | `13.740 → 4.527 ms` (**`3.035x`**, prior: `0.98x`) | `56.88 dB / 0.999999` | `5.568 → 5.107 ms` (**`1.090x`**) | `47.22 dB` | `True` |
 | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` (`vision_model`) | `1025 → 1025` | `8/15` | `0` | `40.969 → 15.203 ms` (**`2.695x`**) | `43.96 dB / 0.999980` | `9.276 → 9.485 ms` (`0.978x`) | `37.71 dB` | `True` |
-| `HuggingFaceTB/SmolLM2-135M-Instruct` | `2872 / 2874` | — | — | *Prior `e84204`: `10.611 → 10.195 ms` (`1.04x`; R2 `1.08x`) — `resolve_ponnx()` hit Colab T4 12.7 GB CPU RAM limit (`rc=-9`)* | **`70.39 dB / 1.0`** *(was `-5.80 dB`)* | *Prior `e84204`: `5.002 → 4.978 ms` (`1.00x`; R2 `0.86x`)* | `0.19 dB**` | `True` |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | `2872 / 2874` | — | — | *`resolve_ponnx()` hit Colab T4 12.7 GB CPU RAM limit (`rc=-9`); prior unverified T4 CUDA timing is omitted (not traceable to a reachable commit)* | **`70.39 dB / 1.0`** *(was `-5.80 dB`)* | *Unverified prior TRT10 timing omitted (not traceable to a reachable commit)* | `0.19 dB**` | `True` |
 
 *\*Cross-EP TRT10 rows evaluate the CUDA-resolved graph under `TensorrtExecutionProvider` (`trt_fp16_enable=True`) without running a separate `resolve_ponnx(backend="trt")` pass; `yolos_tiny` and `deit_small_224` reflect CUDA-tuned graph choices plus cold/warm TRT10 variance. `SmolVLM2-500M-Video-Instruct` (`vision_model`) previously failed with `OUTPUT_TYPE_MISMATCH` (`site_0021`) and now validates and resolves cleanly at `2.695x` (`rejected_for_parity=0`). \*\*`SmolLM2-135M` TRT10 global `trt_fp16_enable=True` overrides FP32 RMSNorm reduction nodes to FP16 on both baseline and Markat graphs (`0.19 dB`), while CUDA EP respects the FP32 fence (`70.39 dB`, `cos=1.0`).*
 
 ---
 
-## 9. How to Add a Model
+## 9. Release-Verified Model Matrix (Auto-Rendered)
+
+Rendered deterministically by `scripts/release_registry_gate.py --mode render-docs` from `benchmarks/release_registry_proof.json`:
+
+<!-- RELEASE_REGISTRY_START -->
+<!-- RELEASE_REGISTRY_END -->
+
+---
+
+## 10. How to Add a Model
 
 Every PR adding or updating a row in this registry must record **real hardware measurements**:
 

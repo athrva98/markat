@@ -645,6 +645,46 @@ impl EGraph {
         out.shape.is_some() && out.shape == x_class.meta.shape
     }
 
+    fn is_integral_dtype_tag(tag: &str) -> bool {
+        matches!(
+            tag,
+            "int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "int64" | "uint64"
+        )
+    }
+
+    fn eager_int_in_range(val: i128, tag: &str) -> Option<i64> {
+        let in_range = match tag {
+            "int8" => (i128::from(i8::MIN)..=i128::from(i8::MAX)).contains(&val),
+            "uint8" => (0..=i128::from(u8::MAX)).contains(&val),
+            "int16" => (i128::from(i16::MIN)..=i128::from(i16::MAX)).contains(&val),
+            "uint16" => (0..=i128::from(u16::MAX)).contains(&val),
+            "int32" => (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&val),
+            "uint32" => (0..=i128::from(u32::MAX)).contains(&val),
+            "int64" => (i128::from(i64::MIN)..=i128::from(i64::MAX)).contains(&val),
+            // Attr::Int stores signed i64; refuse uint64 results above i64::MAX.
+            "uint64" => (0..=i128::from(i64::MAX)).contains(&val),
+            _ => false,
+        };
+        if in_range {
+            i64::try_from(val).ok()
+        } else {
+            None
+        }
+    }
+
+    fn eager_int_attr(cls: &EClass) -> Option<i128> {
+        cls.nodes.iter().find_map(|n| {
+            if n.op == "scalar" {
+                match n.attrs.as_slice() {
+                    [Attr::Int(v)] => Some(i128::from(*v)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    }
+
     fn eager_scalar_result_ok(op: &str, val: f64, tag: &str) -> bool {
         if !val.is_finite() {
             return false;
@@ -652,27 +692,17 @@ impl EGraph {
         if let Some((max_finite, _, _)) = crate::rules::float_extremes(tag) {
             return val.abs() <= max_finite;
         }
-        if op == "div" || val.fract() != 0.0 {
+        if op == "div" || val.fract() != 0.0 || Self::is_integral_dtype_tag(tag) {
             return false;
         }
-        match tag {
-            "int8" => (-128.0..=127.0).contains(&val),
-            "uint8" => (0.0..=255.0).contains(&val),
-            "int16" => (-32768.0..=32767.0).contains(&val),
-            "uint16" => (0.0..=65535.0).contains(&val),
-            "int32" => (-2_147_483_648.0..=2_147_483_647.0).contains(&val),
-            "uint32" => (0.0..=4_294_967_295.0).contains(&val),
-            "int64" => val.abs() <= 9_007_199_254_740_992.0,
-            "uint64" => (0.0..=9_007_199_254_740_992.0).contains(&val),
-            _ => false,
-        }
+        false
     }
 
     fn try_eager_fold(&mut self, canonical: &ENode, meta: Option<&ClassMeta>) -> Option<usize> {
         match (canonical.op.as_str(), canonical.args.as_slice()) {
             ("neg", &[inner]) => {
                 let inner_root = self.uf.find(inner);
-                let (scalar_val, inner_dtype, inner_shape, neg_child) = {
+                let (scalar_val, int_val, inner_dtype, inner_shape, neg_child) = {
                     let cls = self.classes.get(inner_root).and_then(Option::as_ref)?;
                     let neg_child = cls
                         .nodes
@@ -681,6 +711,7 @@ impl EGraph {
                         .map(|n| self.uf.find(n.args[0]));
                     (
                         cls.meta.scalar_val,
+                        Self::eager_int_attr(cls),
                         cls.meta.dtype.clone(),
                         cls.meta.shape.clone(),
                         neg_child,
@@ -691,30 +722,56 @@ impl EGraph {
                         return Some(x);
                     }
                 }
-                if let (Some(v), Some(sh)) = (scalar_val, inner_shape) {
-                    let out_dtype = meta.and_then(|m| m.dtype.clone()).or(inner_dtype);
-                    let tag = Self::eager_dtype_tag(&out_dtype);
-                    let ok = if tag.is_empty() {
-                        (-v).is_finite()
-                    } else {
-                        Self::eager_scalar_result_ok("neg", -v, tag)
-                    };
-                    if sh.is_empty() && ok {
-                        return Some(self.add_raw(
-                            ENode::new("scalar", Vec::new(), vec![Attr::float(-v)]),
-                            Some(ClassMeta {
-                                conflict: None,
-                                shape: Some(Vec::new()),
-                                dtype: out_dtype,
-                                is_const: true,
-                                scalar_val: Some(-v),
-                                const_bounds: None,
-                                interval: None,
-                                contiguity: None,
-                                fanout: 0,
-                                error_bound: None,
-                            }),
-                        ));
+                if let Some(sh) = inner_shape {
+                    if sh.is_empty() {
+                        let out_dtype = meta.and_then(|m| m.dtype.clone()).or(inner_dtype);
+                        let tag = Self::eager_dtype_tag(&out_dtype);
+                        if Self::is_integral_dtype_tag(tag) {
+                            let iv = int_val?;
+                            let negated = iv.checked_neg()?;
+                            let val_i64 = Self::eager_int_in_range(negated, tag)?;
+                            let exact_f64 =
+                                (negated.unsigned_abs() <= (1u128 << 53)).then_some(val_i64 as f64);
+                            return Some(self.add_raw(
+                                ENode::new("scalar", Vec::new(), vec![Attr::Int(val_i64)]),
+                                Some(ClassMeta {
+                                    conflict: None,
+                                    shape: Some(Vec::new()),
+                                    dtype: out_dtype,
+                                    is_const: true,
+                                    scalar_val: exact_f64,
+                                    const_bounds: None,
+                                    interval: None,
+                                    contiguity: None,
+                                    fanout: 0,
+                                    error_bound: None,
+                                }),
+                            ));
+                        }
+                        if let Some(v) = scalar_val {
+                            let ok = if tag.is_empty() {
+                                (-v).is_finite()
+                            } else {
+                                Self::eager_scalar_result_ok("neg", -v, tag)
+                            };
+                            if ok {
+                                return Some(self.add_raw(
+                                    ENode::new("scalar", Vec::new(), vec![Attr::float(-v)]),
+                                    Some(ClassMeta {
+                                        conflict: None,
+                                        shape: Some(Vec::new()),
+                                        dtype: out_dtype,
+                                        is_const: true,
+                                        scalar_val: Some(-v),
+                                        const_bounds: None,
+                                        interval: None,
+                                        contiguity: None,
+                                        fanout: 0,
+                                        error_bound: None,
+                                    }),
+                                ));
+                            }
+                        }
                     }
                 }
                 None
@@ -745,46 +802,103 @@ impl EGraph {
             (op @ ("add" | "sub" | "mul" | "div"), &[lhs, rhs]) => {
                 let l_root = self.uf.find(lhs);
                 let r_root = self.uf.find(rhs);
-                let (l_val, l_shape, l_dtype) = {
+                let (l_val, l_int, l_shape, l_dtype) = {
                     let c = self.classes.get(l_root).and_then(Option::as_ref)?;
                     (
                         c.meta.scalar_val,
+                        Self::eager_int_attr(c),
                         c.meta.shape.clone(),
                         c.meta.dtype.clone(),
                     )
                 };
-                let (r_val, r_shape, r_dtype) = {
+                let (r_val, r_int, r_shape, r_dtype) = {
                     let c = self.classes.get(r_root).and_then(Option::as_ref)?;
                     (
                         c.meta.scalar_val,
+                        Self::eager_int_attr(c),
                         c.meta.shape.clone(),
                         c.meta.dtype.clone(),
                     )
                 };
                 // Scalar literal arithmetic when both operands are scalar literals.
-                if let (Some(a), Some(b)) = (l_val, r_val) {
-                    if l_shape.as_deref() == Some(&[] as &[Dim])
-                        && r_shape.as_deref() == Some(&[] as &[Dim])
-                    {
-                        let l_tag = Self::eager_dtype_tag(&l_dtype);
-                        let r_tag = Self::eager_dtype_tag(&r_dtype);
-                        if !l_tag.is_empty() && l_tag == r_tag {
-                            let res = match op {
-                                "add" => Some(a + b),
-                                "sub" => Some(a - b),
-                                "mul" => Some(a * b),
-                                "div" if b != 0.0 => Some(a / b),
-                                _ => None,
-                            };
-                            if let Some(val) =
-                                res.filter(|&v| Self::eager_scalar_result_ok(op, v, l_tag))
-                            {
-                                let out_dtype =
-                                    meta.and_then(|m| m.dtype.as_ref()).or(l_dtype.as_ref());
-                                let out_tag = out_dtype
-                                    .map(|d| d.strip_prefix("torch.").unwrap_or(d))
-                                    .unwrap_or("");
-                                if out_tag == l_tag {
+                if l_shape.as_deref() == Some(&[] as &[Dim])
+                    && r_shape.as_deref() == Some(&[] as &[Dim])
+                {
+                    let l_tag = Self::eager_dtype_tag(&l_dtype);
+                    let r_tag = Self::eager_dtype_tag(&r_dtype);
+                    if !l_tag.is_empty() && l_tag == r_tag {
+                        let out_dtype = meta.and_then(|m| m.dtype.as_ref()).or(l_dtype.as_ref());
+                        let out_tag = out_dtype
+                            .map(|d| d.strip_prefix("torch.").unwrap_or(d))
+                            .unwrap_or("");
+                        if out_tag == l_tag {
+                            if Self::is_integral_dtype_tag(l_tag) {
+                                if op != "div" {
+                                    if let (Some(a), Some(b)) = (l_int, r_int) {
+                                        let int_res = if l_tag == "uint64" {
+                                            let ua = u128::try_from(a).ok();
+                                            let ub = u128::try_from(b).ok();
+                                            match (ua, ub, op) {
+                                                (Some(x), Some(y), "add") => x
+                                                    .checked_add(y)
+                                                    .and_then(|r| i128::try_from(r).ok()),
+                                                (Some(x), Some(y), "sub") => x
+                                                    .checked_sub(y)
+                                                    .and_then(|r| i128::try_from(r).ok()),
+                                                (Some(x), Some(y), "mul") => x
+                                                    .checked_mul(y)
+                                                    .and_then(|r| i128::try_from(r).ok()),
+                                                _ => None,
+                                            }
+                                        } else {
+                                            match op {
+                                                "add" => a.checked_add(b),
+                                                "sub" => a.checked_sub(b),
+                                                "mul" => a.checked_mul(b),
+                                                _ => None,
+                                            }
+                                        };
+                                        if let Some(res_i128) = int_res {
+                                            if let Some(val_i64) =
+                                                Self::eager_int_in_range(res_i128, l_tag)
+                                            {
+                                                let exact_f64 = (res_i128.unsigned_abs()
+                                                    <= (1u128 << 53))
+                                                    .then_some(val_i64 as f64);
+                                                return Some(self.add_raw(
+                                                    ENode::new(
+                                                        "scalar",
+                                                        Vec::new(),
+                                                        vec![Attr::Int(val_i64)],
+                                                    ),
+                                                    Some(ClassMeta {
+                                                        conflict: None,
+                                                        shape: Some(Vec::new()),
+                                                        dtype: out_dtype.cloned(),
+                                                        is_const: true,
+                                                        scalar_val: exact_f64,
+                                                        const_bounds: None,
+                                                        interval: None,
+                                                        contiguity: None,
+                                                        fanout: 0,
+                                                        error_bound: None,
+                                                    }),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let (Some(a), Some(b)) = (l_val, r_val) {
+                                let res = match op {
+                                    "add" => Some(a + b),
+                                    "sub" => Some(a - b),
+                                    "mul" => Some(a * b),
+                                    "div" if b != 0.0 => Some(a / b),
+                                    _ => None,
+                                };
+                                if let Some(val) =
+                                    res.filter(|&v| Self::eager_scalar_result_ok(op, v, l_tag))
+                                {
                                     let out_dtype = out_dtype.cloned();
                                     return Some(self.add_raw(
                                         ENode::new("scalar", Vec::new(), vec![Attr::float(val)]),
@@ -1371,5 +1485,84 @@ mod tests {
         assert_eq!(eg.find_ro(c), merged);
         assert_eq!(eg.find_ro(d), merged);
         assert_eq!(eg.root_ids_ro(), eg.root_ids());
+    }
+
+    #[test]
+    fn eager_integer_folding_uses_exact_checked_i128_and_emits_attr_int() {
+        let mut eg = EGraph::new().with_eager_simplify(true);
+        let i64_meta = |v: Option<f64>| ClassMeta {
+            shape: Some(Vec::new()),
+            dtype: Some("torch.int64".into()),
+            is_const: true,
+            scalar_val: v,
+            ..ClassMeta::default()
+        };
+        let two_53 = 1_i64 << 53;
+        let a = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(two_53)]),
+            Some(i64_meta(Some(two_53 as f64))),
+        );
+        let one = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(1)]),
+            Some(i64_meta(Some(1.0))),
+        );
+        // Exact 2^53 + 1 must NOT round back to 2^53 through f64.
+        let sum = eg.add(
+            ENode::new("add", vec![a, one], vec![]),
+            Some(i64_meta(None)),
+        );
+        assert!(eg.class(sum).is_some_and(|sum_cls| {
+            sum_cls
+                .nodes
+                .iter()
+                .any(|n| n.op == "scalar" && n.attrs == vec![Attr::Int(two_53 + 1)])
+                && sum_cls.meta.scalar_val.is_none()
+        }));
+
+        // Negation of exact int64 emits Attr::Int.
+        let neg_sum = eg.add(ENode::new("neg", vec![sum], vec![]), Some(i64_meta(None)));
+        assert!(eg.class(neg_sum).is_some_and(|cls| cls
+            .nodes
+            .iter()
+            .any(|n| n.op == "scalar" && n.attrs == vec![Attr::Int(-(two_53 + 1))])));
+
+        // Non-identity integer div must NOT fold.
+        let two = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(2)]),
+            Some(i64_meta(Some(2.0))),
+        );
+        let div = eg.add(
+            ENode::new("div", vec![a, two], vec![]),
+            Some(i64_meta(None)),
+        );
+        assert!(eg
+            .class(div)
+            .is_some_and(|cls| cls.nodes.iter().any(|n| n.op == "div")));
+
+        // Integer overflow must NOT fold.
+        let max_i64 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(i64::MAX)]),
+            Some(i64_meta(None)),
+        );
+        let ovf = eg.add(
+            ENode::new("add", vec![max_i64, one], vec![]),
+            Some(i64_meta(None)),
+        );
+        assert!(eg
+            .class(ovf)
+            .is_some_and(|cls| cls.nodes.iter().any(|n| n.op == "add")));
+
+        // Negation of i64::MIN overflows and must NOT fold.
+        let min_i64 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(i64::MIN)]),
+            Some(i64_meta(None)),
+        );
+        let neg_min = eg.add(
+            ENode::new("neg", vec![min_i64], vec![]),
+            Some(i64_meta(None)),
+        );
+        assert!(eg
+            .class(neg_min)
+            .is_some_and(|cls| cls.nodes.iter().any(|n| n.op == "neg")));
     }
 }

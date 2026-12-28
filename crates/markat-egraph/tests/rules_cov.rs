@@ -873,10 +873,15 @@ fn unified_identity_rules_preserve_dtype_promotion() {
     let mut eg = EGraph::new();
     let one = scalar(&mut eg, 1.0);
 
-    // Happy path: matching dtype and shape still fold.
+    // Happy path: matching dtype, shape, and proven safe positive normal interval still fold.
     let xf = eg.add(
         ENode::new("leaf", vec![], vec![Attr::Str("xf".into())]),
-        tmeta(&[2, 4], "torch.float32", false),
+        Some(ClassMeta {
+            shape: Some(vec![Dim::Int(2), Dim::Int(4)]),
+            dtype: Some("torch.float32".into()),
+            interval: Some((0.5, 4.0)),
+            ..ClassMeta::default()
+        }),
     );
     let pow_same = eg.add(
         ENode::new("pow", vec![xf, one], vec![]),

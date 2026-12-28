@@ -25,6 +25,15 @@ pub const SYMBOLIC_WEIGHT_OPS: &[&str] = &[
     "w_reshape",
     "w_transpose",
     "w_matmul",
+    "w_add",
+    "w_sub",
+    "w_mul",
+    "w_div",
+    "w_neg",
+    "w_cast_fp16",
+    "w_cast_bf16",
+    "w_quant_int8",
+    "w_quant_int8_scale",
 ];
 
 /// Return `true` when `op` is a symbolic lazy weight operator.
@@ -513,6 +522,133 @@ fn propagate_w_reshape(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &m
     out.shape = Some(target);
 }
 
+fn broadcast_shape(a: &[Dim], b: &[Dim]) -> Option<Vec<Dim>> {
+    let rank = a.len().max(b.len());
+    let mut out = Vec::with_capacity(rank);
+    let a_off = rank - a.len();
+    let b_off = rank - b.len();
+    for i in 0..rank {
+        let da = if i >= a_off {
+            Some(&a[i - a_off])
+        } else {
+            None
+        };
+        let db = if i >= b_off {
+            Some(&b[i - b_off])
+        } else {
+            None
+        };
+        match (da, db) {
+            (Some(x), Some(y)) if x == y => out.push(x.clone()),
+            (Some(Dim::Int(1)), Some(y)) => out.push(y.clone()),
+            (Some(x), Some(Dim::Int(1))) => out.push(x.clone()),
+            (Some(x), None) => out.push(x.clone()),
+            (None, Some(y)) => out.push(y.clone()),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn propagate_w_binary(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 2 {
+        set_conflict(
+            out,
+            format!("shape conflict: {} requires 2 operands", node.op),
+        );
+        return;
+    }
+    if let (Some(a), Some(b)) = (
+        child_metas[0].and_then(|m| m.shape.as_ref()),
+        child_metas[1].and_then(|m| m.shape.as_ref()),
+    ) {
+        match broadcast_shape(a, b) {
+            Some(sh) => out.shape = Some(sh),
+            None => set_conflict(
+                out,
+                format!("shape conflict: {} operands are not broadcastable", node.op),
+            ),
+        }
+    }
+}
+
+fn propagate_w_neg(child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 1 {
+        set_conflict(out, "shape conflict: w_neg requires 1 operand".to_string());
+        return;
+    }
+    if let Some(w_meta) = child_metas[0] {
+        out.dtype = w_meta.dtype.clone();
+        out.shape = w_meta.shape.clone();
+    }
+}
+
+fn propagate_w_cast(
+    op: &str,
+    target_dtype: &str,
+    child_metas: &[Option<&ClassMeta>],
+    out: &mut ClassMeta,
+) {
+    if child_metas.len() != 1 {
+        set_conflict(out, format!("shape conflict: {op} requires 1 operand"));
+        return;
+    }
+    out.dtype = Some(target_dtype.to_string());
+    if let Some(w_meta) = child_metas[0] {
+        out.shape = w_meta.shape.clone();
+    }
+}
+
+fn propagate_w_quant_int8(node: &ENode, child_metas: &[Option<&ClassMeta>], out: &mut ClassMeta) {
+    if child_metas.len() != 1 {
+        set_conflict(
+            out,
+            format!("shape conflict: {} requires 1 operand", node.op),
+        );
+        return;
+    }
+    let Some(w_meta) = child_metas[0] else {
+        out.dtype = Some(if node.op == "w_quant_int8_scale" {
+            "torch.float32".to_string()
+        } else {
+            "torch.int8".to_string()
+        });
+        return;
+    };
+    if node.op == "w_quant_int8" {
+        out.dtype = Some("torch.int8".to_string());
+        out.shape = w_meta.shape.clone();
+        return;
+    }
+    out.dtype = Some("torch.float32".to_string());
+    if let Some(ref w_shape) = w_meta.shape {
+        if w_shape.is_empty() {
+            set_conflict(
+                out,
+                "shape conflict: w_quant_int8_scale weight must be at least 1D".to_string(),
+            );
+            return;
+        }
+        let raw_axis = node.attrs.first().and_then(|a| a.as_int()).unwrap_or(0);
+        let ndim = w_shape.len() as i64;
+        let norm_axis = if raw_axis < 0 {
+            raw_axis + ndim
+        } else {
+            raw_axis
+        };
+        if norm_axis < 0 || norm_axis >= ndim {
+            set_conflict(
+                out,
+                format!(
+                    "shape conflict: w_quant_int8_scale axis {raw_axis} out of range for {ndim}D tensor"
+                ),
+            );
+            return;
+        }
+        out.shape = Some(vec![w_shape[norm_axis as usize].clone()]);
+    }
+}
+
 /// Propagate `shape`, `dtype`, `is_const`, `conflict`, and `error_bound`
 /// metadata for a symbolic weight e-node from its child classes.
 pub fn propagate_weight_meta(
@@ -552,6 +688,13 @@ pub fn propagate_weight_meta(
         "w_svd_u" | "w_svd_v" => propagate_w_svd(node, child_metas, &mut out),
         "w_block_diag" => propagate_w_block_diag(child_metas, &mut out),
         "w_reshape" => propagate_w_reshape(node, child_metas, &mut out),
+        "w_add" | "w_sub" | "w_mul" | "w_div" => propagate_w_binary(node, child_metas, &mut out),
+        "w_neg" => propagate_w_neg(child_metas, &mut out),
+        "w_cast_fp16" => propagate_w_cast("w_cast_fp16", "torch.float16", child_metas, &mut out),
+        "w_cast_bf16" => propagate_w_cast("w_cast_bf16", "torch.bfloat16", child_metas, &mut out),
+        "w_quant_int8" | "w_quant_int8_scale" => {
+            propagate_w_quant_int8(node, child_metas, &mut out)
+        }
         _ => {}
     }
 
@@ -1215,5 +1358,119 @@ mod tests {
             Some(&bm_nan),
         );
         assert!(res.error_bound.unwrap().is_nan());
+    }
+
+    #[test]
+    fn symbolic_weight_ops_parity_and_new_propagators() {
+        let expected = [
+            "w_ref",
+            "w_cat",
+            "w_scale",
+            "w_bias_shift",
+            "w_fold_bn",
+            "w_svd_u",
+            "w_svd_v",
+            "w_block_diag",
+            "w_reshape",
+            "w_transpose",
+            "w_matmul",
+            "w_add",
+            "w_sub",
+            "w_mul",
+            "w_div",
+            "w_neg",
+            "w_cast_fp16",
+            "w_cast_bf16",
+            "w_quant_int8",
+            "w_quant_int8_scale",
+        ];
+        assert_eq!(SYMBOLIC_WEIGHT_OPS.len(), expected.len());
+        for op in expected {
+            assert!(is_symbolic_weight_op(op), "missing symbolic op {op}");
+        }
+
+        let w = weight_meta(vec![8, 4], "torch.float32");
+        let b = weight_meta(vec![1, 4], "torch.float32");
+        let bad = weight_meta(vec![3, 5], "torch.float32");
+
+        for op in ["w_add", "w_sub", "w_mul", "w_div"] {
+            let res = propagate_weight_meta(
+                &ENode::new(op, vec![0, 1], vec![]),
+                &[Some(&w), Some(&b)],
+                None,
+            );
+            assert_eq!(res.shape, Some(vec![Dim::Int(8), Dim::Int(4)]));
+            assert_eq!(res.dtype.as_deref(), Some("torch.float32"));
+            assert_eq!(res.conflict, None);
+
+            let arity_err =
+                propagate_weight_meta(&ENode::new(op, vec![0], vec![]), &[Some(&w)], None);
+            assert!(arity_err
+                .conflict
+                .as_deref()
+                .is_some_and(|c| c.contains("requires 2")));
+
+            let shape_err = propagate_weight_meta(
+                &ENode::new(op, vec![0, 1], vec![]),
+                &[Some(&w), Some(&bad)],
+                None,
+            );
+            assert!(shape_err
+                .conflict
+                .as_deref()
+                .is_some_and(|c| c.contains("not broadcastable")));
+        }
+
+        let neg = propagate_weight_meta(&ENode::new("w_neg", vec![0], vec![]), &[Some(&w)], None);
+        assert_eq!(neg.shape, Some(vec![Dim::Int(8), Dim::Int(4)]));
+        assert_eq!(neg.dtype.as_deref(), Some("torch.float32"));
+        assert!(
+            propagate_weight_meta(&ENode::new("w_neg", vec![], vec![]), &[], None)
+                .conflict
+                .as_deref()
+                .is_some_and(|c| c.contains("requires 1"))
+        );
+
+        let fp16 = propagate_weight_meta(
+            &ENode::new("w_cast_fp16", vec![0], vec![]),
+            &[Some(&w)],
+            None,
+        );
+        assert_eq!(fp16.dtype.as_deref(), Some("torch.float16"));
+        assert_eq!(fp16.shape, Some(vec![Dim::Int(8), Dim::Int(4)]));
+
+        let bf16 = propagate_weight_meta(
+            &ENode::new("w_cast_bf16", vec![0], vec![]),
+            &[Some(&w)],
+            None,
+        );
+        assert_eq!(bf16.dtype.as_deref(), Some("torch.bfloat16"));
+        assert_eq!(bf16.shape, Some(vec![Dim::Int(8), Dim::Int(4)]));
+
+        let qi8 = propagate_weight_meta(
+            &ENode::new("w_quant_int8", vec![0], vec![Attr::Int(0)]),
+            &[Some(&w)],
+            None,
+        );
+        assert_eq!(qi8.dtype.as_deref(), Some("torch.int8"));
+        assert_eq!(qi8.shape, Some(vec![Dim::Int(8), Dim::Int(4)]));
+
+        let qs = propagate_weight_meta(
+            &ENode::new("w_quant_int8_scale", vec![0], vec![Attr::Int(-1)]),
+            &[Some(&w)],
+            None,
+        );
+        assert_eq!(qs.dtype.as_deref(), Some("torch.float32"));
+        assert_eq!(qs.shape, Some(vec![Dim::Int(4)]));
+
+        let qs_bad_ax = propagate_weight_meta(
+            &ENode::new("w_quant_int8_scale", vec![0], vec![Attr::Int(5)]),
+            &[Some(&w)],
+            None,
+        );
+        assert!(qs_bad_ax
+            .conflict
+            .as_deref()
+            .is_some_and(|c| c.contains("out of range")));
     }
 }
