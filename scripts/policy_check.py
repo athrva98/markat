@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
@@ -254,12 +255,16 @@ PR_PLACEHOLDER_PATTERNS = (
     r"<independent reviewer",
     r"<7-40 hex commit SHA>",
     r"<concrete findings",
+    r"<64-hex sha256",
     r"XX\.XX%",
     r"MKT-<xxx>",
 )
 
 REVIEW_FIELD_PLACEHOLDERS = frozenset({"", "tbd", "todo", "n/a", "none", "pending", "self"})
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+REVIEW_PROMPT_PATH = "docs/policy/review_agent_prompt.md"
+ALL_COMMENTS_RESOLVED_RE = re.compile(r"^yes\s*\(\s*0\s+open\s*\)$", re.IGNORECASE)
 
 ISSUE_LINK_RE = re.compile(r"\b(?:Fixes|Closes|Resolves|Refs)\s+#(\d+)\b", re.IGNORECASE)
 TICKET_RE = re.compile(r"Plan ticket:[*\s]*(MKT-\d+)", re.IGNORECASE)
@@ -685,6 +690,29 @@ def validate_pr_body(
         if verdict is None or verdict.lower() != "approve":
             errors.append(
                 "PR body '## Phase 5 Review' must record '- **Verdict:** approve'"
+            )
+        prompt_path_val = _extract_review_field(review, "Review prompt path")
+        if prompt_path_val != REVIEW_PROMPT_PATH:
+            errors.append(
+                f"PR body '## Phase 5 Review' must specify '- **Review prompt path:** {REVIEW_PROMPT_PATH}'"
+            )
+        prompt_sha_val = _extract_review_field(review, "Review prompt SHA-256")
+        prompt_file = ROOT / REVIEW_PROMPT_PATH
+        if prompt_sha_val is None or not SHA256_HEX_RE.match(prompt_sha_val):
+            errors.append(
+                "PR body '## Phase 5 Review' must specify a valid 64-hex '- **Review prompt SHA-256:**'"
+            )
+        elif prompt_file.is_file():
+            expected_sha = hashlib.sha256(prompt_file.read_bytes()).hexdigest()
+            if prompt_sha_val.lower() != expected_sha.lower():
+                errors.append(
+                    f"PR body '## Phase 5 Review' Review prompt SHA-256 '{prompt_sha_val}' "
+                    f"does not match {REVIEW_PROMPT_PATH} ('{expected_sha}')"
+                )
+        resolved_val = _extract_review_field(review, "All comments & nits resolved")
+        if resolved_val is None or not ALL_COMMENTS_RESOLVED_RE.match(resolved_val.strip()):
+            errors.append(
+                "PR body '## Phase 5 Review' must confirm '- **All comments & nits resolved:** yes (0 open)'"
             )
         comments = _extract_review_field(review, "Review comments")
         if comments is None or comments.lower() in REVIEW_FIELD_PLACEHOLDERS:

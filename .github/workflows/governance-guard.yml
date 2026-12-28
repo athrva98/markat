@@ -2,25 +2,113 @@ name: Governance Guard
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    types: [opened, synchronize, reopened, edited, ready_for_review, labeled, unlabeled]
   pull_request_review:
     types: [submitted, dismissed]
 
 permissions:
   contents: read
   pull-requests: read
+  issues: read
 
 concurrency:
   group: governance-guard-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
-  # Autonomous velocity mode: mechanical CI gates (tests, coverage, clippy,
-  # policy_check) govern merges without blocking on human approval.
   governance-guard:
     name: governance-guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Autonomous velocity mode
-        run: echo "governance-guard: autonomous velocity mode enabled (no human approval gate)"
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce human approval on protected review prompt & policy files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          PROTECTED_OWNER: athrva98
+          APPROVAL_LABEL: review-prompt-approved
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.request
+
+          protected = {
+              "docs/policy/review_agent_prompt.md",
+              ".github/CODEOWNERS",
+              ".github/workflows/governance-guard.yml",
+          }
+
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          diff_out = subprocess.check_output(
+              ["git", "diff", "--name-only", base_sha, head_sha],
+              text=True,
+          )
+          changed = {line.strip() for line in diff_out.splitlines() if line.strip()}
+          touched = sorted(changed & protected)
+
+          if not touched:
+              print("governance-guard: no protected policy files modified; OK")
+              sys.exit(0)
+
+          print(f"governance-guard: protected policy files modified: {touched}")
+          repo = os.environ["REPO"]
+          pr_num = os.environ["PR_NUMBER"]
+          token = os.environ["GH_TOKEN"]
+          owner = os.environ["PROTECTED_OWNER"].lower()
+          label_name = os.environ["APPROVAL_LABEL"]
+
+          def api_get(path: str):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}{path}",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "markat-governance-guard",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          reviews = api_get(f"/pulls/{pr_num}/reviews?per_page=100")
+          latest_by_owner = None
+          for rev in reviews:
+              user = (rev.get("user") or {}).get("login", "").lower()
+              if user == owner and rev.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+                  latest_by_owner = rev.get("state")
+          if latest_by_owner == "APPROVED":
+              print(f"governance-guard: explicit APPROVED review from @{owner}; OK")
+              sys.exit(0)
+
+          # Check if APPROVAL_LABEL was applied by PROTECTED_OWNER after last push.
+          events = api_get(f"/issues/{pr_num}/events?per_page=100")
+          label_applied_by_owner = False
+          for ev in events:
+              if ev.get("event") == "labeled" and (ev.get("label") or {}).get("name") == label_name:
+                  actor = (ev.get("actor") or {}).get("login", "").lower()
+                  if actor == owner:
+                      label_applied_by_owner = True
+              elif ev.get("event") == "unlabeled" and (ev.get("label") or {}).get("name") == label_name:
+                  label_applied_by_owner = False
+          if label_applied_by_owner:
+              print(f"governance-guard: label '{label_name}' applied by @{owner}; OK")
+              sys.exit(0)
+
+          print(
+              f"FAIL: Changes to {touched} require explicit human approval from @{owner} "
+              f"(APPROVED review or '{label_name}' label applied by @{owner}).",
+              file=sys.stderr,
+          )
+          sys.exit(1)
+          PY

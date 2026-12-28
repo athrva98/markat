@@ -1,2 +1,5 @@
-# Autonomous velocity mode: no CODEOWNERS approval gates.
-# Mechanical CI checks (tests, diff-cover, cargo, policy_check) govern merges.
+# Protected governance & review-agent policy files require explicit human approval.
+# Changes outside these paths are governed by mechanical CI checks.
+docs/policy/review_agent_prompt.md @athrva98
+.github/CODEOWNERS @athrva98
+.github/workflows/governance-guard.yml @athrva98

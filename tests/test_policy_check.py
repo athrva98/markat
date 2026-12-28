@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import re
 import subprocess
@@ -300,8 +301,11 @@ def _valid_pr_body() -> str:
         "## Phase 5 Review\n"
         "- **Reviewer:** independent-reviewer-01\n"
         "- **Reviewed SHA:** abc1234\n"
+        "- **Review prompt path:** docs/policy/review_agent_prompt.md\n"
+        f"- **Review prompt SHA-256:** {hashlib.sha256((ROOT / 'docs/policy/review_agent_prompt.md').read_bytes()).hexdigest()}\n"
         "- **Verdict:** approve\n"
-        "- **Review comments:** Checked diff and error paths; no blocking findings.\n\n"
+        "- **All comments & nits resolved:** yes (0 open)\n"
+        "- **Review comments:** Checked diff and error paths; 0 blockers and 0 nits open.\n\n"
         "## Governance Checklist\n"
         "- [x] Zero HALT conditions\n"
     )
@@ -363,10 +367,27 @@ def test_phase5_review_validation() -> None:
 
     # Placeholder / empty review comments fail.
     bad_comments = _valid_pr_body().replace(
-        "**Review comments:** Checked diff and error paths; no blocking findings.",
+        "**Review comments:** Checked diff and error paths; 0 blockers and 0 nits open.",
         "**Review comments:** TBD",
     )
     assert any("Review comments:**" in e for e in policy.validate_pr_body(bad_comments))
+
+    # Wrong review prompt path fails.
+    bad_prompt_path = _valid_pr_body().replace(
+        "docs/policy/review_agent_prompt.md", "docs/other_prompt.md"
+    )
+    assert any("Review prompt path" in e for e in policy.validate_pr_body(bad_prompt_path))
+
+    # Invalid or mismatched prompt SHA-256 fails.
+    real_sha = hashlib.sha256((ROOT / "docs/policy/review_agent_prompt.md").read_bytes()).hexdigest()
+    bad_prompt_sha = _valid_pr_body().replace(real_sha, "not-a-sha")
+    assert any("valid 64-hex" in e for e in policy.validate_pr_body(bad_prompt_sha))
+    wrong_prompt_sha = _valid_pr_body().replace(real_sha, "0" * 64)
+    assert any("does not match docs/policy/review_agent_prompt.md" in e for e in policy.validate_pr_body(wrong_prompt_sha))
+
+    # Open nit / unresolved comments fail.
+    open_nit = _valid_pr_body().replace("yes (0 open)", "no (1 nit deferred)")
+    assert any("All comments & nits resolved" in e for e in policy.validate_pr_body(open_nit))
 
 
 def test_docs_readme_check_validation() -> None:
