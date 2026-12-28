@@ -629,3 +629,115 @@ def test_mixed_fp16_bf16_does_not_merge_and_external_weight_store(tmp_path: Path
         for init in graph.initializer
     )
     assert torch.allclose(store.get_torch("b_cast_fp16"), b.to(torch.float16))
+
+
+def test_gathernd_scatternd_softmax_reduce_minmax_eliminate_interior_casts() -> None:
+    x_val = np.array([[0.5, 1.0], [1.5, 2.0]], dtype=np.float32)
+    idx_val = np.array([[0], [1]], dtype=np.int64)
+    sc_idx = numpy_helper.from_array(np.array([[0, 1]], dtype=np.int64), name="sc_idx")
+    sc_upd = numpy_helper.from_array(np.array([0.25], dtype=np.float32), name="sc_upd")
+    axes_init = numpy_helper.from_array(np.array([-1], dtype=np.int64), name="r_axes")
+    nodes = [
+        helper.make_node("Cast", ["x"], ["x_h"], name="s0_entry_cast_fp32_to_fp16", to=TensorProto.FLOAT16),
+        helper.make_node("Cast", ["x_h"], ["x_f"], name="s0_exit_cast_fp16_to_fp32", to=TensorProto.FLOAT),
+        helper.make_node("GatherND", ["x_f", "idx"], ["g_f"], name="gnd0"),
+        helper.make_node("ScatterND", ["g_f", "sc_idx", "sc_upd"], ["sc_f"], name="snd0"),
+        helper.make_node("Softmax", ["sc_f"], ["sm_f"], name="sm0", axis=-1),
+        helper.make_node("ReduceMax", ["sm_f", "r_axes"], ["rmx_f"], name="rmx0", keepdims=1),
+        helper.make_node("ReduceMin", ["rmx_f", "r_axes"], ["rmn_f"], name="rmn0", keepdims=1),
+        helper.make_node("Cast", ["rmn_f"], ["rmn_h"], name="s1_entry_cast_fp32_to_fp16", to=TensorProto.FLOAT16),
+        helper.make_node("Cast", ["rmn_h"], ["y"], name="s1_exit_cast_fp16_to_fp32", to=TensorProto.FLOAT),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "swin_window_ops",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 2]),
+            helper.make_tensor_value_info("idx", TensorProto.INT64, [2, 1]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 1])],
+        [sc_idx, sc_upd, axes_init],
+    )
+    model = _make_model(graph, opset=18)
+    ref = _run_ort(model, {"x": x_val, "idx": idx_val})[0]
+
+    removed = _eliminate_redundant_cast_pairs(model.graph)
+    assert removed >= 1
+    assert _cast_count(model.graph) == 2
+    init_dtypes = {i.name: i.data_type for i in model.graph.initializer}
+    assert init_dtypes["sc_upd"] == TensorProto.FLOAT
+    assert init_dtypes["sc_upd_cast_fp16"] == TensorProto.FLOAT16
+    got = _run_ort(model, {"x": x_val, "idx": idx_val})[0]
+    np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
+
+
+def test_overflow_sensitive_exp_not_pushed_but_inferred_when_native_fp16() -> None:
+    x_val = np.array([[0.5, 1.0]], dtype=np.float32)
+    nodes = [
+        helper.make_node("Cast", ["x"], ["x_h"], name="s0_entry_cast_fp32_to_fp16", to=TensorProto.FLOAT16),
+        helper.make_node("Cast", ["x_h"], ["x_f"], name="s0_exit_cast_fp16_to_fp32", to=TensorProto.FLOAT),
+        helper.make_node("Exp", ["x_f"], ["e_f"], name="exp0"),
+        helper.make_node("Cast", ["e_f"], ["e_h"], name="s1_entry_cast_fp32_to_fp16", to=TensorProto.FLOAT16),
+        helper.make_node("Cast", ["e_h"], ["y"], name="s1_exit_cast_fp16_to_fp32", to=TensorProto.FLOAT),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "exp_guard",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+    )
+    model = _make_model(graph, opset=18)
+    _eliminate_redundant_cast_pairs(model.graph)
+    # Exp stays FP32 (overflow-sensitive), so exit/entry casts remain.
+    assert any(n.op_type == "Cast" and n.output[0] == "x_f" for n in model.graph.node)
+    got = _run_ort(model, {"x": x_val})[0]
+    np.testing.assert_allclose(got, np.exp(x_val), rtol=1e-2, atol=1e-2)
+
+    # Native FP16 Exp feeding Cast(fp16->fp32)->Cast(fp32->fp16) IS inferred as FP16 by Pass C.
+    nodes2 = [
+        helper.make_node("Exp", ["xh"], ["eh"], name="exp_h"),
+        helper.make_node("Cast", ["eh"], ["ef"], name="up_f", to=TensorProto.FLOAT),
+        helper.make_node("Cast", ["ef"], ["eb"], name="dn_h", to=TensorProto.FLOAT16),
+        helper.make_node("Relu", ["eb"], ["yh"], name="relu_h"),
+    ]
+    graph2 = helper.make_graph(
+        nodes2,
+        "exp_fp16_infer",
+        [helper.make_tensor_value_info("xh", TensorProto.FLOAT16, [1, 2])],
+        [helper.make_tensor_value_info("yh", TensorProto.FLOAT16, [1, 2])],
+    )
+    model2 = _make_model(graph2, opset=18)
+    _eliminate_redundant_cast_pairs(model2.graph)
+    assert _cast_count(model2.graph) == 0
+    got2 = _run_ort(model2, {"xh": x_val.astype(np.float16)})[0]
+    assert got2.dtype == np.float16
+    np.testing.assert_allclose(got2.astype(np.float32), np.exp(x_val), rtol=1e-2, atol=1e-2)
+
+
+def test_scatternd_mismatched_updates_dtype_does_not_promote() -> None:
+    x_val = np.array([[0.5, 1.0], [1.5, 2.0]], dtype=np.float32)
+    sc_idx = numpy_helper.from_array(np.array([[0, 1]], dtype=np.int64), name="sc_idx")
+    nodes = [
+        helper.make_node("Cast", ["x"], ["x_h"], name="s0_entry_cast_fp32_to_fp16", to=TensorProto.FLOAT16),
+        helper.make_node("Cast", ["x_h"], ["x_f"], name="s0_exit_cast_fp16_to_fp32", to=TensorProto.FLOAT),
+        helper.make_node("ScatterND", ["x_f", "sc_idx", "upd"], ["sc_f"], name="snd_mix"),
+        helper.make_node("Cast", ["sc_f"], ["sc_h"], name="s1_entry_cast_fp32_to_fp16", to=TensorProto.FLOAT16),
+        helper.make_node("Cast", ["sc_h"], ["y"], name="s1_exit_cast_fp16_to_fp32", to=TensorProto.FLOAT),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "scatter_mix",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 2]),
+            helper.make_tensor_value_info("upd", TensorProto.FLOAT, [1]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 2])],
+        [sc_idx],
+    )
+    model = _make_model(graph, opset=18)
+    _eliminate_redundant_cast_pairs(model.graph)
+    assert any(n.op_type == "Cast" and n.output[0] == "x_f" for n in model.graph.node)
+    got = _run_ort(model, {"x": x_val, "upd": np.array([3.0], dtype=np.float32)})[0]
+    assert got.dtype == np.float32
+    assert got[0, 1] == 3.0
+

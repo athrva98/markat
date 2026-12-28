@@ -733,6 +733,12 @@ _CAST_PUSH_THROUGH_OPS: frozenset[str] = frozenset(
         "Reciprocal",
         "Pow",
         "ConstantOfShape",
+        "GatherND",
+        "GatherElements",
+        "ScatterND",
+        "ScatterElements",
+        "ReduceMax",
+        "ReduceMin",
     }
 )
 _ALL_FLOAT_INPUT_OPS: frozenset[str] = frozenset({"Add", "Sub", "Mul", "Div", "Concat"})
@@ -830,6 +836,8 @@ def _float_data_indices(node: onnx.NodeProto) -> list[int]:
         return [i for i, inp in enumerate(node.input) if inp]
     if op == "Where":
         return [i for i in (1, 2) if i < len(node.input) and node.input[i]]
+    if op in ("ScatterND", "ScatterElements"):
+        return [i for i in (0, 2) if i < len(node.input) and node.input[i]]
     if op == "Pad":
         indices = [0] if node.input and node.input[0] else []
         if len(node.input) >= 3 and node.input[2]:
@@ -846,7 +854,7 @@ def _dtype_check_inputs(node: onnx.NodeProto) -> list[str]:
     """Return tensor names that must share dtype for precision-preserving propagation."""
     if node.op_type in _ALL_MATCH_DTYPE_OPS:
         return [inp for inp in node.input if inp]
-    if node.op_type in ("Pad", "Where"):
+    if node.op_type in ("Pad", "Where", "ScatterND", "ScatterElements"):
         return [node.input[i] for i in _float_data_indices(node)]
     return [node.input[0]] if node.input and node.input[0] else []
 
@@ -891,7 +899,20 @@ _PRECISION_PRESERVING_OPS: frozenset[str] = _CAST_PUSH_THROUGH_OPS | frozenset(
         "GroupNormalization",
         "InstanceNormalization",
         "ReduceMean",
+        "ReduceSum",
+        "ReduceMax",
+        "ReduceMin",
+        "ReduceProd",
         "Erf",
+        "Sin",
+        "Cos",
+        "Exp",
+        "Log",
+        "Softmax",
+        "GatherND",
+        "GatherElements",
+        "ScatterND",
+        "ScatterElements",
     }
 )
 
@@ -1166,6 +1187,8 @@ def _eliminate_redundant_cast_pairs(
                 return False
             if node.op_type == "Where":
                 return len(node.input) >= 3 and bool(node.input[1]) and bool(node.input[2])
+            if node.op_type in ("ScatterND", "ScatterElements"):
+                return len(node.input) >= 3 and bool(node.input[0]) and bool(node.input[2])
             return bool(node.input and node.input[0])
 
         # Forward pass: find candidate nodes whose float inputs are all sourced
