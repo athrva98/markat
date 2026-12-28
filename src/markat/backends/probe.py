@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import gc
 import json
 from pathlib import Path
 import platform
+import shutil
 import sys
 import tempfile
 from typing import TYPE_CHECKING, Any
@@ -113,47 +115,54 @@ def _run_probe_checked(
         )
         if isinstance((exc := getattr(ort.capi.onnxruntime_pybind11_state, name, None)), type)
     )
+    tmpdir: str | None = None
+    sess: Any = None
     try:
         providers: list[Any] = (
             [(ep_name, dict(provider_options))] if provider_options else [ep_name]
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sess_opts = ort.SessionOptions()
-            sess_opts.enable_profiling = True
-            sess_opts.profile_file_prefix = str(Path(tmpdir) / "ep_probe")
-            if ep_name != "CPUExecutionProvider" and hasattr(sess_opts, "add_session_config_entry"):
-                sess_opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-            sess = ort.InferenceSession(
-                model.SerializeToString(),
-                sess_options=sess_opts,
-                providers=providers,
+        tmpdir = tempfile.mkdtemp(prefix="markat_ep_probe_")
+        sess_opts = ort.SessionOptions()
+        sess_opts.enable_profiling = True
+        sess_opts.profile_file_prefix = str(Path(tmpdir) / "ep_probe")
+        if ep_name != "CPUExecutionProvider" and hasattr(sess_opts, "add_session_config_entry"):
+            sess_opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        sess = ort.InferenceSession(
+            model.SerializeToString(),
+            sess_options=sess_opts,
+            providers=providers,
+        )
+        active_providers = list(sess.get_providers())
+        if not active_providers or active_providers[0] != ep_name:
+            return (
+                False,
+                f"provider {ep_name!r} is not primary active provider in {active_providers!r}",
             )
-            active_providers = list(sess.get_providers())
-            if not active_providers or active_providers[0] != ep_name:
-                return (
-                    False,
-                    f"provider {ep_name!r} is not primary active provider in {active_providers!r}",
-                )
-            outputs = sess.run(None, feed)
-            profile_path = sess.end_profiling()
-            with open(profile_path, encoding="utf-8") as fh:
-                events = json.load(fh)
-            node_events = [ev for ev in events if isinstance(ev, dict) and ev.get("cat") == "Node"]
-            if not node_events:
-                return False, f"no node execution events recorded for {ep_name!r}"
-            executed_providers = {
-                str(ev.get("args", {}).get("provider", "")) for ev in node_events
-            }
-            if executed_providers != {ep_name}:
-                return (
-                    False,
-                    f"EP fallback or mismatch on {ep_name!r}: executed on {sorted(executed_providers)!r}",
-                )
+        outputs = sess.run(None, feed)
+        profile_path = sess.end_profiling()
+        with open(profile_path, encoding="utf-8") as fh:
+            events = json.load(fh)
+        node_events = [ev for ev in events if isinstance(ev, dict) and ev.get("cat") == "Node"]
+        if not node_events:
+            return False, f"no node execution events recorded for {ep_name!r}"
+        executed_providers = {
+            str(ev.get("args", {}).get("provider", "")) for ev in node_events
+        }
+        if executed_providers != {ep_name}:
+            return (
+                False,
+                f"EP fallback or mismatch on {ep_name!r}: executed on {sorted(executed_providers)!r}",
+            )
         if not outputs or not all(np.isfinite(np.asarray(y, dtype=np.float32)).all() for y in outputs):
             return False, "probe produced empty or non-finite output"
         return True, None
     except (RuntimeError, ValueError, TypeError, OSError, *ort_errors) as exc:
         return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        sess = None
+        gc.collect()
+        if tmpdir is not None:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def _run_probe(
@@ -569,6 +578,21 @@ def probe_ep_capabilities(
             ep_name=ep_name,
             active=False,
             diagnostics=(f"provider {ep_name!r} not in ort.get_available_providers()",),
+        )
+
+    fp32_ok, fp32_err = _probe_matmul_float(
+        ep_name,
+        provider_options,
+        TensorProto.FLOAT,
+        np.dtype(np.float32),
+        opset_version=opset_version,
+    )
+    if not fp32_ok:
+        diag = f"fp32_matmul: {fp32_err}" if fp32_err else "fp32_matmul: failed"
+        return EpProbeResult(
+            ep_name=ep_name,
+            active=False,
+            diagnostics=(diag,),
         )
 
     diagnostics: list[str] = []

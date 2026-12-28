@@ -715,11 +715,15 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
     }
     if "ponnx_precision_candidates" in loaded:
         ponnx_precs = _require_str_list(
-            loaded, "ponnx_precision_candidates", [], path, allow_empty=False
+            loaded, "ponnx_precision_candidates", [], path, allow_empty=True
         )
+        seen_precs: set[str] = set()
         for prec in ponnx_precs:
             if prec not in _VALID_PONNX_PRECISIONS:
                 raise ValueError(f"Invalid ponnx precision candidate {prec!r} in {path}")
+            if prec in seen_precs:
+                raise ValueError(f"Duplicate ponnx precision candidate {prec!r} in {path}")
+            seen_precs.add(prec)
     else:
         ponnx_precs = []
         for prec in ("fp16", "bf16", "int8_qdq", "int8_dynamic", "int8_static_qdq"):
@@ -777,6 +781,13 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
     if quant_format in ("qoperator", "both") and not int8_kernels:
         raise ValueError(
             f"Inconsistent YAML {path}: quant_format={quant_format!r} requires int8_kernels=True"
+        )
+    if quant_format == "qoperator" and any(
+        p in ponnx_precs for p in ("int8_qdq", "int8_static_qdq")
+    ):
+        raise ValueError(
+            f"Inconsistent YAML {path}: quant_format='qoperator' conflicts with QDQ precision "
+            "candidates in ponnx_precision_candidates"
         )
     if not int8_kernels and (
         any(

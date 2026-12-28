@@ -182,6 +182,13 @@ def test_cli_benchmark_inputs_index_safe_and_bfloat16(tmp_path: pytest.TempPathF
     assert _format_speedup(1.25, 1.0) == "1.25x faster"
     assert _format_speedup(1.0, 0.0) == "n/a"
     assert _format_speedup(1.0, -0.5) == "n/a"
+    assert _format_speedup(-1.0, 1.0) == "n/a"
+    assert _format_speedup(float("nan"), 1.0) == "n/a"
+    assert _format_speedup(1.0, float("nan")) == "n/a"
+    assert _format_speedup(float("inf"), 1.0) == "n/a"
+    assert _format_speedup(1.0, float("inf")) == "n/a"
+    assert _format_speedup(float("-inf"), 1.0) == "n/a"
+    assert _format_speedup(1.0, float("-inf")) == "n/a"
 
     bf16_path = Path(str(tmp_path)) / "bf16.onnx"
     g_bf = helper.make_graph(
@@ -269,13 +276,16 @@ def test_cli_config_single_warning_non_mutation_and_empty_intersection() -> None
         output_channel_weights=[1.0, 2.0],
     )
     orig_schemes = list(qcfg.candidate_schemes)
+    tb = TargetBackendProfile.cuda_gpu()
     scfg = SimplificationConfig(
         robotics=rob,
-        target_backend=TargetBackendProfile.cuda_gpu(),
+        target_backend=tb,
         quantization=qcfg,
     )
     assert qcfg.candidate_schemes == orig_schemes
     assert scfg.quantization.candidate_schemes == [QuantScheme.FP32]
+    assert scfg.hardware is not tb.hardware
+    assert scfg.hardware == tb.hardware
     assert scfg.robotics is not rob
     assert scfg.quantization.protected_module_patterns is not qcfg.protected_module_patterns
     assert scfg.quantization.protected_allowed_schemes is not qcfg.protected_allowed_schemes

@@ -197,6 +197,26 @@ def test_yaml_validation_errors(tmp_path: Path) -> None:
             "ponnx_precision_candidates: [fp16]\nallowed_schemes: [fp32, int8_dynamic]\nint8_kernels: true\n",
             "'fp16' in ponnx_precision_candidates requires 'fp16' in allowed_schemes",
         ),
+        (
+            "dup_ponnx_prec.yaml",
+            "conv_dtypes: [float16]\nmatmul_dtypes: [float16]\n"
+            "ponnx_precision_candidates: [fp16, fp16]\nallowed_schemes: [fp32, fp16]\n",
+            "Duplicate ponnx precision candidate 'fp16'",
+        ),
+        (
+            "qop_int8_qdq.yaml",
+            "quant_format: qoperator\nint8_kernels: true\n"
+            "ponnx_precision_candidates: [int8_qdq]\n"
+            "allowed_schemes: [fp32, int8_weight_only]\n",
+            "quant_format='qoperator' conflicts with QDQ precision",
+        ),
+        (
+            "qop_int8_static_qdq.yaml",
+            "quant_format: qoperator\nint8_kernels: true\n"
+            "ponnx_precision_candidates: [int8_static_qdq]\n"
+            "allowed_schemes: [fp32, int8_static_qdq]\n",
+            "quant_format='qoperator' conflicts with QDQ precision",
+        ),
     ]
     base_template = "name: x\nep_name: CPUExecutionProvider\n"
     for fname, extra, pattern in cases:
@@ -255,6 +275,16 @@ def test_yaml_validation_errors(tmp_path: Path) -> None:
     derived_prof = TargetBackendProfile.from_yaml(derived)
     assert derived_prof.allow_dynamic_quant is True
     assert derived_prof.ponnx_precision_candidates == ("fp16", "int8_qdq", "int8_dynamic")
+
+    # Explicit empty ponnx_precision_candidates aligns with derived () on FP32-only YAML.
+    explicit_empty = tmp_path / "explicit_empty.yaml"
+    explicit_empty.write_text(
+        "name: empty_cpu\nep_name: CPUExecutionProvider\nqdq_dialect: ort_dynamic_and_static\n"
+        "ponnx_precision_candidates: []\n",
+        encoding="utf-8",
+    )
+    empty_prof = TargetBackendProfile.from_yaml(explicit_empty)
+    assert empty_prof.ponnx_precision_candidates == ()
 
     # Omitted ponnx_precision_candidates excludes fp16 when dtype lacks float16.
     derived_no_fp16_dtype = tmp_path / "derived_no_fp16.yaml"
@@ -582,3 +612,59 @@ def test_probe_jax_tpu_caches_under_real_version(
     assert probe_calls == 1
     assert not any(key[3] in ("unloaded", "unavailable") for key in probe_mod._PROBE_CACHE)
     assert any(key[3] == "0.9.99-test" for key in probe_mod._PROBE_CACHE)
+
+
+def test_probe_no_temp_dir_leak_and_preserves_ort_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    real_mkdtemp = tempfile.mkdtemp
+    created: list[Path] = []
+
+    def _track_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        d = real_mkdtemp(*args, **kwargs)
+        created.append(Path(d))
+        return d
+
+    monkeypatch.setattr(tempfile, "mkdtemp", _track_mkdtemp)
+    clear_ep_probe_cache()
+    res = probe_ep_capabilities("CPUExecutionProvider", opset_version=19, use_cache=False)
+    assert res.active is True
+    assert created
+    leaked = [p for p in created if p.exists()]
+    assert leaked == [], f"leaked probe temp directories: {leaked}"
+    if not res.supports_bf16:
+        bf16_diags = [d for d in res.diagnostics if d.startswith("bf16_matmul:")]
+        assert bf16_diags
+        for diag in bf16_diags:
+            assert "PermissionError" not in diag
+            assert "WinError 32" not in diag
+            assert any(tok in diag for tok in ("NotImplemented", "InvalidGraph", "Fail"))
+
+
+def test_probe_fp32_liveness_marks_broken_listed_ep_inactive_uncached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import onnxruntime as ort
+
+    fake_ep = "BrokenListedExecutionProvider"
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [fake_ep, "CPUExecutionProvider"])
+    init_calls = 0
+
+    class _BoomSession:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal init_calls
+            init_calls += 1
+            raise RuntimeError("backend initialization failed")
+
+    monkeypatch.setattr(ort, "InferenceSession", _BoomSession)
+    clear_ep_probe_cache()
+    res1 = probe_ep_capabilities(fake_ep, opset_version=19, use_cache=True)
+    res2 = probe_ep_capabilities(fake_ep, opset_version=19, use_cache=True)
+    assert res1.active is False
+    assert res1.supported_precision_candidates == ()
+    assert any("fp32_matmul:" in d and "backend initialization failed" in d for d in res1.diagnostics)
+    assert res2.active is False
+    assert res1 is not res2
+    assert init_calls == 2

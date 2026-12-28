@@ -1288,6 +1288,20 @@ def test_optimize_false_fallback_matches_missing_init_and_rechecks(
         export_onnx(_Id().eval(), torch.randn(1, 2), verify_ort=False)
     assert opt_calls == [True]
 
+    # Newline immediately after OpType: must NOT match across unrelated lines.
+    opt_calls.clear()
+
+    def _optype_newline_error(proto: object) -> None:
+        raise onnx.checker.ValidationError(
+            "Nodes in a graph must be topologically sorted, however input 'w' of node: "
+            "\nname:  OpType:\nMatMul\n is not output of any previous nodes."
+        )
+
+    monkeypatch.setattr(onnx.checker, "check_model", _optype_newline_error)
+    with pytest.raises(onnx.checker.ValidationError, match="OpType:\nMatMul"):
+        export_onnx(_Id().eval(), torch.randn(1, 2), verify_ort=False)
+    assert opt_calls == [True]
+
     # Explicit missing initializer message retries with optimize=False.
     opt_calls.clear()
     check_calls.clear()

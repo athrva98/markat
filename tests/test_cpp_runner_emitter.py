@@ -230,6 +230,8 @@ def test_emitter_input_validation_and_error_handling() -> None:
         _format_cpp_float32_literal(float("inf"))
     with pytest.raises(ValueError, match="overflows"):
         _format_cpp_float32_literal(1e50)
+    with pytest.raises(ValueError, match="underflows"):
+        _format_cpp_float32_literal(1e-50)
 
 
 def test_cpp20_structural_invariants_and_runtime_guards() -> None:

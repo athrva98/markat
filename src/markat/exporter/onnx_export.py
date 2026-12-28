@@ -1712,7 +1712,7 @@ def export_onnx(
             is_missing_initializer = bool(
                 re.search(
                     r"(?:"
-                    r"input '[^'\r\n]+' of node:[ \t]*(?:\r?\n)?name:[^\r\n]*OpType:\s*\S+[^\r\n]*(?:\r?\n)?[ \t]*is not output of any previous nodes"
+                    r"input '[^'\r\n]+' of node:[ \t]*(?:\r?\n)?name:[^\r\n]*OpType:[ \t]*\S+[^\r\n]*(?:\r?\n)?[ \t]*is not output of any previous nodes"
                     r"|initializer[ \t]+'[^'\r\n]+'[ \t]+(?:does not exist|is not in graph|not found)"
                     r")",
                     err_msg,

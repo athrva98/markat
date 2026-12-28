@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -139,7 +140,12 @@ class _DemoMultiCamDiTPolicy(nn.Module):
 
 def _format_speedup(baseline_ms: float, candidate_ms: float) -> str:
     """Format a measured latency ratio honestly, flagging parity and regressions."""
-    if candidate_ms <= 0.0:
+    if (
+        not math.isfinite(baseline_ms)
+        or not math.isfinite(candidate_ms)
+        or baseline_ms < 0.0
+        or candidate_ms <= 0.0
+    ):
         return "n/a"
     ratio = baseline_ms / candidate_ms
     rounded = round(ratio, 2)

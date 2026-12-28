@@ -302,7 +302,7 @@ class SimplificationConfig:
             self.unified_egraph_mode = False
         if self.target_backend is not None:
             tb = self.target_backend
-            self.hardware = tb.hardware
+            self.hardware = copy.copy(tb.hardware)
             self.structural.rank_alignment = max(self.structural.rank_alignment, tb.tile_alignment)
             self.structural.min_block_sparsity = max(
                 self.structural.min_block_sparsity, tb.fmha_min_block_sparsity

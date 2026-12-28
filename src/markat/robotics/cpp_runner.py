@@ -185,6 +185,8 @@ def _format_cpp_float32_literal(value: float) -> str:
         raise ValueError(f"float32 literal value {value!r} overflows IEEE-754 float32") from exc
     if not math.isfinite(f32):
         raise ValueError(f"float32 literal value {value!r} overflows IEEE-754 float32")
+    if value != 0.0 and f32 == 0.0:
+        raise ValueError(f"float32 literal value {value!r} underflows to 0.0f in IEEE-754 float32")
     if value == 0.0:
         return "-0.0f" if math.copysign(1.0, value) < 0 else "0.0f"
     text = f"{value:.9g}"
