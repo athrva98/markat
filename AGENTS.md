@@ -108,6 +108,14 @@ When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_g
 - **Canonical Protected Review Prompt:** Every reviewer subagent MUST be invoked using the **exact verbatim prompt** in `docs/policy/review_agent_prompt.md`. Modifying, paraphrasing, softening, or bypassing that prompt is a policy violation (and edits to it require `@athrva98` approval under Hard HALT #3).
 - **Mandatory Full Code-Path Audit:** Reviewers MUST read and trace ALL code paths leading INTO and OUT OF every changed function (every caller, callee, fallback, error path, config/YAML consumer, cache key, serialization/materialization boundary, CLI flag, and runtime execution path) — never just diff hunks.
 - **Address ALL Comments Including Nits (Zero Open Findings):** There are NO "non-blocking nits". Every finding — blockers AND nits — MUST be fixed and re-verified on the final tree (`0` open findings) before a reviewer may issue `APPROVE`.
+- **Adversarial Review Mandate ("Wreck Havoc on the Code"):** reviewers MUST
+  assume defects and theatrical/unwired code exist until proven absent with
+  evidence. A rubber-stamp or summary-level pass is a policy violation.
+  Reviewers MUST issue `changes` (automatic REJECT) on any of the following:
+  1. Any dead or unwired config or target `.yaml` field ("theatrical architecture")
+  2. Any cross-EP shortcut or backend emulation (emulating TRT with CUDA, OpenVINO with CPU, falling back silently from a non-CPU EP to CPU, tuning on EP A and claiming numbers on EP B without resolving on EP B, or pinning `cand=1` instead of `resolve_ponnx()`)
+  3. Any unaddressed `< 1.00x` regression or hidden SQNR collapse on any targeted EP
+  4. Unexercised code paths, weakened invariants, or missing boundary/failure-mode tests
 - **Reviewer execution discipline:** reviewers NEVER run long tasks themselves
   (no full-suite re-runs, fuzz campaigns, or sleeps). Their verdict is based on
   reading the full traced paths and diff plus the implementer's evidence, and at most 2-3 targeted
@@ -115,7 +123,7 @@ When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_g
   ("RUN: <command>") and the raw output is shared back for the verdict.
 - The reviewer agent runs on the **local tree**, before anything is pushed.
 - **The reviewer also reads `README.md` and affected `docs/` and reviews the drafted PR body** (before anything is
-  pushed): Section-4 headers complete (including `## Docs & README Check` and `## Phase 5 Review` with `Review prompt path`, `Review prompt SHA-256`, `All comments & nits resolved: yes (0 open)`, and concrete `Adversarial findings checked`); the Plan-ticket reference present with
+  pushed): Section-4 headers complete (including `## Docs & README Check` and `## Phase 5 Review` with `Review prompt path`, `Review prompt SHA-256`, `All comments & nits resolved: yes (0 open)`, and concrete `- **Adversarial findings checked:**` audit items); the Plan-ticket reference present with
   the tracking issue linked; the raw Phase-4 outputs pasted verbatim (not
   summarized); no AI tool names or customer project names. A stale `README.md`/`docs/` page or body defect is a
   blocking finding — catching it pre-push avoids burning a CI cycle on a
@@ -224,7 +232,7 @@ not after review.
 - **Review prompt SHA-256:** <64-hex sha256 of docs/policy/review_agent_prompt.md>
 - **Verdict:** approve
 - **All comments & nits resolved:** yes (0 open)
-- **Adversarial findings checked:** <concrete traced code-path audit items verified>
+- **Adversarial findings checked:** <concrete adversarial traced code-path audit items verified (dead/unwired config or target YAML fields, cross-EP shortcuts, < 1.00x regressions or SQNR collapse, unexercised paths and boundary/failure-mode tests)>
 - **Review comments:** <concrete findings checked and every blocker and nit resolved>
 
 ## Governance Checklist

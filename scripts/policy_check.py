@@ -256,11 +256,47 @@ PR_PLACEHOLDER_PATTERNS = (
     r"<7-40 hex commit SHA>",
     r"<concrete findings",
     r"<64-hex sha256",
+    r"<concrete adversarial",
     r"XX\.XX%",
     r"MKT-<xxx>",
 )
 
 REVIEW_FIELD_PLACEHOLDERS = frozenset({"", "tbd", "todo", "n/a", "none", "pending", "self"})
+ADVERSARIAL_BOILERPLATE = REVIEW_FIELD_PLACEHOLDERS | frozenset(
+    {
+        "na",
+        "skip",
+        "skipped",
+        "pass",
+        "passed",
+        "ok",
+        "okay",
+        "fine",
+        "good",
+        "done",
+        "checked",
+        "verified",
+        "clean",
+        "approved",
+        "approve",
+        "lgtm",
+        "looks good",
+        "looks good to me",
+        "looks fine",
+        "seems fine",
+        "all good",
+        "no issues",
+        "no issues found",
+        "no findings",
+        "no blocking findings",
+        "nothing found",
+        "same as above",
+        "see above",
+        "see comments",
+    }
+)
+PLACEHOLDER_ANGLE_RE = re.compile(r"<(?:[A-Za-z][^>\n]*|\.\.\.)>")
+SUB_BULLET_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+(.*)$")
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 REVIEW_PROMPT_PATH = "docs/policy/review_agent_prompt.md"
@@ -578,6 +614,61 @@ def _extract_review_field(section: str, label: str) -> str | None:
     return match.group(1).strip().strip("`")
 
 
+def _extract_adversarial_findings(section: str) -> str | None:
+    """Extract single-line or multiline content for '- **Adversarial findings checked:**'."""
+    header_re = re.compile(
+        r"^([ \t]*)-\s*(?:\*\*)?Adversarial findings checked:(?:\*\*)?[ \t]*(.*)$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    match = header_re.search(section)
+    if not match:
+        return None
+    header_indent = len(match.group(1).expandtabs(4))
+    collected: list[str] = []
+    first = match.group(2).strip()
+    if first:
+        collected.append(first)
+    saw_blank = False
+    for line in section[match.end() :].splitlines():
+        if not line.strip():
+            saw_blank = True
+            continue
+        indent = len(line[: len(line) - len(line.lstrip(" \t"))].expandtabs(4))
+        if indent <= header_indent and (saw_blank or line.lstrip().startswith("-")):
+            break
+        saw_blank = False
+        collected.append(line.strip())
+    return "\n".join(collected)
+
+
+def _normalize_audit_text(text: str) -> str:
+    cleaned = text.strip().strip("`").strip()
+    cleaned = re.sub(r"[.!?,;:]+$", "", cleaned).strip()
+    return re.sub(r"\s+", " ", cleaned).lower()
+
+
+def _is_concrete_audit_item(text: str) -> bool:
+    normalized = _normalize_audit_text(text)
+    if not normalized or normalized in ADVERSARIAL_BOILERPLATE:
+        return False
+    if PLACEHOLDER_ANGLE_RE.search(text):
+        return False
+    return len(normalized.split()) >= 2
+
+
+def _has_concrete_adversarial_findings(value: str | None) -> bool:
+    if value is None:
+        return False
+    stripped = value.strip()
+    if not stripped or PLACEHOLDER_ANGLE_RE.search(stripped):
+        return False
+    raw_lines = [ln for ln in stripped.splitlines() if ln.strip()]
+    sub_bullets = [m.group(1) for ln in raw_lines if (m := SUB_BULLET_RE.match(ln))]
+    if sub_bullets:
+        return all(_is_concrete_audit_item(item) for item in sub_bullets)
+    return _is_concrete_audit_item(" ".join(raw_lines))
+
+
 def _pr_head_sha() -> str | None:
     event_path = os.environ.get("GITHUB_EVENT_PATH")
     if not event_path:
@@ -713,6 +804,12 @@ def validate_pr_body(
         if resolved_val is None or not ALL_COMMENTS_RESOLVED_RE.match(resolved_val.strip()):
             errors.append(
                 "PR body '## Phase 5 Review' must confirm '- **All comments & nits resolved:** yes (0 open)'"
+            )
+        adversarial = _extract_adversarial_findings(review)
+        if not _has_concrete_adversarial_findings(adversarial):
+            errors.append(
+                "PR body '## Phase 5 Review' must include concrete '- **Adversarial findings checked:**' "
+                "audit items (rejects missing, empty, placeholder, or boilerplate values)"
             )
         comments = _extract_review_field(review, "Review comments")
         if comments is None or comments.lower() in REVIEW_FIELD_PLACEHOLDERS:

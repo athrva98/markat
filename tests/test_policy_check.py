@@ -305,6 +305,7 @@ def _valid_pr_body() -> str:
         f"- **Review prompt SHA-256:** {hashlib.sha256((ROOT / 'docs/policy/review_agent_prompt.md').read_bytes()).hexdigest()}\n"
         "- **Verdict:** approve\n"
         "- **All comments & nits resolved:** yes (0 open)\n"
+        "- **Adversarial findings checked:** Verified no unwired YAML/config fields, no cross-EP shortcuts, no < 1.00x regressions, and boundary/failure-mode test coverage.\n"
         "- **Review comments:** Checked diff and error paths; 0 blockers and 0 nits open.\n\n"
         "## Governance Checklist\n"
         "- [x] Zero HALT conditions\n"
@@ -388,6 +389,110 @@ def test_phase5_review_validation() -> None:
     # Open nit / unresolved comments fail.
     open_nit = _valid_pr_body().replace("yes (0 open)", "no (1 nit deferred)")
     assert any("All comments & nits resolved" in e for e in policy.validate_pr_body(open_nit))
+
+
+def test_phase5_adversarial_findings_validation() -> None:
+    valid_line = (
+        "- **Adversarial findings checked:** Verified no unwired YAML/config fields, "
+        "no cross-EP shortcuts, no < 1.00x regressions, and boundary/failure-mode test coverage."
+    )
+    base_body = _valid_pr_body()
+    assert policy.validate_pr_body(base_body) == []
+
+    # Missing bullet fails.
+    missing = base_body.replace(valid_line + "\n", "")
+    assert any("Adversarial findings checked:**" in e for e in policy.validate_pr_body(missing))
+
+    # Empty, placeholder, boilerplate (case-insensitive), and single-word values fail.
+    bad_values = (
+        "",
+        "   ",
+        "<...>",
+        "<list concrete items>",
+        "TBD",
+        "tbd",
+        "N/A",
+        "n/a",
+        "none",
+        "NONE",
+        "looks good",
+        "Looks Good!",
+        "  looks good to me  ",
+        "lgtm",
+        "LGTM",
+        "checked",
+        "verified",
+        "ok",
+        "clean",
+        "no issues found.",
+    )
+    for value in bad_values:
+        body = base_body.replace(valid_line, f"- **Adversarial findings checked:** {value}")
+        errs = policy.validate_pr_body(body)
+        assert any("Adversarial findings checked:**" in e for e in errs), (
+            f"expected rejection for adversarial findings value {value!r}, got {errs}"
+        )
+
+    # Empty bullet immediately followed by the next field must fail.
+    empty_before_next = base_body.replace(valid_line, "- **Adversarial findings checked:**")
+    assert any("Adversarial findings checked:**" in e for e in policy.validate_pr_body(empty_before_next))
+
+    # Leading/trailing whitespace around a concrete finding passes.
+    padded = base_body.replace(
+        valid_line,
+        "  - **Adversarial findings checked:**   Verified YAML fields wired in config.py; no cross-EP shortcuts.   ",
+    )
+    assert policy.validate_pr_body(padded) == []
+
+    # Multiline indented sub-bullets with concrete items pass.
+    multiline_ok = base_body.replace(
+        valid_line,
+        "- **Adversarial findings checked:** Audited:\n"
+        "  - Checked target YAML fields are all read in compiler\n"
+        "  - Verified no cross-EP shortcuts or pinned cand=1\n"
+        "  - Verified no < 1.00x regression on targeted EPs",
+    )
+    assert policy.validate_pr_body(multiline_ok) == []
+
+    # Multiline wrapped prose passes.
+    wrapped_ok = base_body.replace(
+        valid_line,
+        "- **Adversarial findings checked:** Verified all target YAML fields are wired in\n"
+        "  config.py and checked boundary inputs.",
+    )
+    assert policy.validate_pr_body(wrapped_ok) == []
+
+    # Multiline sub-bullets with boilerplate or placeholder fail.
+    multiline_bad = base_body.replace(
+        valid_line,
+        "- **Adversarial findings checked:**\n"
+        "  - none\n"
+        "  - N/A",
+    )
+    assert any("Adversarial findings checked:**" in e for e in policy.validate_pr_body(multiline_bad))
+
+    multiline_mixed_bad = base_body.replace(
+        valid_line,
+        "- **Adversarial findings checked:**\n"
+        "  - Checked target YAML fields are wired in compiler\n"
+        "  - looks good",
+    )
+    assert any("Adversarial findings checked:**" in e for e in policy.validate_pr_body(multiline_mixed_bad))
+
+    multiline_placeholder = base_body.replace(
+        valid_line,
+        "- **Adversarial findings checked:**\n"
+        "  - Verified YAML fields\n"
+        "  - <add remaining audit item>",
+    )
+    assert any("Adversarial findings checked:**" in e for e in policy.validate_pr_body(multiline_placeholder))
+
+    # Non-indented blank-line-separated paragraph after empty bullet fails.
+    after_blank = base_body.replace(
+        valid_line,
+        "- **Adversarial findings checked:**\n\nUnrelated trailing note.",
+    )
+    assert any("Adversarial findings checked:**" in e for e in policy.validate_pr_body(after_blank))
 
 
 def test_docs_readme_check_validation() -> None:
