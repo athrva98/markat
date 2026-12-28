@@ -200,7 +200,9 @@ def test_corpus_and_real_models_gap_audit_deterministic_report() -> None:
     md = format_gap_report_markdown(report)
     assert "# .ponnx Corpus Gap Audit" in md
     assert "## Unsupported Ops" in md
-    assert "## Missed Rewrites (Unified vs Legacy)" in md
+    assert "## Simplify Failures" in md
+    assert "## Export Failures" in md
+    assert "## ORT / Resolve Failures" in md
 
 
 def test_audit_error_paths_and_ort_parity_boundaries() -> None:

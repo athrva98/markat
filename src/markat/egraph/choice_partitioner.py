@@ -164,7 +164,7 @@ _SEQUENCE_WRAPPER_OPS: frozenset[Any] = frozenset(
     {list, tuple, operator.add, operator.concat}
 )
 
-SequenceElementSpec = tuple[tuple[int | str, ...], torch.dtype] | None
+SequenceElementSpec = tuple[tuple[int | tuple[str, str], ...], torch.dtype] | None
 
 
 @dataclass(frozen=True)
@@ -630,10 +630,17 @@ def _sequence_element_specs(node: fx.Node) -> tuple[SequenceElementSpec, ...] | 
             )
             if is_elem:
                 has_tensor = True
-                shape = tuple(
-                    int(d) if isinstance(d, int) and not isinstance(d, bool) else str(d)
-                    for d in item.shape
-                )
+                shape_dims: list[int | tuple[str, str]] = []
+                for d in item.shape:
+                    if isinstance(d, bool):
+                        raise ValueError(
+                            f"Boolean dimension {d!r} is not valid in tensor shape {tuple(item.shape)!r}"
+                        )
+                    if isinstance(d, int):
+                        shape_dims.append(int(d))
+                    else:
+                        shape_dims.append(("sym", str(d)))
+                shape = tuple(shape_dims)
                 specs.append((shape, item.dtype))
             else:
                 specs.append(None)

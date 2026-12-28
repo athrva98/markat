@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 import dataclasses
 from dataclasses import dataclass, field
+import gc
 import math
 from pathlib import Path
 import re
@@ -33,7 +34,7 @@ from markat.ponnx.materializer import (
     estimate_proto_bytes,
 )
 from markat.ponnx.schema import validate_ponnx
-from markat.report import FidelityMetrics, SimplificationReport
+from markat.report import SimplificationReport
 from markat.resolve.pipeline import resolve_ponnx
 from markat.simplifier import MarkatSimplifier
 
@@ -78,12 +79,8 @@ class ModelAuditResult:
     config_kind: str
     passed: bool
     stage_reached: str
-    legacy_rewrite_count: int = 0
     unified_rewrite_count: int = 0
-    legacy_rules: dict[str, int] = field(default_factory=dict)
     unified_rules: dict[str, int] = field(default_factory=dict)
-    missed_rewrites: tuple[str, ...] = ()
-    legacy_node_count: int = 0
     unified_node_count: int = 0
     choice_site_count: int = 0
     choice_group_count: int = 0
@@ -105,12 +102,8 @@ class ModelAuditResult:
             "config_kind": self.config_kind,
             "passed": self.passed,
             "stage_reached": self.stage_reached,
-            "legacy_rewrite_count": self.legacy_rewrite_count,
             "unified_rewrite_count": self.unified_rewrite_count,
-            "legacy_rules": dict(self.legacy_rules),
             "unified_rules": dict(self.unified_rules),
-            "missed_rewrites": list(self.missed_rewrites),
-            "legacy_node_count": self.legacy_node_count,
             "unified_node_count": self.unified_node_count,
             "choice_site_count": self.choice_site_count,
             "choice_group_count": self.choice_group_count,
@@ -256,8 +249,13 @@ def _evaluate_ort_parity(
         with tempfile.TemporaryDirectory(prefix="markat_audit_") as tmpdir:
             tmp_onnx = Path(tmpdir) / "model.onnx"
             write_model_external_streaming(onnx_model, tmp_onnx, source_dir=base_dir)
-            sess = ort.InferenceSession(str(tmp_onnx), providers=["CPUExecutionProvider"])
-            ort_outs = sess.run(None, feed)
+            sess: ort.InferenceSession | None = None
+            try:
+                sess = ort.InferenceSession(str(tmp_onnx), providers=["CPUExecutionProvider"])
+                ort_outs = sess.run(None, feed)
+            finally:
+                del sess
+                gc.collect()
     else:
         sess = ort.InferenceSession(
             onnx_model.SerializeToString(),
@@ -287,6 +285,23 @@ def _evaluate_ort_parity(
                 0.0,
                 f"Shape mismatch: ORT={cand_arr.shape} vs PyTorch={ref_arr.shape}",
             )
+        if (
+            np.issubdtype(ref_arr.dtype, np.integer)
+            or ref_arr.dtype == np.bool_
+            or np.issubdtype(cand_arr.dtype, np.integer)
+            or cand_arr.dtype == np.bool_
+        ):
+            if not np.array_equal(ref_arr, cand_arr):
+                diff_arr = np.abs(ref_arr.astype(np.float64) - cand_arr.astype(np.float64))
+                max_diff = float(np.max(diff_arr)) if diff_arr.size else float("inf")
+                return (
+                    False,
+                    max(max_abs_diff, max_diff),
+                    float("-inf"),
+                    0.0,
+                    f"Exact mismatch on integer/bool tensor: max_abs_diff={max_diff:.6g}",
+                )
+            continue
         if not np.isfinite(ref_arr).all() or not np.isfinite(cand_arr).all():
             return (
                 False,
@@ -295,13 +310,15 @@ def _evaluate_ort_parity(
                 0.0,
                 "Non-finite output detected (NaN/Inf)",
             )
-        metrics = FidelityMetrics.compute(
-            torch.from_numpy(np.ascontiguousarray(ref_arr, dtype=np.float32)),
-            torch.from_numpy(np.ascontiguousarray(cand_arr, dtype=np.float32)),
-        )
-        max_abs_diff = max(max_abs_diff, metrics.max_abs_error)
-        worst_sqnr = min(worst_sqnr, metrics.sqnr_db)
-        worst_cos = min(worst_cos, metrics.cosine_similarity)
+        ref_f64 = np.ascontiguousarray(ref_arr, dtype=np.float64)
+        cand_f64 = np.ascontiguousarray(cand_arr, dtype=np.float64)
+        diff_f64 = np.abs(ref_f64 - cand_f64)
+        cur_max_abs = float(np.max(diff_f64)) if diff_f64.size else 0.0
+        cur_sqnr = _compute_sqnr_db(ref_f64, cand_f64)
+        cur_cos = _compute_cosine(ref_f64, cand_f64)
+        max_abs_diff = max(max_abs_diff, cur_max_abs)
+        worst_sqnr = min(worst_sqnr, cur_sqnr)
+        worst_cos = min(worst_cos, cur_cos)
         if not np.allclose(cand_arr, ref_arr, rtol=rtol, atol=atol):
             return (
                 False,

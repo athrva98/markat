@@ -20,8 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import Any
 
 import torch
@@ -693,7 +692,6 @@ class WeightRecipeEvaluator:
     def __init__(self, base_weights: Mapping[str, torch.Tensor]) -> None:
         self._base_weights = dict(base_weights)
         self._cache: dict[tuple[Any, ...], torch.Tensor] = {}
-        self._egraph_refs: dict[int, weakref.ReferenceType[Any]] = {}
         self._svd_cache: dict[
             tuple[int, tuple[int, ...], str, bytes, int],
             tuple[torch.Tensor, torch.Tensor],
@@ -702,7 +700,6 @@ class WeightRecipeEvaluator:
     def clear_cache(self) -> None:
         """Clear memoized materialized tensors."""
         self._cache.clear()
-        self._egraph_refs.clear()
         self._svd_cache.clear()
 
     def _svd_factors(
@@ -890,44 +887,67 @@ class WeightRecipeEvaluator:
 
         raise ValueError(f"Unsupported symbolic weight op: {op!r}")
 
+    @staticmethod
+    def _canonicalize_attr_value(val: Any) -> Any:
+        if isinstance(val, (int, float, bool, str, bytes, type(None))):
+            return (type(val).__qualname__, val)
+        if isinstance(val, (tuple, list)):
+            return (type(val).__qualname__, tuple(WeightRecipeEvaluator._canonicalize_attr_value(v) for v in val))
+        if isinstance(val, dict):
+            items = [
+                (
+                    WeightRecipeEvaluator._canonicalize_attr_value(k),
+                    WeightRecipeEvaluator._canonicalize_attr_value(v),
+                )
+                for k, v in val.items()
+            ]
+            return ("dict", tuple(sorted(items, key=repr)))
+        if isinstance(val, (set, frozenset)):
+            items = [WeightRecipeEvaluator._canonicalize_attr_value(v) for v in val]
+            return (type(val).__qualname__, tuple(sorted(items, key=repr)))
+        try:
+            hash(val)
+            return (type(val).__qualname__, val)
+        except TypeError:
+            return (type(val).__qualname__, repr(val))
+
     def evaluate_egraph(
         self,
         egraph: Any,
         cid: int,
         selection: Mapping[int, ENode] | None = None,
+        *,
+        cache_token: Hashable | None = None,
     ) -> torch.Tensor:
         """Materialize an e-class ``cid`` from ``egraph`` on demand.
 
         When ``selection`` is provided, it maps canonical e-class IDs to the
         chosen :class:`ENode` (e.g. from DAG extraction); otherwise the first
-        symbolic weight (or ``scalar``) node in each class is used.
+        symbolic weight (or ``scalar``) node in each class is used. Results are
+        cached across calls only when both ``selection`` and an explicit
+        immutable ``cache_token`` are provided; otherwise memoization is
+        strictly per-call.
         """
         root = egraph.find(cid)
+        use_persistent_cache = selection is not None and cache_token is not None
         sel_key: tuple[Any, ...] | None = (
             tuple(
                 sorted(
-                    (int(k), v.op, tuple(v.args), tuple(v.attrs))
+                    (
+                        int(k),
+                        v.op,
+                        tuple(v.args),
+                        WeightRecipeEvaluator._canonicalize_attr_value(v.attrs),
+                    )
                     for k, v in selection.items()
                 )
             )
-            if selection is not None
+            if use_persistent_cache and selection is not None
             else None
         )
-        eg_id = id(egraph)
-        try:
-            ref = self._egraph_refs.get(eg_id)
-            if ref is None or ref() is not egraph:
-                # Evict stale entries if id(egraph) was reused after GC.
-                stale_keys = [k for k in self._cache if len(k) >= 2 and k[0] == "eg" and k[1] == eg_id]
-                for sk in stale_keys:
-                    del self._cache[sk]
-                self._egraph_refs[eg_id] = weakref.ref(egraph)
-            use_persistent_cache = True
-        except TypeError:
-            use_persistent_cache = False
 
         local_memo: dict[int, torch.Tensor] = {}
-        cache_key = ("eg", eg_id, sel_key, root)
+        cache_key = ("eg", cache_token, sel_key, root)
         if use_persistent_cache and cache_key in self._cache:
             return self._cache[cache_key]
 
@@ -937,7 +957,7 @@ class WeightRecipeEvaluator:
             c_root = egraph.find(class_id)
             if c_root in local_memo:
                 return local_memo[c_root]
-            c_key = ("eg", eg_id, sel_key, c_root)
+            c_key = ("eg", cache_token, sel_key, c_root)
             if use_persistent_cache and c_key in self._cache:
                 return self._cache[c_key]
             if c_root in visiting:

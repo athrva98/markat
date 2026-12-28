@@ -28,6 +28,7 @@ from markat.ponnx.external_data import (
     collect_external_locations,
     model_has_external_tensors,
     tensor_proto_to_torch,
+    validate_external_locations,
     write_model_external_streaming,
 )
 from markat.ponnx.schema import (
@@ -544,6 +545,15 @@ def _evaluate_recipe_entry(
                 if s.ndim == 1 and w.ndim > 1:
                     axis = int(params["axis"])
                     axis = axis + w.ndim if axis < 0 else axis
+                    if axis < 0 or axis >= w.ndim:
+                        raise ValueError(
+                            f"w_scale axis {params['axis']} out of bounds for rank {w.ndim}"
+                        )
+                    if s.shape[0] != w.shape[axis]:
+                        raise ValueError(
+                            f"w_scale scale length {s.shape[0]} does not match "
+                            f"weight axis {axis} size {w.shape[axis]}"
+                        )
                     view_shape = [1] * w.ndim
                     view_shape[axis] = s.shape[0]
                     child_tensors[1] = s.reshape(view_shape)
@@ -825,10 +835,16 @@ def _make_cast_initializer(
     *,
     base_dir: Path | None = None,
     weight_store: ExternalWeightStore | None = None,
+    keep_external_data: bool = False,
 ) -> onnx.TensorProto:
     """Create a cast clone of a FLOAT initializer without mutating the source."""
     torch_dtype = torch.float16 if prec_tag == "fp16" else torch.bfloat16
     if src_init.data_location == TensorProto.EXTERNAL:
+        if keep_external_data and weight_store is None:
+            raise ValueError(
+                f"Cannot inline-cast external tensor {src_init.name!r} when "
+                "keep_external_data=True and derived_weight_store is None"
+            )
         effective_base = base_dir
         if (
             weight_store is not None
@@ -880,6 +896,7 @@ def _make_cast_value_tensor(
     *,
     base_dir: Path | None = None,
     weight_store: ExternalWeightStore | None = None,
+    keep_external_data: bool = False,
 ) -> onnx.TensorProto:
     """Create a cast clone of a Constant/ConstantOfShape ``value`` tensor attribute."""
     if src_tensor is None:
@@ -897,11 +914,12 @@ def _make_cast_value_tensor(
     ext_store = weight_store if src_tensor.data_location == TensorProto.EXTERNAL else None
     return _make_cast_initializer(
         src_tensor,
-        "",
+        f"__const_cast_{uuid.uuid4().hex}",
         prec_tag,
         target_dtype,
         base_dir=base_dir,
         weight_store=ext_store,
+        keep_external_data=keep_external_data,
     )
 
 
@@ -998,6 +1016,7 @@ def _eliminate_redundant_cast_pairs(
     *,
     base_dir: Path | None = None,
     weight_store: ExternalWeightStore | None = None,
+    keep_external_data: bool = False,
 ) -> int:
     """Bypass redundant ``Cast`` pairs, push reduced precision across neutral ops, and prune dead casts."""
     if not graph.node:
@@ -1098,6 +1117,7 @@ def _eliminate_redundant_cast_pairs(
                 expected_to,
                 base_dir=base_dir,
                 weight_store=weight_store,
+                keep_external_data=keep_external_data,
             )
             graph.initializer.append(new_init)
             init_by_name[cast_name] = new_init
@@ -1108,7 +1128,12 @@ def _eliminate_redundant_cast_pairs(
             )
             if const_val is not None:
                 cast_t = _make_cast_value_tensor(
-                    const_val, prec_tag, expected_to, base_dir=base_dir, weight_store=weight_store
+                    const_val,
+                    prec_tag,
+                    expected_to,
+                    base_dir=base_dir,
+                    weight_store=weight_store,
+                    keep_external_data=keep_external_data,
                 )
                 clone = onnx.helper.make_node(
                     "Constant",
@@ -1120,7 +1145,12 @@ def _eliminate_redundant_cast_pairs(
             else:
                 _, cos_val = _constant_of_shape_fp32_value(p)
                 cast_t = _make_cast_value_tensor(
-                    cos_val, prec_tag, expected_to, base_dir=base_dir, weight_store=weight_store
+                    cos_val,
+                    prec_tag,
+                    expected_to,
+                    base_dir=base_dir,
+                    weight_store=weight_store,
+                    keep_external_data=keep_external_data,
                 )
                 clone = onnx.helper.make_node(
                     "ConstantOfShape",
@@ -1423,7 +1453,12 @@ def _eliminate_redundant_cast_pairs(
             if node.op_type == "ConstantOfShape":
                 _, cos_val = _constant_of_shape_fp32_value(node)
                 cast_t = _make_cast_value_tensor(
-                    cos_val, prec_tag, expected_to, base_dir=base_dir, weight_store=weight_store
+                    cos_val,
+                    prec_tag,
+                    expected_to,
+                    base_dir=base_dir,
+                    weight_store=weight_store,
+                    keep_external_data=keep_external_data,
                 )
                 kept_attrs = [a for a in node.attribute if a.name != "value"]
                 del node.attribute[:]
@@ -1626,12 +1661,19 @@ def materialize_onnx(
     if not validate_input:
         ponnx_version = _read_ponnx_version(model)
 
+    if keep_external_data and external_data is False:
+        raise ValueError("keep_external_data=True conflicts with external_data=False")
+
     has_ext = model_has_external_tensors(ext_check_graph)
     if has_ext:
         if resolved_dir is None:
             raise ValueError(
                 "Model contains external tensor data; pass 'base_dir' or a file path to materialize_onnx"
             )
+        validate_external_locations(
+            src_graph if src_graph is not None else model,
+            resolved_dir,
+        )
         if not keep_external_data:
             if src_graph is not None:
                 # External tensors may live inside selected candidate subgraphs;
@@ -1640,6 +1682,7 @@ def materialize_onnx(
                 del model.graph.node[:]
                 model.graph.node.extend(src_graph.node)
                 src_graph = None
+            validate_external_locations(model, resolved_dir)
             load_external_data_for_model(model, str(resolved_dir))
 
     resolved_sites: dict[str, int] = {}
@@ -1670,6 +1713,7 @@ def materialize_onnx(
         model.graph,
         base_dir=resolved_dir,
         weight_store=derived_weight_store if keep_external_data else None,
+        keep_external_data=keep_external_data,
     )
 
     final_referenced: set[str] = set()

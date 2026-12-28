@@ -301,22 +301,24 @@ def stream_external_tensor_to_hash(
 
 
 def model_has_external_tensors(model_or_graph: ModelProto | GraphProto) -> bool:
-    """Return ``True`` if any initializer, sparse initializer, or nested attribute uses external storage."""
-    graph = model_or_graph.graph if isinstance(model_or_graph, ModelProto) else model_or_graph
-    if any(init.data_location == TensorProto.EXTERNAL for init in graph.initializer):
-        return True
-    if any(
-        si.values.data_location == TensorProto.EXTERNAL
-        or si.indices.data_location == TensorProto.EXTERNAL
-        for si in graph.sparse_initializer
-    ):
-        return True
-    for node in graph.node:
+    """Return ``True`` if any initializer, sparse initializer, function, or nested attribute uses external storage."""
+
+    def _tensor_ext(t: TensorProto) -> bool:
+        return t.data_location == TensorProto.EXTERNAL
+
+    def _sparse_ext(sp: Any) -> bool:
+        return _tensor_ext(sp.values) or _tensor_ext(sp.indices)
+
+    def _node_ext(node: Any) -> bool:
         for attr in node.attribute:
-            if attr.type == AttributeProto.TENSOR and attr.t.data_location == TensorProto.EXTERNAL:
+            if attr.type == AttributeProto.TENSOR and _tensor_ext(attr.t):
                 return True
-            if attr.type == AttributeProto.TENSORS and any(
-                t.data_location == TensorProto.EXTERNAL for t in attr.tensors
+            if attr.type == AttributeProto.TENSORS and any(_tensor_ext(t) for t in attr.tensors):
+                return True
+            if attr.type == AttributeProto.SPARSE_TENSOR and _sparse_ext(attr.sparse_tensor):
+                return True
+            if attr.type == AttributeProto.SPARSE_TENSORS and any(
+                _sparse_ext(sp) for sp in attr.sparse_tensors
             ):
                 return True
             if attr.type == AttributeProto.GRAPH and model_has_external_tensors(attr.g):
@@ -325,11 +327,23 @@ def model_has_external_tensors(model_or_graph: ModelProto | GraphProto) -> bool:
                 model_has_external_tensors(sub_g) for sub_g in attr.graphs
             ):
                 return True
-    return False
+        return False
+
+    if isinstance(model_or_graph, ModelProto):
+        if any(_node_ext(n) for fn in model_or_graph.functions for n in fn.node):
+            return True
+        graph = model_or_graph.graph
+    else:
+        graph = model_or_graph
+    if any(_tensor_ext(init) for init in graph.initializer):
+        return True
+    if any(_sparse_ext(si) for si in graph.sparse_initializer):
+        return True
+    return any(_node_ext(node) for node in graph.node)
 
 
-def collect_external_locations(graph: GraphProto) -> list[str]:
-    """Return sorted unique relative external-data filenames referenced by *graph*."""
+def collect_external_locations(graph_or_model: GraphProto | ModelProto) -> list[str]:
+    """Return sorted unique relative external-data filenames referenced by *graph_or_model*."""
     locations: set[str] = set()
 
     def _visit_tensor(t: TensorProto) -> None:
@@ -337,27 +351,55 @@ def collect_external_locations(graph: GraphProto) -> list[str]:
         if info is not None:
             locations.add(info[0])
 
+    def _visit_sparse(sp: Any) -> None:
+        _visit_tensor(sp.values)
+        _visit_tensor(sp.indices)
+
+    def _visit_node(node: Any) -> None:
+        for attr in node.attribute:
+            if attr.type == AttributeProto.TENSOR:
+                _visit_tensor(attr.t)
+            elif attr.type == AttributeProto.TENSORS:
+                for sub_t in attr.tensors:
+                    _visit_tensor(sub_t)
+            elif attr.type == AttributeProto.SPARSE_TENSOR:
+                _visit_sparse(attr.sparse_tensor)
+            elif attr.type == AttributeProto.SPARSE_TENSORS:
+                for sp in attr.sparse_tensors:
+                    _visit_sparse(sp)
+            elif attr.type == AttributeProto.GRAPH:
+                _visit_graph(attr.g)
+            elif attr.type == AttributeProto.GRAPHS:
+                for sub_g in attr.graphs:
+                    _visit_graph(sub_g)
+
     def _visit_graph(g: GraphProto) -> None:
         for init in g.initializer:
             _visit_tensor(init)
         for si in g.sparse_initializer:
-            _visit_tensor(si.values)
-            _visit_tensor(si.indices)
+            _visit_sparse(si)
         for node in g.node:
-            for attr in node.attribute:
-                if attr.type == AttributeProto.TENSOR:
-                    _visit_tensor(attr.t)
-                elif attr.type == AttributeProto.TENSORS:
-                    for sub_t in attr.tensors:
-                        _visit_tensor(sub_t)
-                elif attr.type == AttributeProto.GRAPH:
-                    _visit_graph(attr.g)
-                elif attr.type == AttributeProto.GRAPHS:
-                    for sub_g in attr.graphs:
-                        _visit_graph(sub_g)
+            _visit_node(node)
 
-    _visit_graph(graph)
+    if isinstance(graph_or_model, ModelProto):
+        _visit_graph(graph_or_model.graph)
+        for fn in graph_or_model.functions:
+            for node in fn.node:
+                _visit_node(node)
+    else:
+        _visit_graph(graph_or_model)
     return sorted(locations)
+
+
+def validate_external_locations(
+    model_or_graph: ModelProto | GraphProto,
+    base_dir: Path,
+) -> list[str]:
+    """Validate every external tensor descriptor under *base_dir* and reject path escapes."""
+    locations = collect_external_locations(model_or_graph)
+    for loc in locations:
+        _resolve_external_path(base_dir, loc)
+    return locations
 
 
 def model_total_weight_bytes(model: ModelProto, base_dir: Path | None = None) -> int:
@@ -376,23 +418,42 @@ def model_total_weight_bytes(model: ModelProto, base_dir: Path | None = None) ->
             return 0
         return _inline_tensor_payload_bytes(t)
 
-    def _graph_bytes(g: GraphProto) -> int:
-        total = sum(_tensor_bytes(init) for init in g.initializer)
-        for si in g.sparse_initializer:
-            total += _tensor_bytes(si.values) + _tensor_bytes(si.indices)
-        for node in g.node:
-            for attr in node.attribute:
-                if attr.HasField("t"):
-                    total += _tensor_bytes(attr.t)
+    def _sparse_bytes(sp: Any) -> int:
+        return _tensor_bytes(sp.values) + _tensor_bytes(sp.indices)
+
+    def _node_bytes(node: Any) -> int:
+        total = 0
+        for attr in node.attribute:
+            if attr.type == AttributeProto.TENSOR:
+                total += _tensor_bytes(attr.t)
+            elif attr.type == AttributeProto.TENSORS:
                 for sub_t in attr.tensors:
                     total += _tensor_bytes(sub_t)
-                if attr.HasField("g"):
-                    total += _graph_bytes(attr.g)
+            elif attr.type == AttributeProto.SPARSE_TENSOR:
+                total += _sparse_bytes(attr.sparse_tensor)
+            elif attr.type == AttributeProto.SPARSE_TENSORS:
+                for sp in attr.sparse_tensors:
+                    total += _sparse_bytes(sp)
+            elif attr.type == AttributeProto.GRAPH:
+                total += _graph_bytes(attr.g)
+            elif attr.type == AttributeProto.GRAPHS:
                 for sub_g in attr.graphs:
                     total += _graph_bytes(sub_g)
         return total
 
-    return _graph_bytes(model.graph)
+    def _graph_bytes(g: GraphProto) -> int:
+        total = sum(_tensor_bytes(init) for init in g.initializer)
+        for si in g.sparse_initializer:
+            total += _sparse_bytes(si)
+        for node in g.node:
+            total += _node_bytes(node)
+        return total
+
+    total = _graph_bytes(model.graph)
+    for fn in model.functions:
+        for node in fn.node:
+            total += _node_bytes(node)
+    return total
 
 
 def write_model_external_streaming(
@@ -490,6 +551,45 @@ def write_model_external_streaming(
         offset += length
         return desc
 
+    _INLINE_SPILL_MIN_BYTES = 1024
+
+    def _rewrite_sparse(sp: Any, out_f: Any) -> None:
+        if (
+            sp.values.data_location == TensorProto.EXTERNAL
+            or _inline_tensor_payload_bytes(sp.values) >= _INLINE_SPILL_MIN_BYTES
+        ):
+            sp.values.CopyFrom(_stream_tensor(sp.values, out_f))
+        if (
+            sp.indices.data_location == TensorProto.EXTERNAL
+            or _inline_tensor_payload_bytes(sp.indices) >= _INLINE_SPILL_MIN_BYTES
+        ):
+            sp.indices.CopyFrom(_stream_tensor(sp.indices, out_f))
+
+    def _rewrite_node(node: Any, out_f: Any) -> None:
+        for attr in node.attribute:
+            if attr.type == AttributeProto.TENSOR and (
+                attr.t.data_location == TensorProto.EXTERNAL
+                or _inline_tensor_payload_bytes(attr.t) >= _INLINE_SPILL_MIN_BYTES
+            ):
+                attr.t.CopyFrom(_stream_tensor(attr.t, out_f))
+            elif attr.type == AttributeProto.TENSORS:
+                for idx, sub_t in enumerate(attr.tensors):
+                    if (
+                        sub_t.data_location == TensorProto.EXTERNAL
+                        or _inline_tensor_payload_bytes(sub_t) >= _INLINE_SPILL_MIN_BYTES
+                    ):
+                        attr.tensors[idx].CopyFrom(_stream_tensor(sub_t, out_f))
+            elif attr.type == AttributeProto.SPARSE_TENSOR:
+                _rewrite_sparse(attr.sparse_tensor, out_f)
+            elif attr.type == AttributeProto.SPARSE_TENSORS:
+                for sp in attr.sparse_tensors:
+                    _rewrite_sparse(sp, out_f)
+            elif attr.type == AttributeProto.GRAPH:
+                _rewrite_graph(attr.g, out_f)
+            elif attr.type == AttributeProto.GRAPHS:
+                for sub_g in attr.graphs:
+                    _rewrite_graph(sub_g, out_f)
+
     def _rewrite_graph(g: GraphProto, out_f: Any) -> None:
         new_inits = [_stream_tensor(init, out_f) for init in g.initializer]
         del g.initializer[:]
@@ -500,22 +600,14 @@ def write_model_external_streaming(
             if si.indices.data_location == TensorProto.EXTERNAL or _inline_tensor_payload_bytes(si.indices) > 0:
                 si.indices.CopyFrom(_stream_tensor(si.indices, out_f))
         for node in g.node:
-            for attr in node.attribute:
-                if attr.type == AttributeProto.TENSOR and attr.t.data_location == TensorProto.EXTERNAL:
-                    attr.t.CopyFrom(_stream_tensor(attr.t, out_f))
-                elif attr.type == AttributeProto.TENSORS:
-                    for idx, sub_t in enumerate(attr.tensors):
-                        if sub_t.data_location == TensorProto.EXTERNAL:
-                            attr.tensors[idx].CopyFrom(_stream_tensor(sub_t, out_f))
-                elif attr.type == AttributeProto.GRAPH:
-                    _rewrite_graph(attr.g, out_f)
-                elif attr.type == AttributeProto.GRAPHS:
-                    for sub_g in attr.graphs:
-                        _rewrite_graph(sub_g, out_f)
+            _rewrite_node(node, out_f)
 
     try:
         with tmp_data_path.open("wb") as out_f:
             _rewrite_graph(out_proto.graph, out_f)
+            for fn in out_proto.functions:
+                for node in fn.node:
+                    _rewrite_node(node, out_f)
         tmp_data_path.replace(data_path)
     except Exception:
         tmp_data_path.unlink(missing_ok=True)
@@ -541,10 +633,12 @@ class ExternalWeightStore:
         graph: GraphProto,
         *,
         base_dir: Path | None = None,
+        base_dirs: Mapping[str, Path] | None = None,
         base_weights: Mapping[str, Any] | None = None,
         derived_path: Path | None = None,
     ) -> None:
         self.base_dir = base_dir
+        self._base_dirs: dict[str, Path] = dict(base_dirs) if base_dirs is not None else {}
         self.derived_path = derived_path
         self._derived_offset = (
             derived_path.stat().st_size if derived_path is not None and derived_path.is_file() else 0
@@ -553,6 +647,7 @@ class ExternalWeightStore:
         self._torch_overrides: dict[str, torch.Tensor] = {}
         self._derived_protos: dict[str, TensorProto] = {}
         self._derived_names: set[str] = set()
+        self._evaluator = WeightRecipeEvaluator({})
 
         for init in graph.initializer:
             if init.name:
@@ -603,6 +698,13 @@ class ExternalWeightStore:
             return self._proto_store[name]
         raise KeyError(f"Unknown base weight or derived tensor: {name!r}")
 
+    def _base_dir_for_proto(self, tp: TensorProto) -> Path | None:
+        if self._base_dirs:
+            info = parse_external_data_info(tp)
+            if info is not None and info[0] in self._base_dirs:
+                return self._base_dirs[info[0]]
+        return self.base_dir
+
     def get_torch(self, name: str) -> torch.Tensor:
         """Load *name* as a ``torch.Tensor`` on demand without caching full-model copies."""
         if name in self._derived_protos:
@@ -611,11 +713,14 @@ class ExternalWeightStore:
         if name in self._torch_overrides:
             return self._torch_overrides[name]
         if name in self._proto_store:
-            return tensor_proto_to_torch(self._proto_store[name], base_dir=self.base_dir)
+            proto = self._proto_store[name]
+            return tensor_proto_to_torch(proto, base_dir=self._base_dir_for_proto(proto))
         raise KeyError(f"Unknown base weight or derived tensor: {name!r}")
 
     def store_derived(self, name: str, tensor: torch.Tensor) -> TensorProto:
         """Persist a derived tensor to disk (when configured) and cache its descriptor."""
+        if not name:
+            raise ValueError("Derived tensor name must be non-empty")
         if self.derived_path is not None:
             onnx_dtype, dims, raw = torch_tensor_to_raw_bytes(tensor)
             self.derived_path.parent.mkdir(parents=True, exist_ok=True)
@@ -711,6 +816,15 @@ class ExternalWeightStore:
                     if s.ndim == 1 and w.ndim > 1:
                         axis = int(params["axis"])
                         axis = axis + w.ndim if axis < 0 else axis
+                        if axis < 0 or axis >= w.ndim:
+                            raise ValueError(
+                                f"w_scale axis {params['axis']} out of bounds for rank {w.ndim}"
+                            )
+                        if s.shape[0] != w.shape[axis]:
+                            raise ValueError(
+                                f"w_scale scale length {s.shape[0]} does not match "
+                                f"weight axis {axis} size {w.shape[axis]}"
+                            )
                         view_shape = [1] * w.ndim
                         view_shape[axis] = s.shape[0]
                         child_tensors[1] = s.reshape(view_shape)
@@ -737,8 +851,7 @@ class ExternalWeightStore:
                 else:
                     attrs = ()
                 enode = ENode(op=op, args=child_ids, attrs=attrs)
-                evaluator = WeightRecipeEvaluator({})
-                result = evaluator.evaluate_node(enode, lambda idx: child_tensors[idx])
+                result = self._evaluator.evaluate_node(enode, lambda idx: child_tensors[idx])
             return result
         finally:
             active.remove(name)
@@ -758,14 +871,12 @@ class ExternalWeightStore:
 
 
 class DiskBackedWorkspace:
-    """Ephemeral same-directory (or temp-directory) workspace for zero-copy resolution.
+    """Always-isolated ephemeral temporary workspace for low-RAM resolution.
 
-    When the source `.ponnx` model already references external sidecar files in a
-    writable directory, candidate `.onnx` skeletons and the shared derived-recipe
-    sidecar are placed in that same directory using a unique private prefix so
-    ONNX Runtime and ``onnx.checker.check_model`` resolve base weights with zero
-    copying and zero hardlinks (which ONNX 1.24 rejects). If ``base_dir`` is
-    ``None`` or read-only, a private ``TemporaryDirectory`` is used instead.
+    Creates a private ``TemporaryDirectory`` for candidate ``.onnx`` skeletons
+    and the shared derived-recipe sidecar so the source model directory is never
+    mutated. Any external sidecars referenced by the input model are copied once
+    into the isolated workspace when not already present there.
     """
 
     def __init__(self, base_dir: Path | None = None) -> None:
@@ -804,66 +915,81 @@ class DiskBackedWorkspace:
         is copied once into ``self.work_dir``.
         """
         if model_has_external_tensors(model):
-            if self._source_dir is not None and self.work_dir != self._source_dir:
-                for loc in collect_external_locations(model.graph):
+            for loc in collect_external_locations(model):
+                dst = _resolve_external_path(self.work_dir, loc)
+                if dst.is_file():
+                    continue
+                if self._source_dir is not None and self.work_dir != self._source_dir:
                     src = _resolve_external_path(self._source_dir, loc)
-                    dst = _resolve_external_path(self.work_dir, loc)
                     if not src.is_file():
                         raise FileNotFoundError(
                             f"Missing external data sidecar for spill: {src}"
                         )
-                    if not dst.exists():
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(src, dst)
-                        self._owned_files.append(dst)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dst)
+                    self._owned_files.append(dst)
             return model
 
         base_data = self._next_path("base", ".ponnx.data")
-        new_inits: list[TensorProto] = []
         offset = 0
-        with base_data.open("wb") as handle:
-            for init in model.graph.initializer:
-                raw = _tensor_proto_raw_bytes(init)
-                handle.write(raw)
-                length = len(raw)
-                new_inits.append(
-                    make_external_tensor_proto(
-                        name=init.name,
-                        data_type=init.data_type,
-                        dims=list(init.dims),
-                        location=base_data.name,
-                        offset=offset,
-                        length=length,
-                    )
-                )
-                offset += length
+
+        def _spill_tensor(tensor: TensorProto, handle: Any) -> TensorProto:
+            nonlocal offset
+            raw = _tensor_proto_raw_bytes(tensor)
+            handle.write(raw)
+            length = len(raw)
+            desc = make_external_tensor_proto(
+                name=tensor.name,
+                data_type=tensor.data_type,
+                dims=list(tensor.dims),
+                location=base_data.name,
+                offset=offset,
+                length=length,
+            )
+            offset += length
+            return desc
+
+        def _spill_sparse(sp: Any, handle: Any) -> None:
+            if _inline_tensor_payload_bytes(sp.values) > 0:
+                sp.values.CopyFrom(_spill_tensor(sp.values, handle))
+            if _inline_tensor_payload_bytes(sp.indices) > 0:
+                sp.indices.CopyFrom(_spill_tensor(sp.indices, handle))
+
+        def _spill_node(node: Any, handle: Any) -> None:
+            for attr in node.attribute:
+                if attr.type == AttributeProto.TENSOR and _inline_tensor_payload_bytes(attr.t) >= 1024:
+                    attr.t.CopyFrom(_spill_tensor(attr.t, handle))
+                elif attr.type == AttributeProto.TENSORS:
+                    for idx, sub_t in enumerate(attr.tensors):
+                        if _inline_tensor_payload_bytes(sub_t) >= 1024:
+                            attr.tensors[idx].CopyFrom(_spill_tensor(sub_t, handle))
+                elif attr.type == AttributeProto.SPARSE_TENSOR:
+                    _spill_sparse(attr.sparse_tensor, handle)
+                elif attr.type == AttributeProto.SPARSE_TENSORS:
+                    for sp in attr.sparse_tensors:
+                        _spill_sparse(sp, handle)
+                elif attr.type == AttributeProto.GRAPH:
+                    _spill_graph(attr.g, handle)
+                elif attr.type == AttributeProto.GRAPHS:
+                    for sub_g in attr.graphs:
+                        _spill_graph(sub_g, handle)
+
+        def _spill_graph(g: GraphProto, handle: Any) -> None:
+            new_inits = [_spill_tensor(init, handle) for init in g.initializer]
+            del g.initializer[:]
+            g.initializer.extend(new_inits)
+            for si in g.sparse_initializer:
+                _spill_sparse(si, handle)
+            for node in g.node:
+                _spill_node(node, handle)
 
         skeleton = ModelProto()
-        for field_name in (
-            "ir_version",
-            "producer_name",
-            "producer_version",
-            "domain",
-            "model_version",
-            "doc_string",
-        ):
-            if model.HasField(field_name):
-                setattr(skeleton, field_name, getattr(model, field_name))
-        skeleton.opset_import.extend(model.opset_import)
-        skeleton.metadata_props.extend(model.metadata_props)
-        skeleton.functions.extend(model.functions)
-        src_g = model.graph
-        dst_g = skeleton.graph
-        for field_name in ("name", "doc_string"):
-            if src_g.HasField(field_name):
-                setattr(dst_g, field_name, getattr(src_g, field_name))
-        dst_g.node.extend(src_g.node)
-        dst_g.input.extend(src_g.input)
-        dst_g.output.extend(src_g.output)
-        dst_g.value_info.extend(src_g.value_info)
-        dst_g.sparse_initializer.extend(src_g.sparse_initializer)
-        dst_g.quantization_annotation.extend(src_g.quantization_annotation)
-        dst_g.initializer.extend(new_inits)
+        skeleton.CopyFrom(model)
+        with base_data.open("wb") as handle:
+            _spill_graph(skeleton.graph, handle)
+            for fn in skeleton.functions:
+                for node in fn.node:
+                    _spill_node(node, handle)
         return skeleton
 
     def allocate_candidate_path(self, label: str = "cand") -> Path:
@@ -892,18 +1018,30 @@ class DiskBackedWorkspace:
         base_weights: Mapping[str, Any] | None = None,
     ) -> ExternalWeightStore:
         """Create an :class:`ExternalWeightStore` bound to this workspace."""
-        ext_locs = collect_external_locations(model.graph)
-        if (
-            self._source_dir is not None
-            and ext_locs
-            and not all((self.work_dir / loc).is_file() for loc in ext_locs)
-        ):
-            store_base_dir = self._source_dir
-        else:
-            store_base_dir = self.work_dir
+        ext_locs = collect_external_locations(model)
+        base_dirs: dict[str, Path] = {}
+        for loc in ext_locs:
+            work_candidate = _resolve_external_path(self.work_dir, loc)
+            if work_candidate.is_file():
+                base_dirs[loc] = self.work_dir
+            elif self._source_dir is not None:
+                src_candidate = _resolve_external_path(self._source_dir, loc)
+                if src_candidate.is_file():
+                    base_dirs[loc] = self._source_dir
+        store_base_dir = (
+            self._source_dir
+            if (
+                self._source_dir is not None
+                and ext_locs
+                and any(base_dirs.get(loc) == self._source_dir for loc in ext_locs)
+                and not any(base_dirs.get(loc) == self.work_dir for loc in ext_locs)
+            )
+            else self.work_dir
+        )
         return ExternalWeightStore(
             model.graph,
             base_dir=store_base_dir,
+            base_dirs=base_dirs or None,
             base_weights=base_weights,
             derived_path=self.derived_path,
         )

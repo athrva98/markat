@@ -191,7 +191,11 @@ def test_corpus_arch04_missed_rewrites_closed_with_ort_parity() -> None:
     )
     res = audit_model(spec, oracle=oracle, max_k=3, budget=3)
     assert res.passed is True
-    assert res.missed_rewrites == ()
+    assert res.unified_rewrite_count >= 1
+    assert any(
+        "layernorm_affine_absorption" in rule and "per_channel_scale_linear_fold" in rule
+        for rule in res.unified_rules
+    )
     assert res.ort_max_abs_diff is not None and res.ort_max_abs_diff < 1e-4
 
 

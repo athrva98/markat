@@ -21,6 +21,7 @@ import warnings
 import numpy as np
 import onnx
 from onnx import GraphProto, ModelProto, NodeProto, TensorProto, ValueInfoProto, helper, numpy_helper
+from onnx.external_data_helper import load_external_data_for_model
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -42,7 +43,7 @@ from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.extract import CostVec5, Island, ParetoCandidate, build_island, extract_pareto_k
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, resolve_attr
-from markat.ponnx.external_data import write_torch_weights_external
+from markat.ponnx.external_data import model_has_external_tensors, write_torch_weights_external
 from markat.ponnx.materializer import (
     EXTERNAL_DATA_THRESHOLD_BYTES,
     estimate_proto_bytes,
@@ -2484,6 +2485,8 @@ def _export_subgraph_to_onnx(
                         f"torch.onnx.export(dynamo=True) returned None for subgraph {prefix!r}"
                     )
                 proto = onnx.load(str(tmp_onnx), load_external_data=False)
+                if model_has_external_tensors(proto):
+                    load_external_data_for_model(proto, tmpdir)
         else:
             onnx_prog = torch.onnx.export(
                 cand_gm,
@@ -2499,7 +2502,7 @@ def _export_subgraph_to_onnx(
                     f"torch.onnx.export(dynamo=True) returned None for subgraph {prefix!r}"
                 )
             proto = onnx_prog.model_proto
-    except (RuntimeError, ValueError, TypeError, AssertionError, NotImplementedError, OSError) as exc:
+    except (RuntimeError, ValueError, TypeError, AssertionError, OSError) as exc:
         import io
 
         warnings.warn(
@@ -2520,6 +2523,8 @@ def _export_subgraph_to_onnx(
                     verbose=False,
                 )
                 proto = onnx.load(str(tmp_onnx), load_external_data=False)
+                if model_has_external_tensors(proto):
+                    load_external_data_for_model(proto, tmpdir)
         else:
             buf = io.BytesIO()
             torch.onnx.export(
@@ -2531,6 +2536,10 @@ def _export_subgraph_to_onnx(
                 verbose=False,
             )
             proto = onnx.load_from_string(buf.getvalue())
+    if model_has_external_tensors(proto):
+        raise RuntimeError(
+            f"Subgraph {prefix!r} retained external tensor data after temporary directory exit"
+        )
     if proto.functions:
         proto = onnx.inliner.inline_local_functions(proto)
     g = proto.graph
@@ -2689,7 +2698,7 @@ def _freeze_arg(arg: Any, node_ids: Mapping[fx.Node, int]) -> Any:
 def _hash_tensor_content(tensor: torch.Tensor) -> str:
     import hashlib
 
-    raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+    raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -2715,13 +2724,25 @@ def _module_config_sig(
                 )
             )
         )
+        param_sigs = tuple(
+            sorted(
+                (pname, tuple(int(d) for d in p.shape), str(p.dtype))
+                for pname, p in mod.named_parameters(recurse=False)
+            )
+        )
+        buf_sigs = tuple(
+            sorted(
+                (bname, tuple(int(d) for d in b.shape), str(b.dtype), _hash_tensor_content(b))
+                for bname, b in mod.named_buffers(recurse=False)
+            )
+        )
         child_sigs = tuple(
             sorted(
                 (cname, _module_config_sig(cmod, node_ids, seen))
                 for cname, cmod in mod.named_children()
             )
         )
-        return (type(mod).__qualname__, mod_attrs, child_sigs)
+        return (type(mod).__qualname__, mod_attrs, param_sigs, buf_sigs, child_sigs)
     finally:
         seen.discard(mod_id)
 
@@ -4559,22 +4580,97 @@ def _build_whole_site_precision_candidate(
         if w_name not in known_elem_types and wt.dtype in _TORCH_TO_ONNX_DTYPE:
             known_elem_types[w_name] = _TORCH_TO_ONNX_DTYPE[wt.dtype]
     for orig in src_graph.node:
-        if orig.op_type == "Cast" and orig.output and orig.output[0]:
+        op = orig.op_type
+        if op == "Cast" and orig.output and orig.output[0]:
             for attr in orig.attribute:
                 if attr.name == "to":
                     known_elem_types[orig.output[0]] = int(attr.i)
                     break
-        elif orig.op_type in ("Shape", "Size", "NonZero") and orig.output and orig.output[0]:
+        elif op in ("Shape", "Size", "NonZero", "ArgMax", "ArgMin", "NonMaxSuppression") and orig.output and orig.output[0]:
             known_elem_types[orig.output[0]] = TensorProto.INT64
-        elif orig.op_type in ("Equal", "Less", "Greater", "LessOrEqual", "GreaterOrEqual", "Not", "And", "Or", "Xor") and orig.output and orig.output[0]:
+        elif op == "TopK" and len(orig.output) > 1 and orig.output[1]:
+            if orig.input and orig.input[0] in known_elem_types and orig.output[0]:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+            known_elem_types[orig.output[1]] = TensorProto.INT64
+        elif op == "Unique":
+            if orig.output and orig.output[0] and orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+            for out_idx in (1, 2, 3):
+                if len(orig.output) > out_idx and orig.output[out_idx]:
+                    known_elem_types[orig.output[out_idx]] = TensorProto.INT64
+        elif op in ("Equal", "Less", "Greater", "LessOrEqual", "GreaterOrEqual", "Not", "And", "Or", "Xor", "IsInf", "IsNaN") and orig.output and orig.output[0]:
             known_elem_types[orig.output[0]] = TensorProto.BOOL
-        elif orig.op_type == "ConstantOfShape" and orig.output and orig.output[0]:
+        elif op == "OneHot" and orig.output and orig.output[0]:
+            if len(orig.input) > 2 and orig.input[2] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[2]]
+        elif op == "Multinomial" and orig.output and orig.output[0]:
+            dt_attr = TensorProto.INT32
+            for attr in orig.attribute:
+                if attr.name == "dtype":
+                    dt_attr = int(attr.i)
+                    break
+            known_elem_types[orig.output[0]] = dt_attr
+        elif op in ("RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike") and orig.output and orig.output[0]:
+            dt_attr = TensorProto.FLOAT
+            for attr in orig.attribute:
+                if attr.name == "dtype":
+                    dt_attr = int(attr.i)
+                    break
+            known_elem_types[orig.output[0]] = dt_attr
+        elif op == "EyeLike" and orig.output and orig.output[0]:
+            dt_attr = None
+            for attr in orig.attribute:
+                if attr.name == "dtype":
+                    dt_attr = int(attr.i)
+                    break
+            if dt_attr is not None:
+                known_elem_types[orig.output[0]] = dt_attr
+            elif orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+        elif op == "Range" and orig.output and orig.output[0]:
+            if orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+        elif op == "CastLike" and orig.output and orig.output[0]:
+            if len(orig.input) > 1 and orig.input[1] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[1]]
+        elif op == "StringNormalizer" and orig.output and orig.output[0]:
+            known_elem_types[orig.output[0]] = TensorProto.STRING
+        elif op == "ConstantOfShape" and orig.output and orig.output[0]:
             val_dt = TensorProto.FLOAT
             for attr in orig.attribute:
                 if attr.name == "value":
                     val_dt = attr.t.data_type
                     break
             known_elem_types[orig.output[0]] = val_dt
+        elif op == "Where" and orig.output and orig.output[0]:
+            src_dt = next(
+                (known_elem_types[inp] for inp in orig.input[1:3] if inp in known_elem_types),
+                None,
+            )
+            if src_dt is not None:
+                known_elem_types[orig.output[0]] = src_dt
+        elif op in (
+            "Identity",
+            "Gather",
+            "GatherElements",
+            "GatherND",
+            "Slice",
+            "Transpose",
+            "Reshape",
+            "Squeeze",
+            "Unsqueeze",
+            "Flatten",
+            "Expand",
+            "Tile",
+            "Concat",
+            "Pad",
+            "Split",
+        ):
+            src_dt = known_elem_types.get(orig.input[0]) if orig.input else None
+            if src_dt is not None:
+                for out_name in orig.output:
+                    if out_name:
+                        known_elem_types[out_name] = src_dt
 
     fp32_norm_input_names: set[str] = set()
     for n_idx in fp32_norm_node_idxs:
@@ -4587,6 +4683,7 @@ def _build_whole_site_precision_candidate(
     body_nodes: list[NodeProto] = []
     fp32_const_cast_outputs: dict[str, str] = {}
     fp32_norm_outputs: set[str] = set()
+    preserved_fp32_cast_outputs: set[str] = set()
     fp16_to_fp32_cache: dict[str, str] = {}
     fp32_to_fp16_cache: dict[str, str] = {}
     for n_idx, orig in enumerate(src_graph.node):
@@ -4602,10 +4699,15 @@ def _build_whole_site_precision_candidate(
             src_is_non_float = src_dt in _cast_preserve_source_dtypes or (
                 bool(orig.input) and orig.input[0] in fp32_norm_outputs
             )
+            orig_to_float = any(attr.name == "to" and attr.i == TensorProto.FLOAT for attr in cloned.attribute)
             if not is_fp32_norm and not feeds_fp32 and not src_is_non_float:
                 for attr in cloned.attribute:
                     if attr.name == "to" and attr.i == TensorProto.FLOAT:
                         attr.i = target_onnx_dtype
+            elif not is_fp32_norm and orig_to_float:
+                for o in orig.output:
+                    if o:
+                        preserved_fp32_cast_outputs.add(o)
         if cloned.op_type == "Constant" and not any(o in keep_fp32_names for o in orig.output):
             for attr in cloned.attribute:
                 if (
@@ -4637,7 +4739,7 @@ def _build_whole_site_precision_candidate(
             for i, inp in enumerate(cloned.input):
                 if not inp:
                     continue
-                if inp in fp32_norm_outputs or inp in keep_fp32_names:
+                if inp in fp32_norm_outputs or inp in preserved_fp32_cast_outputs or inp in keep_fp32_names:
                     continue
                 if _is_non_float_tensor(inp):
                     continue
@@ -4665,7 +4767,16 @@ def _build_whole_site_precision_candidate(
                     fp32_norm_outputs.add(out)
         else:
             for i, inp in enumerate(cloned.input):
-                if inp in fp32_norm_outputs:
+                needs_downcast = (
+                    (
+                        inp in fp32_norm_outputs
+                        or inp in preserved_fp32_cast_outputs
+                    )
+                    and cloned.op_type != "Cast"
+                    and cloned.op_type != "Range"
+                    and not (cloned.op_type == "Resize" and i in (1, 2))
+                )
+                if needs_downcast:
                     dn_out = fp32_to_fp16_cache.get(inp)
                     if dn_out is None:
                         dn_out = f"{site_id}_c{cand_idx}_{inp}_norm_{precision}"
@@ -4935,7 +5046,15 @@ def export_ponnx(
         if probe_ep:
             from markat.backends.probe import probe_ep_capabilities
 
-            probe_res = probe_ep_capabilities(profile.ep_name)
+            probe_res = probe_ep_capabilities(
+                profile.ep_name, opset_version=profile.opset_version
+            )
+            if not probe_res.active:
+                diag = "; ".join(probe_res.diagnostics)
+                raise RuntimeError(
+                    f"EP capability probe reported {profile.ep_name!r} inactive"
+                    + (f": {diag}" if diag else "")
+                )
             supported_set = set(probe_res.supported_precision_candidates)
             if probe_res.supports_int8_static_qdq:
                 supported_set.add("int8_qdq")
@@ -5320,7 +5439,7 @@ def export_ponnx(
                     outer_outputs.append(_make_value_info(item.name, sh, dt))
 
     all_outer_weights: dict[str, torch.Tensor] = {**base_weights, **extra_outer_weights}
-    base_weight_bytes = sum(int(t.numel() * t.element_size()) for t in base_weights.values())
+    base_weight_bytes = sum(int(t.numel() * t.element_size()) for t in all_outer_weights.values())
 
     ext_path_obj: Path | None = (
         Path(external_data_path) if external_data_path is not None else None

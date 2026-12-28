@@ -488,12 +488,17 @@ def test_lazy_weights_branch_coverage_and_evaluator_cache() -> None:
     v1 = eval_id(7)
     assert u1.shape == (4, 2) and v1.shape == (2, 3)
 
-    # 578: evaluate_egraph top-level cache hit
+    # 578: evaluate_egraph top-level cache hit requires explicit selection + cache_token
     stub_eg = _StubEGraph()
-    stub_eg.classes[0] = _StubClass([ENode("w_ref", (), ("w1d",))])
-    first = ev.evaluate_egraph(stub_eg, 0)
-    second = ev.evaluate_egraph(stub_eg, 0)
+    node_w1d = ENode("w_ref", (), ("w1d",))
+    stub_eg.classes[0] = _StubClass([node_w1d])
+    sel = {0: node_w1d}
+    first = ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token="snap_v1")
+    second = ev.evaluate_egraph(stub_eg, 0, selection=sel, cache_token="snap_v1")
     assert first is second
+    # Without selection/cache_token, memoization is strictly per-call.
+    no_tok_1 = ev.evaluate_egraph(stub_eg, 0)
+    assert torch.equal(no_tok_1, w_1d)
 
 
 def test_propagate_weight_meta_all_20_ops_and_parity() -> None:

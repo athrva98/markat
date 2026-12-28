@@ -6731,6 +6731,9 @@ def _coalesce_contiguous_narrows_to_split(gm: fx.GraphModule) -> int:
             with gm.graph.inserting_after(insert_after):
                 getitem_node = gm.graph.call_function(operator.getitem, (split_node, idx))
             getitem_node.meta.update(narrow_node.meta)
+            getitem_node.meta["markat_shape"] = split_shapes[idx]
+            if src_dtype is not None:
+                getitem_node.meta["markat_dtype"] = src_dtype
             narrow_node.replace_all_uses_with(getitem_node)
             gm.graph.erase_node(narrow_node)
             insert_after = getitem_node

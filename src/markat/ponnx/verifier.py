@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -22,6 +23,7 @@ from onnx import AttributeProto, GraphProto, ModelProto, TensorProto, ValueInfoP
 
 from markat.ponnx.external_data import (
     model_has_external_tensors,
+    stream_external_tensor_to_hash,
     write_model_external_streaming,
 )
 from markat.ponnx.materializer import (
@@ -162,16 +164,43 @@ def _node_canonical_summary(node: onnx.NodeProto) -> dict[str, Any]:
     }
 
 
-def _graph_canonical_summary(graph: GraphProto) -> dict[str, Any]:
+def _initializer_canonical_summary(
+    init: TensorProto,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "name": init.name,
+        "data_type": int(init.data_type),
+        "dims": [int(d) for d in init.dims],
+    }
+    if init.data_location == TensorProto.EXTERNAL:
+        summary["data_location"] = "EXTERNAL"
+        if base_dir is not None:
+            hasher = hashlib.sha256()
+            try:
+                hashed = stream_external_tensor_to_hash(hasher, init, base_dir)
+            except (ValueError, OSError):
+                hashed = False
+            if hashed:
+                summary["content_digest"] = hasher.hexdigest()
+                return summary
+        summary["external_data"] = sorted((e.key, e.value) for e in init.external_data)
+        return summary
+    summary["digest"] = hashlib.sha256(init.SerializeToString()).hexdigest()
+    return summary
+
+
+def _graph_canonical_summary(
+    graph: GraphProto,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
     return {
         "inputs": [_value_info_summary(vi) for vi in graph.input],
         "outputs": [_value_info_summary(vi) for vi in graph.output],
         "initializers": [
-            {
-                "name": init.name,
-                "data_type": int(init.data_type),
-                "dims": [int(d) for d in init.dims],
-            }
+            _initializer_canonical_summary(init, base_dir=base_dir)
             for init in sorted(graph.initializer, key=lambda t: t.name)
         ],
         "nodes": [
@@ -185,6 +214,8 @@ def _graph_canonical_summary(graph: GraphProto) -> dict[str, Any]:
 def _collect_choice_sites(
     graph: GraphProto,
     sites: list[dict[str, Any]],
+    *,
+    base_dir: Path | None = None,
 ) -> None:
     for node in graph.node:
         if node.domain == PONNX_DOMAIN and node.op_type == CHOICE_SITE_OP:
@@ -196,7 +227,7 @@ def _collect_choice_sites(
                 {
                     "node_ops": [cand_node.op_type for cand_node in cand.node],
                     "node_count": len(cand.node),
-                    "graph": _graph_canonical_summary(cand),
+                    "graph": _graph_canonical_summary(cand, base_dir=base_dir),
                 }
                 for cand in candidates
             ]
@@ -209,20 +240,24 @@ def _collect_choice_sites(
                 }
             )
             for cand in candidates:
-                _collect_choice_sites(cand, sites)
+                _collect_choice_sites(cand, sites, base_dir=base_dir)
         else:
             for attr in node.attribute:
                 if attr.type == AttributeProto.GRAPH:
-                    _collect_choice_sites(attr.g, sites)
+                    _collect_choice_sites(attr.g, sites, base_dir=base_dir)
                 elif attr.type == AttributeProto.GRAPHS:
                     for sub_g in attr.graphs:
-                        _collect_choice_sites(sub_g, sites)
+                        _collect_choice_sites(sub_g, sites, base_dir=base_dir)
 
 
-def _compute_structural_hash(model: ModelProto) -> str:
+def _compute_structural_hash(
+    model: ModelProto,
+    *,
+    base_dir: Path | None = None,
+) -> str:
     """Compute a canonical SHA-256 structural hash of a ``.ponnx`` model."""
     sites: list[dict[str, Any]] = []
-    _collect_choice_sites(model.graph, sites)
+    _collect_choice_sites(model.graph, sites, base_dir=base_dir)
 
     group_tying: dict[str, list[str]] = {}
     group_counts: dict[str, int] = {}
@@ -253,7 +288,7 @@ def _compute_structural_hash(model: ModelProto) -> str:
 
     payload = {
         "ponnx_version": ponnx_version,
-        "outer_graph": _graph_canonical_summary(model.graph),
+        "outer_graph": _graph_canonical_summary(model.graph, base_dir=base_dir),
         "choice_site_count": len(sites),
         "choice_groups": {gid: group_counts[gid] for gid in sorted(group_counts)},
         "choice_group_tying": {gid: group_tying[gid] for gid in sorted(group_tying)},
@@ -338,11 +373,16 @@ def _run_ort_cpu(
         with tempfile.TemporaryDirectory(prefix="markat_verify_") as tmpdir:
             tmp_onnx = Path(tmpdir) / "model.onnx"
             write_model_external_streaming(model, tmp_onnx, source_dir=base_dir)
-            sess = ort.InferenceSession(str(tmp_onnx), providers=["CPUExecutionProvider"])
-            input_names = {meta.name for meta in sess.get_inputs()}
-            filtered_feed = {k: v for k, v in feed.items() if k in input_names}
-            raw_outputs = sess.run(None, filtered_feed)
-            return [np.asarray(out) for out in raw_outputs]
+            sess: ort.InferenceSession | None = None
+            try:
+                sess = ort.InferenceSession(str(tmp_onnx), providers=["CPUExecutionProvider"])
+                input_names = {meta.name for meta in sess.get_inputs()}
+                filtered_feed = {k: v for k, v in feed.items() if k in input_names}
+                raw_outputs = sess.run(None, filtered_feed)
+                return [np.asarray(out) for out in raw_outputs]
+            finally:
+                del sess
+                gc.collect()
     sess = ort.InferenceSession(
         model.SerializeToString(),
         providers=["CPUExecutionProvider"],
@@ -406,9 +446,44 @@ def _compute_output_fidelity(
     if not float_refs:
         return FidelityMetrics(max_abs_error=0.0, cosine_similarity=1.0, sqnr_db=120.0), ""
 
-    ref_flat = torch.cat(float_refs).to(torch.float32)
-    cand_flat = torch.cat(float_cands).to(torch.float32)
-    return FidelityMetrics.compute(ref_flat, cand_flat), ""
+    ref_f64 = torch.cat(float_refs)
+    cand_f64 = torch.cat(float_cands)
+    diff_f64 = ref_f64 - cand_f64
+    max_abs = float(diff_f64.abs().max().item()) if diff_f64.numel() > 0 else 0.0
+    mean_abs = float(diff_f64.abs().mean().item()) if diff_f64.numel() > 0 else 0.0
+    ref_norm = float(torch.linalg.vector_norm(ref_f64).item())
+    diff_norm = float(torch.linalg.vector_norm(diff_f64).item())
+    cand_norm = float(torch.linalg.vector_norm(cand_f64).item())
+    rel_l2 = diff_norm / max(ref_norm, 1e-12)
+    if math.isnan(rel_l2):
+        rel_l2 = float("inf")
+    if diff_norm <= 1e-12:
+        sqnr_db = 120.0
+    elif ref_norm <= 1e-12:
+        sqnr_db = 0.0
+    else:
+        ratio = ref_norm / diff_norm
+        if ratio == 0.0 or not math.isfinite(ratio):
+            sqnr_db = float("-inf")
+            rel_l2 = float("inf")
+        else:
+            sqnr_db = 20.0 * math.log10(ratio)
+    if ref_norm > 1e-12 and cand_norm > 1e-12:
+        cos = float(torch.dot(ref_f64, cand_f64).item() / (ref_norm * cand_norm))
+    else:
+        cos = 1.0 if diff_norm <= 1e-12 else 0.0
+    if math.isnan(cos):
+        cos = 0.0
+    return (
+        FidelityMetrics(
+            max_abs_error=max_abs,
+            mean_abs_error=mean_abs,
+            relative_l2_error=rel_l2,
+            cosine_similarity=cos,
+            sqnr_db=sqnr_db,
+        ),
+        "",
+    )
 
 
 def _check_determinism(
@@ -417,23 +492,30 @@ def _check_determinism(
     *,
     base_dir: Path | None = None,
 ) -> tuple[bool, str]:
+    det_base_dir = base_dir
     if isinstance(check_determinism_against, str):
         candidate = check_determinism_against.strip().lower()
         is_hex_digest = len(candidate) == 64 and all(ch in "0123456789abcdef" for ch in candidate)
-        if not Path(check_determinism_against).exists():
+        det_path = Path(check_determinism_against)
+        if not det_path.exists():
             if is_hex_digest:
                 if expected_hash == candidate:
                     return True, ""
                 return False, f"deterministic hash mismatch: {expected_hash} != {candidate}"
             return False, f"determinism reference file not found: {check_determinism_against}"
-    elif isinstance(check_determinism_against, Path) and not check_determinism_against.exists():
-        return False, f"determinism reference file not found: {check_determinism_against}"
+        det_base_dir = det_path.parent
+    elif isinstance(check_determinism_against, Path):
+        if not check_determinism_against.exists():
+            return False, f"determinism reference file not found: {check_determinism_against}"
+        det_base_dir = check_determinism_against.parent
 
-    val_report = validate_ponnx(check_determinism_against, raise_on_error=False, base_dir=base_dir)
+    val_report = validate_ponnx(
+        check_determinism_against, raise_on_error=False, base_dir=det_base_dir
+    )
     if not val_report.valid:
         return False, f"determinism reference failed validation: {'; '.join(i.format() for i in val_report.issues)}"
     other_model, _ = _load_ponnx_model(check_determinism_against)
-    other_hash = _compute_structural_hash(other_model)
+    other_hash = _compute_structural_hash(other_model, base_dir=det_base_dir)
     if other_hash != expected_hash:
         return False, f"deterministic hash mismatch: {expected_hash} != {other_hash}"
     return True, ""
@@ -470,7 +552,7 @@ def verify_ponnx(
 
     model, loaded_dir = _load_ponnx_model(ponnx_or_path)
     effective_base_dir = resolved_base if resolved_base is not None else loaded_dir
-    deterministic_hash = _compute_structural_hash(model)
+    deterministic_hash = _compute_structural_hash(model, base_dir=effective_base_dir)
 
     determinism_ok = True
     det_reason = ""

@@ -903,8 +903,11 @@ def test_choice_site_preserves_sequence_element_specs_and_fallbacks() -> None:
     assert _specs_for({"val": ()}) == ()
     # Non-tensor sequence yields no sequence specs
     assert _specs_for({"val": [1, 2, 3]}) == ()
-    # Empty val falls through to tensor_meta; non-int dim is preserved as string
-    tm = [SimpleNamespace(shape=(2, True, 4), dtype=torch.float32)]
-    assert _specs_for({"val": [], "tensor_meta": tm}) == (
-        ("seq", (((2, "True", 4), torch.float32),)),
+    # Empty val falls through to tensor_meta; symbolic dims are tagged and bool dims rejected
+    tm_sym = [SimpleNamespace(shape=(2, "B", 4), dtype=torch.float32)]
+    assert _specs_for({"val": [], "tensor_meta": tm_sym}) == (
+        ("seq", (((2, ("sym", "B"), 4), torch.float32),)),
     )
+    tm_bool = [SimpleNamespace(shape=(2, True, 4), dtype=torch.float32)]
+    with pytest.raises(ValueError, match="Boolean dimension"):
+        _specs_for({"val": [], "tensor_meta": tm_bool})
