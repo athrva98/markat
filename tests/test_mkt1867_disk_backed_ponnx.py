@@ -1034,3 +1034,79 @@ def test_disk_backed_stage2_seeds_pair_swap_and_floor_fallback(tmp_path: Path) -
         initializer=[b_in],
     )
     assert _eliminate_redundant_cast_pairs(cg_in) >= 1
+
+
+def test_small_int_shape_initializers_stay_inline_across_spill_and_streaming(tmp_path: Path) -> None:
+    """Small INT64/INT32/BOOL shape initializers stay inline so ORT Reshape shape inference succeeds."""
+    w = numpy_helper.from_array(np.eye(4, dtype=np.float32), name="w")
+    shape_const = numpy_helper.from_array(
+        np.array([1, 2, 2], dtype=np.int64), name="shape_const"
+    )
+    g = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["x", "w"], ["m"]),
+            helper.make_node("Reshape", ["m", "shape_const"], ["y"]),
+        ],
+        "reshape_ext_g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 2])],
+        initializer=[w, shape_const],
+    )
+    m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
+    x_val = np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)
+
+    with DiskBackedWorkspace(base_dir=None) as ws:
+        skel = ws.spill_inline_model(m)
+        by_name = {init.name: init for init in skel.graph.initializer}
+        assert by_name["w"].data_location == TensorProto.EXTERNAL
+        assert by_name["shape_const"].data_location != TensorProto.EXTERNAL
+
+        out_onnx = tmp_path / "streamed_reshape.onnx"
+        write_model_external_streaming(skel, out_onnx, source_dir=ws.work_dir)
+        loaded_meta = onnx.load(str(out_onnx), load_external_data=False)
+        loaded_by_name = {init.name: init for init in loaded_meta.graph.initializer}
+        assert loaded_by_name["w"].data_location == TensorProto.EXTERNAL
+        assert loaded_by_name["shape_const"].data_location != TensorProto.EXTERNAL
+
+        sess = ort.InferenceSession(str(out_onnx), providers=["CPUExecutionProvider"])
+        got = sess.run(None, {"x": x_val})[0]
+        assert np.allclose(got, x_val.reshape(1, 2, 2))
+
+    # Also verify streaming re-inlines a small INT64 initializer that was already external.
+    ext_shape_path = tmp_path / "ext_shape.data"
+    raw_shape = np.array([1, 2, 2], dtype=np.int64).tobytes()
+    raw_w = np.eye(4, dtype=np.float32).tobytes()
+    ext_shape_path.write_bytes(raw_w + raw_shape)
+    ext_w = make_external_tensor_proto(
+        name="w", data_type=TensorProto.FLOAT, dims=[4, 4], location=ext_shape_path.name, offset=0, length=len(raw_w)
+    )
+    ext_sc = make_external_tensor_proto(
+        name="shape_const",
+        data_type=TensorProto.INT64,
+        dims=[3],
+        location=ext_shape_path.name,
+        offset=len(raw_w),
+        length=len(raw_shape),
+    )
+    m_ext = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("MatMul", ["x", "w"], ["m"]),
+                helper.make_node("Reshape", ["m", "shape_const"], ["y"]),
+            ],
+            "reshape_preext_g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 2])],
+            initializer=[ext_w, ext_sc],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    out_onnx2 = tmp_path / "streamed_preext.onnx"
+    write_model_external_streaming(m_ext, out_onnx2, source_dir=tmp_path)
+    meta2 = onnx.load(str(out_onnx2), load_external_data=False)
+    by_name2 = {init.name: init for init in meta2.graph.initializer}
+    assert by_name2["w"].data_location == TensorProto.EXTERNAL
+    assert by_name2["shape_const"].data_location != TensorProto.EXTERNAL
+    sess2 = ort.InferenceSession(str(out_onnx2), providers=["CPUExecutionProvider"])
+    assert np.allclose(sess2.run(None, {"x": x_val})[0], x_val.reshape(1, 2, 2))

@@ -43,6 +43,21 @@ _STREAM_CHUNK_BYTES = 4 * 1024 * 1024
 #: Minimum inline tensor attribute payload (bytes) spilled to external storage.
 _INLINE_SPILL_MIN_BYTES = 1024
 
+#: Control/shape tensor dtypes kept inline when small so ORT shape inference succeeds.
+_SMALL_INLINE_CONTROL_DTYPES = frozenset(
+    {TensorProto.INT64, TensorProto.INT32, TensorProto.BOOL}
+)
+
+
+def _keep_initializer_inline(t: TensorProto) -> bool:
+    """Return ``True`` for small INT64/INT32/BOOL shape/control initializers."""
+    if t.data_type not in _SMALL_INLINE_CONTROL_DTYPES:
+        return False
+    info = parse_external_data_info(t)
+    if info is not None:
+        return info[2] is not None and info[2] < _INLINE_SPILL_MIN_BYTES
+    return _inline_tensor_payload_bytes(t) < _INLINE_SPILL_MIN_BYTES
+
 _TORCH_TO_ONNX_DTYPE: dict[torch.dtype, int] = {
     torch.float32: TensorProto.FLOAT,
     torch.float16: TensorProto.FLOAT16,
@@ -619,8 +634,40 @@ def write_model_external_streaming(
         for attr in node.attribute:
             _rewrite_attr(attr, out_f)
 
+    def _read_external_inline(tensor: TensorProto) -> TensorProto:
+        info = parse_external_data_info(tensor)
+        if info is None:
+            cp = TensorProto()
+            cp.CopyFrom(tensor)
+            return cp
+        src_loc, src_off, src_len = info
+        loc_base = (
+            source_dirs.get(src_loc, source_dir)
+            if source_dirs is not None
+            else source_dir
+        )
+        if loc_base is None:
+            raise ValueError(
+                f"Cannot inline external tensor {tensor.name!r} without source_dir"
+            )
+        src_path = _resolve_external_path(loc_base, src_loc)
+        with src_path.open("rb") as src_f:
+            src_f.seek(src_off)
+            raw = src_f.read() if src_len is None else src_f.read(src_len)
+        inline_tp = TensorProto()
+        inline_tp.name = tensor.name
+        inline_tp.data_type = tensor.data_type
+        inline_tp.dims.extend(list(tensor.dims))
+        inline_tp.raw_data = raw
+        return inline_tp
+
     def _rewrite_graph(g: GraphProto, out_f: Any) -> None:
-        new_inits = [_stream_tensor(init, out_f) for init in g.initializer]
+        new_inits = [
+            _read_external_inline(init)
+            if _keep_initializer_inline(init)
+            else _stream_tensor(init, out_f)
+            for init in g.initializer
+        ]
         del g.initializer[:]
         g.initializer.extend(new_inits)
         for si in g.sparse_initializer:
@@ -1085,7 +1132,10 @@ class DiskBackedWorkspace:
             if hasattr(src_g, "metadata_props") and src_g.metadata_props:
                 dst_g.metadata_props.extend(src_g.metadata_props)
             for init in src_g.initializer:
-                dst_g.initializer.add().CopyFrom(_spill_tensor(init, handle))
+                if _keep_initializer_inline(init) and init.data_location != TensorProto.EXTERNAL:
+                    dst_g.initializer.add().CopyFrom(init)
+                else:
+                    dst_g.initializer.add().CopyFrom(_spill_tensor(init, handle))
             for si in src_g.sparse_initializer:
                 _copy_sparse_spilled(
                     si, dst_g.sparse_initializer.add(), handle, always_spill_nonempty=True
