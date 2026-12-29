@@ -12,6 +12,7 @@ Every row in this registry comes from **real runtime measurements** on real hard
 - **Latency:** Unprofiled `p50` (`enable_profiling=False`), comparing `.ponnx` baseline candidate `0` against the `resolve_ponnx()` winning graph on the same device and execution provider.
 - **Numerical parity:** Measured on the executed resolved graph against the PyTorch FP32 reference output (or original ONNX FP32 reference for direct ONNX imports) on seeded inputs (`torch.manual_seed(42)`).
 - **`cand_last`:** Denotes pinning every `ChoiceSite` to its last candidate (uniform reduced precision: FP16 on GPU, BF16 on TPU).
+- **Historical vs. current baseline:** Sections 1–8 preserve historical `v0.5.0`–`v1.2-dev` measurements. Section 9 is the current `develop` (`#779`) zero-emulation, exact-EP re-benchmark baseline and controlled `.yaml` target-profile ablation suite.
 
 ---
 
@@ -392,7 +393,197 @@ Measured directly on `v1.2-dev` (`dece303` on Tesla T4 / `8c63892` on local CPU)
 
 ---
 
-## 9. Release-Verified Model Matrix (Auto-Rendered)
+## 9. Exact-EP Zero-Emulation Re-Benchmark & Controlled `.yaml` Ablations (`develop`, `#779`)
+
+All measurements in this section were executed strictly on each target's **exact native Execution Provider** with zero backend emulation (`emulated=false`), zero silent CPU fallback (`fallback_to_cpu=false`, `session.disable_cpu_ep_fallback="1"`), paired interleaved timing, and `resolve_ponnx()` (never `cand_last`).
+
+### 9.1 Controlled `.yaml` Target Profile Ablations (All 5 Native EPs)
+
+Paired `with_yaml` vs `no_yaml` `resolve_ponnx()` runs across 6 representative models on every native EP (raw JSON outputs archived outside git). All failures and variance are reported verbatim:
+
+#### TensorRT 10 EP (`Tesla T4`) (`colab_ablation_trt.json`)
+
+| Model | `with_yaml` Status | `with_yaml` Base / Speedup / SQNR / Elapsed | `no_yaml` Status | `no_yaml` Base / Speedup / SQNR / Elapsed |
+|---|---|---|---|---|
+| `deit_small_224` | `ok` | 3.343 ms / 1.002x / 150.00 dB / 171.7s | `ok` | 3.353 ms / 1.002x / 150.00 dB / 892.9s |
+| `convnext_tiny_224` | `ok` | 3.282 ms / 0.998x / 150.00 dB / 360.2s | `ok` | 3.332 ms / 0.996x / 54.97 dB / 835.9s |
+| `swin_tiny_224` | `ok` | 2.841 ms / 0.997x / 150.00 dB / 592.6s | `ok` | 2.828 ms / 1.000x / 150.00 dB / 1258.7s |
+| `mobilenetv3_large_100` | `ok` | 1.590 ms / 1.003x / 150.00 dB / 681.3s | `ok` | 1.688 ms / 0.995x / 63.24 dB / 980.6s |
+| `yolos_tiny` | `ok` | 5.228 ms / 0.994x / 150.00 dB / 214.5s | `ok` | 5.265 ms / 1.005x / 150.00 dB / 772.5s |
+| `vitpose_base_simple` | `ok` | 3.476 ms / 1.005x / 150.00 dB / 371.7s | `error` | OOM SIGKILL (-9) during TRT ModelImporter errors on illegal DynamicQu... |
+
+#### CUDA EP (`Tesla T4`) (`colab_ablation_cuda.json`)
+
+| Model | `with_yaml` Status | `with_yaml` Base / Speedup / SQNR / Elapsed | `no_yaml` Status | `no_yaml` Base / Speedup / SQNR / Elapsed |
+|---|---|---|---|---|
+| `deit_small_224` | `ok` | 6.129 ms / 1.909x / 49.14 dB / 30.5s | `ok` | 6.943 ms / 1.888x / 46.48 dB / 39.5s |
+| `convnext_tiny_224` | `ok` | 7.475 ms / 1.714x / 49.92 dB / 27.2s | `ok` | 7.232 ms / 1.709x / 50.01 dB / 33.4s |
+| `swin_tiny_224` | `ok` | 12.119 ms / 1.803x / 53.88 dB / 39.6s | `ok` | 6.526 ms / 1.499x / 53.43 dB / 51.5s |
+| `mobilenetv3_large_100` | `ok` | 2.457 ms / 1.130x / 47.69 dB / 17.2s | `ok` | 2.463 ms / 1.123x / 47.69 dB / 13.8s |
+| `yolos_tiny` | `ok` | 14.540 ms / 1.660x / 55.98 dB / 18.1s | `ok` | 14.688 ms / 1.749x / 41.30 dB / 22.3s |
+| `vitpose_base_simple` | `ok` | 11.689 ms / 2.100x / 50.29 dB / 59.3s | `ok` | 12.215 ms / 2.116x / 50.05 dB / 101.4s |
+
+#### CUDA EP (`RTX 5060`, local) (`ablation_cuda.json`)
+
+| Model | `with_yaml` Status | `with_yaml` Base / Speedup / SQNR / Elapsed | `no_yaml` Status | `no_yaml` Base / Speedup / SQNR / Elapsed |
+|---|---|---|---|---|
+| `deit_small_224` | `ok` | 3.706 ms / 0.971x / 150.00 dB / 35.1s | `ok` | 3.814 ms / 1.107x / 48.23 dB / 77.1s |
+| `convnext_tiny_224` | `ok` | 4.345 ms / 1.011x / 150.00 dB / 43.2s | `ok` | 3.826 ms / 0.983x / 150.00 dB / 86.2s |
+| `swin_tiny_224` | `ok` | 10.657 ms / 0.893x / 150.00 dB / 44.9s | `ok` | 7.380 ms / 1.038x / 150.00 dB / 68.7s |
+| `mobilenetv3_large_100` | `ok` | 5.002 ms / 1.231x / 45.40 dB / 81.7s | `ok` | 4.899 ms / 1.236x / 45.40 dB / 71.4s |
+| `yolos_tiny` | `ok` | 7.084 ms / 1.001x / 150.00 dB / 21.2s | `ok` | 7.197 ms / 1.238x / 54.93 dB / 25.9s |
+| `vitpose_base_simple` | `ok` | 5.924 ms / 0.976x / 150.00 dB / 76.6s | `ok` | 5.783 ms / 0.998x / 150.00 dB / 102.0s |
+
+#### OpenVINO EP (`CPU`, local) (`ablation_openvino.json`)
+
+| Model | `with_yaml` Status | `with_yaml` Base / Speedup / SQNR / Elapsed | `no_yaml` Status | `no_yaml` Base / Speedup / SQNR / Elapsed |
+|---|---|---|---|---|
+| `deit_small_224` | `error` | CPU EP fallback rejected (`disable_cpu_ep_fallback=1`) | `error` | CPU EP fallback rejected (`disable_cpu_ep_fallback=1`) |
+| `convnext_tiny_224` | `ok` | 23.220 ms / 2.293x / 35.71 dB / 116.0s | `ok` | 21.065 ms / 2.047x / 35.71 dB / 116.2s |
+| `swin_tiny_224` | `ok` | 15.450 ms / 1.036x / 150.00 dB / 160.1s | `ok` | 13.793 ms / 0.969x / 150.00 dB / 160.1s |
+| `mobilenetv3_large_100` | `ok` | 3.556 ms / 1.391x / 35.91 dB / 48.9s | `ok` | 2.912 ms / 1.021x / 150.00 dB / 47.3s |
+| `yolos_tiny` | `ok` | 49.428 ms / 1.457x / 35.15 dB / 112.6s | `ok` | 49.788 ms / 1.472x / 35.15 dB / 110.1s |
+| `vitpose_base_simple` | `ok` | 56.721 ms / 1.443x / 36.59 dB / 300.1s | `ok` | 56.068 ms / 1.483x / 35.41 dB / 266.9s |
+
+#### MLAS (`CPU`, local) (`ablation_cpu.json`)
+
+| Model | `with_yaml` Status | `with_yaml` Base / Speedup / SQNR / Elapsed | `no_yaml` Status | `no_yaml` Base / Speedup / SQNR / Elapsed |
+|---|---|---|---|---|
+| `deit_small_224` | `ok` | 318.109 ms / 1.031x / 150.00 dB / 59.2s | `ok` | 369.867 ms / 1.028x / 150.00 dB / 85.2s |
+| `convnext_tiny_224` | `ok` | 263.142 ms / 0.980x / 150.00 dB / 54.3s | `ok` | 270.558 ms / 1.047x / 150.00 dB / 74.0s |
+| `swin_tiny_224` | `ok` | 564.396 ms / 0.995x / 150.00 dB / 129.4s | `ok` | 685.443 ms / 1.045x / 150.00 dB / 177.6s |
+| `mobilenetv3_large_100` | `ok` | 47.072 ms / 0.801x / 150.00 dB / 18.4s | `ok` | 52.854 ms / 0.966x / 150.00 dB / 22.2s |
+| `yolos_tiny` | `ok` | 829.029 ms / 1.097x / 150.00 dB / 123.0s | `ok` | 898.398 ms / 1.111x / 150.00 dB / 154.5s |
+| `vitpose_base_simple` | `ok` | 681.875 ms / 0.936x / 150.00 dB / 151.7s | `ok` | 782.736 ms / 1.079x / 150.00 dB / 274.6s |
+
+#### JAX/XLA (`TPU v5e1`) (`colab_ablation_tpu.json`)
+
+| Model | `with_yaml` Status | `with_yaml` Base / Speedup / SQNR / Elapsed | `no_yaml` Status | `no_yaml` Base / Speedup / SQNR / Elapsed |
+|---|---|---|---|---|
+| `deit_small_224` | `ok` | 0.409 ms / 1.000x / 150.00 dB / 133.8s | `ok` | 0.409 ms / 0.983x / 150.00 dB / 70.6s |
+| `convnext_tiny_224` | `ok` | 0.688 ms / 0.989x / 150.00 dB / 69.3s | `ok` | 0.722 ms / 1.004x / 150.00 dB / 87.8s |
+| `swin_tiny_224` | `error` | NotImplementedError: GatherND is not implemented. | `error` | NotImplementedError: GatherND is not implemented. |
+| `mobilenetv3_large_100` | `error` | NotImplementedError: HardSwish is not implemented. | `error` | NotImplementedError: HardSwish is not implemented. |
+| `yolos_tiny` | `error` | NotImplementedError: Resize is not implemented. | `error` | NotImplementedError: Resize is not implemented. |
+| `vitpose_base_simple` | `error` | TypeError: add got incompatible shapes for broadcasting: (1, 192, 768... | `error` | TypeError: add got incompatible shapes for broadcasting: (1, 192, 768... |
+
+### 9.2 Exact-EP Zero-Emulation Re-Benchmark Summary
+
+Aggregated from **29 shard JSONs** covering **297 unique `(model, backend)` pairs** across **74 exported models** (sorted by run timestamp so re-verified runs override stale rows; zero emulation, `fallback_to_cpu=False`, `session.disable_cpu_ep_fallback="1"`).
+
+| Backend | Total | `ok` | `failed` | `error` | `timeout` |
+|---|---:|---:|---:|---:|---:|
+| `cuda` | 73 | 71 | 1 | 1 | 0 |
+| `trt` | 72 | 42 | 27 | 2 | 1 |
+| `openvino` | 73 | 55 | 18 | 0 | 0 |
+| `cpu` | 74 | 43 | 27 | 0 | 4 |
+| `tpu` | 5 | 1 | 3 | 1 | 0 |
+| **Total** | **297** | **212** | **76** | **4** | **5** |
+
+### 9.3 Live TPU `v5e1` `matmul_precision` Diagnostic (`TPU_MATMUL_DIAG`)
+
+Live measurement on Google TPU `v5e1` proved that the `~25 dB` parity on `mobilenet_v2_1_0_224` and `resnet_50` came from JAX's default BF16 matmul precision (`f669a73` defaults `JaxXlaOracle` TPU FP32 matmul precision to `"high"`):
+
+| Model | Default (BF16) | `high` | `highest` | Cosine (`high`) |
+|---|---:|---:|---:|---:|
+| `mobilenet_v2_1_0_224` | 24.96 dB | **70.04 dB** | **111.44 dB** | 1.000000 |
+| `resnet_50` | 25.72 dB | **69.34 dB** | **111.23 dB** | 1.000000 |
+
+### 9.4 Complete Exact-EP Matrix (All Exported Models)
+
+| Model | `cuda` (`T4`) | `trt` (`T4`) | `openvino` (`CPU`) | `cpu` (`MLAS`) | `tpu` (`v5e1`) |
+|---|---|---|---|---|---|
+| `act_aloha_insertion` | `ok` **1.905x** (51.14 dB) | `ok` **1.005x** (46.81 dB) | `ok` **1.540x** (37.02 dB) | `ok` **1.561x** (35.72 dB) | — |
+| `act_aloha_transfer_cube` | `ok` **1.726x** (62.82 dB) | `ok` **1.010x** (58.04 dB) | `ok` **2.205x** (35.44 dB) | `ok` **1.120x** (150.00 dB) | — |
+| `ast_audioset` | `ok` **2.466x** (53.79 dB) | `ok` **1.015x** (44.77 dB) | `failed` 0.978x (114.76 dB) | `timeout` (600.0s) | — |
+| `bevformer_tiny` | `ok` **1.327x** (69.04 dB) | `failed` 0.994x (-inf) | `ok` **1.002x** (122.45 dB) | `ok` **1.095x** (150.00 dB) | — |
+| `chronos_t5_tiny_encoder` | `ok` **1.201x** (60.79 dB) | `ok` **1.016x** (55.45 dB) | `ok` **6.756x** (35.94 dB) | `ok` **1.004x** (150.00 dB) | — |
+| `clap_htsat_audio` | `ok` **1.558x** (41.08 dB) | `failed` 1.000x (33.27 dB) | `ok` **1.639x** (36.39 dB) | `ok` **1.351x** (150.00 dB) | — |
+| `clip_vit_base_patch16` | `ok` **3.548x** (47.06 dB) | `failed` 1.013x (32.41 dB) | `ok` **2.586x** (35.42 dB) | `ok` **1.065x** (150.00 dB) | — |
+| `coatnet_nano` | `ok` **1.455x** (48.47 dB) | `ok` **1.001x** (44.39 dB) | `ok` **2.922x** (35.92 dB) | `ok` **1.064x** (35.72 dB) | — |
+| `convnext_small_384` | `ok` **2.390x** (39.94 dB) | `ok` **1.004x** (39.11 dB) | `ok` **1.018x** (90.67 dB) | `failed` 0.687x (150.00 dB) | — |
+| `convnext_tiny_224` | `ok` **1.683x** (49.78 dB) | `failed` 1.000x (48.55 dB) | `ok` **1.320x** (35.47 dB) | `ok` **1.326x** (37.05 dB) | — |
+| `convnext_tiny_timm` | `ok` **1.603x** (51.73 dB) | `ok` **1.001x** (39.64 dB) | `ok` **1.201x** (40.94 dB) | `failed` 0.885x (41.47 dB) | — |
+| `convnextv2_pico` | `ok` **1.086x** (36.40 dB) | `ok` **1.001x** (36.50 dB) | `ok` **1.158x** (35.34 dB) | `failed` 0.949x (150.00 dB) | — |
+| `cvt_13` | `ok` **1.305x** (55.05 dB) | `failed` 0.994x (48.11 dB) | `ok` **3.154x** (35.03 dB) | `ok` **1.153x** (150.00 dB) | — |
+| `deit_small_patch16_224` | `ok` **1.885x** (49.07 dB) | `failed` 0.999x (41.89 dB) | `failed` 0.942x (107.16 dB) | `failed` 0.904x (150.00 dB) | — |
+| `deit_tiny_patch16_224` | `ok` **1.585x** (50.34 dB) | `ok` **1.015x** (44.88 dB) | `ok` **1.069x** (112.30 dB) | `failed` 0.852x (150.00 dB) | `ok` **1.020x** (39.47 dB) |
+| `densenet121` | `ok` **1.259x** (55.38 dB) | `ok` **1.666x** (45.69 dB) | `ok` **1.618x** (36.63 dB) | `ok` **1.045x** (150.00 dB) | — |
+| `depth_anything_v2_metric_indoor_small` | `ok` **1.965x** (59.39 dB) | `ok` **1.002x** (55.43 dB) | `failed` 0.983x (120.80 dB) | `failed` 0.983x (150.00 dB) | — |
+| `depth_anything_v2_metric_outdoor_small` | `ok` **1.950x** (61.56 dB) | `failed` 0.993x (55.05 dB) | `failed` 0.976x (123.82 dB) | `ok` **1.169x** (35.52 dB) | — |
+| `depth_anything_v2_small` | `ok` **2.004x** (68.40 dB) | `ok` **1.024x** (59.25 dB) | `ok` **1.003x** (128.81 dB) | `failed` 0.986x (150.00 dB) | — |
+| `detr_resnet_50` | `ok` **1.351x** (51.21 dB) | `ok` **1.006x** (49.79 dB) | `ok` **1.436x** (35.08 dB) | `failed` 0.967x (150.00 dB) | — |
+| `diffusion_planner_encoder` | `error`: CPU EP fallback rejected (`disable_cpu_ep_fallback=1`) | `failed` 0.958x (55.97 dB) | `failed` 0.900x (121.68 dB) | `failed` 0.923x (150.00 dB) | — |
+| `diffusion_pusht_unet` | `ok` **4.163x** (70.19 dB) | `error`: OOM SIGKILL (`exit -9`) | `ok` **1.112x** (49.01 dB) | `failed` 0.952x (150.00 dB) | — |
+| `dinov2_base` | `ok` **3.489x** (42.24 dB) | `failed` 0.995x (37.62 dB) | `ok` **1.001x** (108.72 dB) | `failed` 0.899x (150.00 dB) | `error`: NotImplementedError: Resize is not implemented. |
+| `dinov2_small` | `ok` **2.048x** (48.08 dB) | `ok` **1.006x** (42.24 dB) | `ok` **2.663x** (35.33 dB) | `ok` **1.179x** (150.00 dB) | — |
+| `dpt_hybrid_midas` | `ok` **2.347x** (62.95 dB) | `timeout` (1200.9s) | `ok` **3.492x** (35.51 dB) | `ok` **1.253x** (38.47 dB) | — |
+| `edgenext_small` | `ok` **1.312x** (53.16 dB) | `failed` 0.992x (52.63 dB) | `ok` **1.856x** (36.42 dB) | `failed` 0.919x (150.00 dB) | — |
+| `efficientnet_b3` | `ok` **1.081x** (57.45 dB) | `ok` **1.002x** (53.41 dB) | `ok` **1.556x** (35.23 dB) | `failed` 0.878x (150.00 dB) | — |
+| `eva02_base_patch14_448` | `ok` **2.672x** (51.46 dB) | `ok` **1.000x** (46.17 dB) | `ok` **1.009x** (109.36 dB) | `ok` **1.034x** (150.00 dB) | — |
+| `eva02_tiny_patch14_336` | `ok` **1.548x** (50.14 dB) | `ok` **1.008x** (43.42 dB) | `ok` **10.257x** (35.96 dB) | `ok` **1.146x** (150.00 dB) | — |
+| `fastvit_t8` | `ok` **1.172x** (48.52 dB) | `failed` 1.004x (33.70 dB) | `ok` **1.800x** (36.58 dB) | `failed` 0.870x (150.00 dB) | — |
+| `ghostnet_100` | `ok` **1.075x** (45.88 dB) | `ok` **1.016x** (46.81 dB) | `ok` **1.958x** (35.17 dB) | `ok` **1.037x** (150.00 dB) | — |
+| `hubert_base_ls960` | `ok` **2.573x** (41.14 dB) | `failed` 0.996x (35.71 dB) | `ok` **1.010x** (95.16 dB) | `ok` **1.121x** (150.00 dB) | — |
+| `mask2former_swin_tiny` | `ok` **1.242x** (50.91 dB) | `ok` **1.180x** (39.95 dB) | `failed` 0.987x (117.23 dB) | `failed` 0.971x (150.00 dB) | — |
+| `mit_b2` | `ok` **1.934x** (47.89 dB) | `ok` **1.095x** (41.70 dB) | `ok` **1.048x** (110.79 dB) | `failed` 0.909x (150.00 dB) | — |
+| `mobilenet_v2_1_0_224` | `ok` **1.176x** (36.17 dB) | `ok` **1.040x** (37.16 dB) | `ok` **1.106x** (107.74 dB) | `ok` **1.034x** (150.00 dB) | `failed` 1.017x (24.96 dB) |
+| `mobilenetv3_large_100` | `ok` **1.051x** (53.27 dB) | `ok` **1.003x** (50.02 dB) | `ok` **1.606x** (38.90 dB) | `ok` **1.198x** (150.00 dB) | `failed` 0.983x (38.07 dB) |
+| `mobilenetv4_conv_medium` | `ok` **1.332x** (67.86 dB) | `failed` 0.985x (52.37 dB) | `ok` **2.845x** (36.13 dB) | `ok` **1.068x** (57.26 dB) | — |
+| `mobilenetv4_hybrid_medium` | `ok` **1.093x** (61.10 dB) | `ok` **1.003x** (55.97 dB) | `failed` 0.928x (38.57 dB) | `failed` 0.821x (150.00 dB) | — |
+| `mobilevit_small` | `ok` **1.460x** (45.10 dB) | `ok` **1.005x** (45.18 dB) | `ok` **1.517x** (42.80 dB) | `ok` **1.071x** (150.00 dB) | — |
+| `moonshine_tiny_encoder` | `ok` **1.302x** (56.07 dB) | `ok` **1.012x** (48.68 dB) | `ok` **1.894x** (35.93 dB) | `ok` **1.261x** (150.00 dB) | — |
+| `openpilot_supercombo` | `ok` **1.060x** (59.32 dB) | `error`: CPU EP fallback rejected (`disable_cpu_ep_fallback=1`) | `ok` **1.024x** (68.75 dB) | `ok` **1.106x** (150.00 dB) | — |
+| `owlvit_base_patch16` | `ok` **2.403x** (52.72 dB) | `failed` 0.987x (39.52 dB) | `failed` 0.981x (110.54 dB) | `ok` **1.045x** (150.00 dB) | — |
+| `poolformerv2_s12` | `ok` **1.049x** (55.79 dB) | `ok` **1.006x** (50.81 dB) | `failed` 0.961x (47.07 dB) | `ok` **1.034x** (150.00 dB) | — |
+| `qwen2_5_0_5b_instruct` | — | — | `ok` **1.036x** (110.01 dB) | `timeout` (600.0s) | — |
+| `regnety_032` | `ok` **1.411x** (57.29 dB) | `ok` **1.033x** (48.10 dB) | `ok` **1.102x** (35.34 dB) | `ok` **1.068x** (150.00 dB) | — |
+| `repvit_m1` | `ok` **1.219x** (42.32 dB) | `failed` 0.997x (42.12 dB) | `ok` **1.529x** (43.38 dB) | `ok` **1.054x** (150.00 dB) | — |
+| `repvit_m2_3` | `ok` **1.162x** (37.16 dB) | `failed` 0.998x (38.79 dB) | `ok` **1.461x** (35.16 dB) | `ok` **1.211x** (150.00 dB) | — |
+| `resnet_50` | `ok` **1.745x** (36.94 dB) | `failed` 0.996x (34.53 dB) | `failed` 0.994x (111.98 dB) | `ok` **1.060x** (150.00 dB) | `failed` 1.029x (25.72 dB) |
+| `rtdetr_v2_r18vd` | `ok` **1.013x** (125.11 dB) | `failed` 1.009x (24.35 dB) | — | `ok` **1.095x** (150.00 dB) | — |
+| `sam2_1_hiera_small` | `ok` **1.925x** (48.24 dB) | `ok` **1.009x** (41.10 dB) | `failed` 0.946x (107.54 dB) | `timeout` (600.0s) | — |
+| `sam2_1_hiera_tiny` | `ok` **2.096x** (46.84 dB) | `ok` **1.016x** (41.30 dB) | `failed` 0.977x (103.06 dB) | `timeout` (600.0s) | — |
+| `segformer_b0` | `ok` **1.642x** (64.93 dB) | `failed` 0.996x (59.56 dB) | `ok` **1.419x** (35.14 dB) | `ok` **1.164x** (38.58 dB) | — |
+| `segformer_b2` | `ok` **2.375x** (66.24 dB) | `ok` **1.007x** (56.27 dB) | `ok` **1.506x** (36.36 dB) | `ok` **1.147x** (40.13 dB) | — |
+| `siglip2_base_patch16_224` | `ok` **3.250x** (43.61 dB) | `failed` 0.998x (37.49 dB) | `failed` 0.975x (103.39 dB) | `ok` **1.113x** (150.00 dB) | — |
+| `smollm2_135m_instruct` | `failed` 0.997x (122.78 dB) | — | `ok` **1.631x** (35.01 dB) | `ok` **1.001x** (150.00 dB) | — |
+| `smolvla_base_vision` | `ok` **2.821x** (44.93 dB) | `ok` **1.032x** (42.49 dB) | `ok` **1.011x** (108.48 dB) | `ok` **1.221x** (150.00 dB) | — |
+| `smolvlm2_500m_video_vision` | `ok` **2.866x** (44.88 dB) | `ok` **1.002x** (41.43 dB) | `ok` **1.000x** (108.73 dB) | `failed` 0.955x (150.00 dB) | — |
+| `smolvlm_256m_vision` | `ok` **2.822x** (39.87 dB) | `failed` 0.997x (38.88 dB) | `failed` 0.943x (103.87 dB) | `ok` **1.242x** (150.00 dB) | — |
+| `sparsedrive_backbone` | `ok` **2.158x** (57.72 dB) | `ok` **1.003x** (47.85 dB) | `failed` 0.976x (118.95 dB) | `failed` 0.893x (150.00 dB) | — |
+| `superpoint_dense` | `ok` **1.989x** (48.22 dB) | `failed` 0.963x (40.25 dB) | `failed` 0.952x (112.44 dB) | `ok` **1.023x** (150.00 dB) | — |
+| `swin_tiny_224` | `ok` **1.728x** (53.80 dB) | `ok` **1.005x** (48.12 dB) | `ok` **1.123x** (36.97 dB) | `failed` 0.839x (150.00 dB) | — |
+| `swinv2_tiny_256` | `ok` **1.406x** (50.88 dB) | `ok` **1.002x** (47.30 dB) | `ok` **1.783x** (38.16 dB) | `failed` 0.962x (150.00 dB) | — |
+| `tiny_vit_5m_224` | `ok` **1.284x** (45.68 dB) | `ok` **1.004x** (40.15 dB) | `ok` **1.489x** (36.93 dB) | `failed` 0.973x (150.00 dB) | — |
+| `uniad_stage6` | `ok` **1.444x** (62.48 dB) | `failed` 0.999x (46.17 dB) | `ok` **1.013x** (60.88 dB) | `ok` **1.547x** (40.33 dB) | — |
+| `upernet_convnext_tiny` | `ok` **1.964x** (62.68 dB) | `ok` **1.018x** (54.74 dB) | `ok` **2.418x** (35.77 dB) | `ok` **1.062x** (36.55 dB) | — |
+| `vit_base_patch16_224` | `ok` **3.571x** (54.00 dB) | `failed` 0.998x (46.46 dB) | `ok` **1.050x** (112.79 dB) | `failed` 0.895x (150.00 dB) | — |
+| `vitpose_base_simple` | `ok` **3.867x** (47.20 dB) | `ok` **1.012x** (40.22 dB) | `failed` 0.982x (112.69 dB) | `failed` 0.889x (150.00 dB) | — |
+| `vitpose_plus_small` | `ok` **1.975x** (54.07 dB) | `failed` 1.000x (49.93 dB) | `ok` **1.324x** (35.04 dB) | `failed` 0.976x (150.00 dB) | — |
+| `wav2vec2_base_960h` | `ok` **2.789x** (47.63 dB) | `failed` 1.002x (34.35 dB) | `ok` **1.456x** (35.92 dB) | `ok` **1.027x** (150.00 dB) | — |
+| `wayformer_perceiver_b16` | `ok` **1.772x** (65.82 dB) | `ok` **1.004x** (57.40 dB) | `ok` **1.800x** (35.43 dB) | `ok` **1.538x** (39.19 dB) | — |
+| `wayformer_perceiver_b64` | `ok` **1.791x** (66.10 dB) | `failed` 1.000x (57.49 dB) | `ok` **1.786x** (37.64 dB) | `ok` **1.075x** (150.00 dB) | — |
+| `whisper_small_encoder` | `ok` **3.008x** (51.39 dB) | `ok` **1.113x** (43.82 dB) | `ok` **1.008x** (109.72 dB) | `failed` 0.974x (150.00 dB) | — |
+| `whisper_tiny_encoder` | `ok` **2.587x** (56.93 dB) | `ok` **1.003x** (47.61 dB) | `ok` **1.013x** (114.87 dB) | `ok` **1.061x** (150.00 dB) | — |
+| `yolos_tiny` | `ok` **1.858x** (48.83 dB) | `ok` **1.005x** (45.28 dB) | `failed` 0.969x (106.87 dB) | `failed` 0.955x (150.00 dB) | — |
+
+*(Rows marked `failed` indicate either `< 1.000x` latency ratio or SQNR below the manifest floor, e.g. `35.0 dB` on `clap_htsat_audio`, `clip_vit_base_patch16`, `fastvit_t8`, `rtdetr_v2_r18vd`, and `wav2vec2_base_960h@trt`, and `24.96`/`25.72 dB` on pre-`f669a73` `mobilenet_v2_1_0_224`/`resnet_50@tpu`. `tpu` rows reflect pre-`f669a73` live runs; `TPU_MATMUL_DIAG` above documents the live fix verification.)*
+
+### 9.5 Unexported Manifest Models (6 of 80)
+
+| Model | Repo | Status | Exact Blocker |
+|---|---|---|---|
+| `deformable_detr` | `SenseTime/deformable-detr` | `export_error` | `IndexError: Dimension out of range (expected to be in range of [-2, 1], but got 2)` inside `torch.jit._trace` legacy TorchScript fallback |
+| `hivt_mlp_decoder_n512` | `ZikangZhou/HiVT` | `adapter_missing` | External upstream AV repository checkout adapter not yet wired |
+| `hivt_temporal_encoder` | `ZikangZhou/HiVT` | `adapter_missing` | External upstream AV repository checkout adapter not yet wired |
+| `hivt_mlp_decoder_n128` | `ZikangZhou/HiVT` | `adapter_missing` | External upstream AV repository checkout adapter not yet wired |
+| `qcnet_mlp_layer_n4096` | `ZikangZhou/QCNet` | `adapter_missing` | External upstream AV repository checkout adapter not yet wired |
+| `qcnet_mlp_layer_n2048` | `ZikangZhou/QCNet` | `adapter_missing` | External upstream AV repository checkout adapter not yet wired |
+
+---
+
+## 10. Release-Verified Model Matrix (Auto-Rendered)
 
 Rendered deterministically by `scripts/release_registry_gate.py --mode render-docs` from `benchmarks/release_registry_proof.json`:
 
@@ -401,7 +592,7 @@ Rendered deterministically by `scripts/release_registry_gate.py --mode render-do
 
 ---
 
-## 10. How to Add a Model
+## 11. How to Add a Model
 
 Every PR adding or updating a row in this registry must record **real hardware measurements**:
 
