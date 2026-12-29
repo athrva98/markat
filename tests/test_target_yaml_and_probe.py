@@ -833,5 +833,19 @@ def test_screener_and_stage2_discard_failing_non_baseline_but_fail_on_baseline()
     with pytest.raises(RuntimeError, match="baseline crashed"):
         screen_choice_groups(pm, _BaseFailOracle(), {"g0": {"x": feed["inp"]}}, initial_iters=2, max_iters=2)
 
+    unscreened = screen_choice_groups(
+        pm,
+        _BaseFailOracle(),
+        {"g0": {"x": feed["inp"]}},
+        initial_iters=2,
+        max_iters=2,
+        allow_unscreened_groups=True,
+    )
+    assert unscreened.winner_choices["g0"] == 0
+    assert unscreened.candidate_stats["g0"] == {}
+    assert unscreened.rounds_run["g0"] == 0
+    assert unscreened.rankings["g0"] == [0, 1, 2]
+    assert unscreened.relative_latency_shares["g0"] == 1.0
+
     with pytest.raises(RuntimeError, match="baseline crashed"):
         resolve_whole_graph(pm, s1, _BaseFailOracle(), feed, max_evaluations=6, check_output_finite=False)

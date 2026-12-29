@@ -582,6 +582,7 @@ def resolve_ponnx(
                         base_dir=workspace.work_dir,
                         external_weight_store=weight_store,
                         disk_workspace=workspace,
+                        allow_unscreened_groups=True,
                     )
 
                 stage2_result = resolve_whole_graph(
@@ -664,6 +665,7 @@ def resolve_ponnx(
                     candidates_by_group=candidates_by_group,
                     candidate_indices_by_group=allowed_candidates_by_group,
                     warm_start_priors=priors,
+                    allow_unscreened_groups=True,
                 )
 
             stage2_result = resolve_whole_graph(

@@ -636,6 +636,7 @@ def screen_choice_groups(
     base_dir: Path | str | None = None,
     external_weight_store: ExternalWeightStore | None = None,
     disk_workspace: DiskBackedWorkspace | None = None,
+    allow_unscreened_groups: bool = False,
 ) -> Stage1ScreeningResult:
     """Screen each choice group in *ponnx_model* via Successive Halving.
 
@@ -770,6 +771,7 @@ def screen_choice_groups(
 
             iters = initial_iters
             num_rounds = 0
+            group_unscreened = False
             while active:
                 num_rounds += 1
                 eval_order = list(active)
@@ -786,12 +788,18 @@ def screen_choice_groups(
                             timed_iters=iters,
                         )
                     except Exception as exc:
+                        if cand_idx == 0 and allow_unscreened_groups and _is_ep_execution_error(exc):
+                            group_unscreened = True
+                            break
                         if cand_idx == 0 or not _is_ep_execution_error(exc):
                             raise
                         failed_in_round.append(cand_idx)
                         stopped_at[cand_idx] = 0
                         continue
                     round_reached[cand_idx] = num_rounds
+
+                if group_unscreened:
+                    break
 
                 if failed_in_round:
                     failed_set = set(failed_in_round)
@@ -836,29 +844,36 @@ def screen_choice_groups(
                     active = survivors
                 iters = min(max_iters, iters * halving_factor)
 
-            full_ranking = sorted(
-                evaluated_pool,
-                key=lambda idx: (
-                    -round_reached[idx],
-                    stats_map[idx].mean_ms,
-                    stats_map[idx].p50_ms,
-                    idx,
-                ),
-            )
-            rankings[group_id] = full_ranking
-            winner_choices[group_id] = full_ranking[0]
-            candidate_stats[group_id] = stats_map
-            early_stopped[group_id] = stopped_at
-            rounds_run[group_id] = num_rounds
+            if group_unscreened:
+                rankings[group_id] = list(evaluated_pool)
+                winner_choices[group_id] = 0
+                candidate_stats[group_id] = {}
+                early_stopped[group_id] = stopped_at
+                rounds_run[group_id] = 0
+            else:
+                full_ranking = sorted(
+                    evaluated_pool,
+                    key=lambda idx: (
+                        -round_reached[idx],
+                        stats_map[idx].mean_ms,
+                        stats_map[idx].p50_ms,
+                        idx,
+                    ),
+                )
+                rankings[group_id] = full_ranking
+                winner_choices[group_id] = full_ranking[0]
+                candidate_stats[group_id] = stats_map
+                early_stopped[group_id] = stopped_at
+                rounds_run[group_id] = num_rounds
         finally:
             if disk_workspace is not None:
                 for p in temp_paths:
                     disk_workspace.remove_file(p)
 
-    winner_means = {
-        group_id: candidate_stats[group_id][winner_choices[group_id]].mean_ms
-        for group_id in group_ids
-    }
+    winner_means: dict[str, float] = {}
+    for group_id in group_ids:
+        win_stats = candidate_stats[group_id].get(winner_choices[group_id])
+        winner_means[group_id] = win_stats.mean_ms if win_stats is not None else 0.0
     total_mean = sum(winner_means.values())
     if total_mean > 0.0:
         relative_latency_shares = {

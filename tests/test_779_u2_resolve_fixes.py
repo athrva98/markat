@@ -2529,4 +2529,24 @@ def test_u2r4_post_pass_qdq_scale_fail_closed_session_cfg_and_complex_latency() 
     assert _is_valid_positive_latency(np.float32(1.5)) is True
 
 
+def test_jaxort_hardswish_lowering_matches_torch_parity() -> None:
+    import onnxruntime as ort
+    from markat.benchmark.oracle import _lower_unsupported_ops_for_jaxort
+
+    x_np = np.linspace(-6.0, 6.0, 17, dtype=np.float32).reshape(1, 17)
+    g = helper.make_graph(
+        [helper.make_node("HardSwish", ["x"], ["y"], name="hs0")],
+        "hs_graph",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 17])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 17])],
+    )
+    m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
+    lowered = _lower_unsupported_ops_for_jaxort(m)
+    assert all(n.op_type != "HardSwish" for n in lowered.graph.node)
+    sess = ort.InferenceSession(lowered.SerializeToString(), providers=["CPUExecutionProvider"])
+    got = sess.run(None, {"x": x_np})[0]
+    ref = torch.nn.functional.hardswish(torch.from_numpy(x_np)).numpy()
+    assert np.allclose(got, ref, atol=1e-6, rtol=1e-6)
+
+
 
