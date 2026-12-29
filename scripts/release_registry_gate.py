@@ -1269,9 +1269,42 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
 
     if loader == "hf_seg":
         import torch.nn as nn
+
+        if "mask2former" in repo.lower():
+            from transformers import AutoModelForUniversalSegmentation  # type: ignore[import-not-found]
+
+            inner = AutoModelForUniversalSegmentation.from_pretrained(repo).eval()
+
+            class _UnivSegWrap(nn.Module):
+                def __init__(self, m: Any) -> None:
+                    super().__init__()
+                    self.m = m
+
+                def forward(self, x: Any) -> Any:
+                    out = self.m(pixel_values=x)
+                    return out.class_queries_logits, out.masks_queries_logits
+
+            return _UnivSegWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
+
         from transformers import AutoModelForSemanticSegmentation  # type: ignore[import-not-found]
 
-        inner = AutoModelForSemanticSegmentation.from_pretrained(repo).eval()
+        try:
+            inner = AutoModelForSemanticSegmentation.from_pretrained(repo).eval()
+        except ValueError:
+            from transformers import AutoModelForUniversalSegmentation  # type: ignore[import-not-found]
+
+            inner = AutoModelForUniversalSegmentation.from_pretrained(repo).eval()
+
+            class _UnivSegFallbackWrap(nn.Module):
+                def __init__(self, m: Any) -> None:
+                    super().__init__()
+                    self.m = m
+
+                def forward(self, x: Any) -> Any:
+                    out = self.m(pixel_values=x)
+                    return out.class_queries_logits, out.masks_queries_logits
+
+            return _UnivSegFallbackWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
         class _SegWrap(nn.Module):
             def __init__(self, m: Any) -> None:
@@ -1350,7 +1383,7 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
         from transformers import AutoModel  # type: ignore[import-not-found]
 
         full = AutoModel.from_pretrained(repo).eval()
-        inner = getattr(full, "vision_model", full).eval()
+        inner = getattr(full, "vision_model", full).eval().float()
 
         class _VlmVisWrap(nn.Module):
             def __init__(self, m: Any) -> None:
@@ -1384,10 +1417,42 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
     if loader == "hf_audio":
         import torch.nn as nn
 
-        if "whisper" in repo.lower():
+        repo_l = repo.lower()
+        if "whisper" in repo_l:
             from transformers import WhisperModel  # type: ignore[import-not-found]
 
             inner = WhisperModel.from_pretrained(repo).encoder.eval()
+        elif "wav2vec2" in repo_l or "hubert" in repo_l:
+            from transformers import AutoModel  # type: ignore[import-not-found]
+
+            inner = AutoModel.from_pretrained(repo).eval()
+
+            class _WaveformAudioWrap(nn.Module):
+                def __init__(self, m: Any) -> None:
+                    super().__init__()
+                    self.m = m
+
+                def forward(self, x: Any) -> Any:
+                    out = self.m(input_values=x)
+                    return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+            return _WaveformAudioWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
+        elif "clap" in repo_l:
+            from transformers import AutoModel  # type: ignore[import-not-found]
+
+            full = AutoModel.from_pretrained(repo).eval()
+            inner = getattr(full, "audio_model", full).eval()
+
+            class _ClapAudioWrap(nn.Module):
+                def __init__(self, m: Any) -> None:
+                    super().__init__()
+                    self.m = m
+
+                def forward(self, x: Any) -> Any:
+                    out = self.m(input_features=x)
+                    return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+            return _ClapAudioWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
         else:
             from transformers import AutoModel  # type: ignore[import-not-found]
 
@@ -1409,7 +1474,7 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
         import torch.nn as nn
         from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
 
-        inner = AutoModelForCausalLM.from_pretrained(repo).eval()
+        inner = AutoModelForCausalLM.from_pretrained(repo).eval().float()
 
         class _SlmWrap(nn.Module):
             def __init__(self, m: Any) -> None:
@@ -1593,7 +1658,12 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
             pol = DiffusionPolicy.from_pretrained(repo).eval()
             horizon = pol.config.horizon
             act_dim = pol.config.action_feature.shape[0]
-            cond_dim = int(shape[-1])
+            try:
+                in_feats = int(pol.diffusion.unet.down_modules[0][0].cond_encoder[1].in_features)
+                step_dim = int(pol.config.diffusion_step_embed_dim)
+                cond_dim = in_feats - step_dim
+            except (AttributeError, IndexError, TypeError, ValueError):
+                cond_dim = int(shape[-1])
 
             class _DiffWrap(nn.Module):
                 def __init__(self, inner: Any) -> None:

@@ -707,7 +707,7 @@ models:
     repo: laion/clap-htsat-unfused
     domain: audio_speech
     loader: hf_audio
-    input_shape: [1, 4, 1001, 64]
+    input_shape: [1, 1, 1001, 64]
     min_sqnr_db: 35.0
     min_cosine: 0.999
     required_backends: [cuda, trt, openvino, cpu]

@@ -707,3 +707,135 @@ def test_av_wayformer_raises_on_missing_checkpoint_keys(
                 "input_shape": [1, 4, 256],
             }
         )
+
+
+def test_hf_audio_seg_vlm_slm_loader_fixes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    import torch
+    import torch.nn as nn
+
+    calls: list[str] = []
+
+    class _FakeAudio(nn.Module):
+        def forward(self, **kwargs: Any) -> Any:
+            if "input_values" in kwargs:
+                calls.append("input_values")
+                return types.SimpleNamespace(last_hidden_state=kwargs["input_values"])
+            if "input_features" in kwargs:
+                calls.append("input_features")
+                return types.SimpleNamespace(last_hidden_state=kwargs["input_features"])
+            raise AssertionError(f"unexpected kwargs: {kwargs.keys()}")
+
+    class _FakeClap(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.audio_model = _FakeAudio()
+
+    class _FakeUnivSeg(nn.Module):
+        def forward(self, pixel_values: Any) -> Any:
+            return types.SimpleNamespace(
+                class_queries_logits=pixel_values + 1.0,
+                masks_queries_logits=pixel_values + 2.0,
+            )
+
+    class _FakeBf16Vis(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.p = nn.Parameter(torch.ones(2, 2, dtype=torch.bfloat16))
+
+        def forward(self, pixel_values: Any) -> Any:
+            return types.SimpleNamespace(last_hidden_state=pixel_values @ self.p)
+
+    class _FakeBf16Vlm(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision_model = _FakeBf16Vis()
+
+    class _FakeBf16Slm(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(1000, 4).to(torch.bfloat16)
+
+        def forward(self, input_ids: Any, use_cache: bool = False) -> Any:
+            return types.SimpleNamespace(logits=self.emb(input_ids))
+
+    def _auto_model_from_pretrained(repo: str) -> Any:
+        if "clap" in repo.lower():
+            return _FakeClap()
+        if "smolvlm" in repo.lower():
+            return _FakeBf16Vlm()
+        return _FakeAudio()
+
+    fake_tf = types.SimpleNamespace(
+        AutoModel=types.SimpleNamespace(from_pretrained=_auto_model_from_pretrained),
+        AutoModelForUniversalSegmentation=types.SimpleNamespace(
+            from_pretrained=lambda _r: _FakeUnivSeg()
+        ),
+        AutoModelForSemanticSegmentation=types.SimpleNamespace(
+            from_pretrained=lambda _r: (_ for _ in ()).throw(ValueError("unsupported"))
+        ),
+        AutoModelForCausalLM=types.SimpleNamespace(
+            from_pretrained=lambda _r: _FakeBf16Slm()
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    # 1. wav2vec2 & hubert call input_values on full model.
+    for key, repo in [
+        ("wav2vec2_base_960h", "facebook/wav2vec2-base-960h"),
+        ("hubert_base_ls960", "facebook/hubert-base-ls960"),
+    ]:
+        w, ins = gate._load_real_model_and_inputs(
+            {"key": key, "repo": repo, "loader": "hf_audio", "input_shape": [1, 8]}
+        )
+        out = w(*ins)
+        assert out.shape == (1, 8)
+    assert calls == ["input_values", "input_values"]
+
+    # 2. clap uses audio_model and calls input_features.
+    w_clap, ins_clap = gate._load_real_model_and_inputs(
+        {
+            "key": "clap_htsat_audio",
+            "repo": "laion/clap-htsat-unfused",
+            "loader": "hf_audio",
+            "input_shape": [1, 1, 8, 8],
+        }
+    )
+    assert w_clap(*ins_clap).shape == (1, 1, 8, 8)
+    assert calls[-1] == "input_features"
+
+    # 3. mask2former uses AutoModelForUniversalSegmentation and returns (class, mask) tuple.
+    w_m2f, ins_m2f = gate._load_real_model_and_inputs(
+        {
+            "key": "mask2former_swin_tiny",
+            "repo": "facebook/mask2former-swin-tiny-coco-panoptic",
+            "loader": "hf_seg",
+            "input_shape": [1, 3, 4, 4],
+        }
+    )
+    cls_logits, mask_logits = w_m2f(*ins_m2f)
+    assert torch.equal(cls_logits, ins_m2f[0] + 1.0)
+    assert torch.equal(mask_logits, ins_m2f[0] + 2.0)
+
+    # 4. hf_vlm_vision and hf_slm cast bfloat16 weights to float32.
+    w_vlm, ins_vlm = gate._load_real_model_and_inputs(
+        {
+            "key": "smolvlm_256m_vision",
+            "repo": "HuggingFaceTB/SmolVLM-256M-Instruct",
+            "loader": "hf_vlm_vision",
+            "input_shape": [1, 2],
+        }
+    )
+    assert next(w_vlm.parameters()).dtype == torch.float32
+    assert w_vlm(*ins_vlm).dtype == torch.float32
+
+    w_slm, ins_slm = gate._load_real_model_and_inputs(
+        {
+            "key": "smollm2_135m_instruct",
+            "repo": "HuggingFaceTB/SmolLM2-135M-Instruct",
+            "loader": "hf_slm",
+            "input_shape": [1, 4],
+        }
+    )
+    assert next(w_slm.parameters()).dtype == torch.float32
+    assert w_slm(*ins_slm).dtype == torch.float32
