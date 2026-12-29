@@ -272,6 +272,36 @@ def _candidate_precision_tag(model: ModelProto, meta: Mapping[str, Any] | None =
     return "fp32"
 
 
+_TRT_PURE_INT_DTYPES: frozenset[int] = frozenset({6, 7, 9})  # INT32, INT64, BOOL
+_TRT_HEAVY_COMPUTE_OPS: frozenset[str] = frozenset(
+    {
+        "MatMul",
+        "Gemm",
+        "Conv",
+        "ConvTranspose",
+        "MatMulInteger",
+        "ConvInteger",
+        "QLinearMatMul",
+        "QLinearConv",
+    }
+)
+
+
+def _is_pure_integer_shape_model(model: ModelProto) -> bool:
+    """Return ``True`` for shape/control subgraphs with only INT32/INT64/BOOL IO."""
+    graph = model.graph
+    init_names = {init.name for init in graph.initializer if init.name}
+    act_inputs = [vi for vi in graph.input if vi.name not in init_names]
+    outputs = list(graph.output)
+    if not act_inputs or not outputs:
+        return False
+    for vi in (*act_inputs, *outputs):
+        elem_type = int(vi.type.tensor_type.elem_type)
+        if elem_type not in _TRT_PURE_INT_DTYPES:
+            return False
+    return not any(n.op_type in _TRT_HEAVY_COMPUTE_OPS for n in graph.node)
+
+
 def prune_trt_candidates(
     candidates_by_group: Mapping[str, Sequence[ModelProto]],
     *,
@@ -310,6 +340,11 @@ def prune_trt_candidates(
         if num_cands == 0:
             allowed_indices[group_id] = []
             scores_by_group[group_id] = {}
+            continue
+
+        if num_cands > 1 and _is_pure_integer_shape_model(cand_models[0]):
+            scores_by_group[group_id] = {idx: score_trt_candidate(cm) for idx, cm in enumerate(cand_models)}
+            allowed_indices[group_id] = [0]
             continue
 
         group_priors = prior_lats_all.get(group_id, {})

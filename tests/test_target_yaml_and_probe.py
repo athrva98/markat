@@ -849,3 +849,110 @@ def test_screener_and_stage2_discard_failing_non_baseline_but_fail_on_baseline()
 
     with pytest.raises(RuntimeError, match="baseline crashed"):
         resolve_whole_graph(pm, s1, _BaseFailOracle(), feed, max_evaluations=6, check_output_finite=False)
+
+
+def test_symmetric_qdq_profile_filters_uint8_qdq_candidates() -> None:
+    """Symmetric QDQ profiles (e.g. TensorRT GPU) reject UINT8 QDQ while keeping INT8."""
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    from markat.ponnx.schema import PONNX_DOMAIN, PONNX_OPSET_VERSION, make_choice_site_node
+    from markat.resolve.legality import filter_candidates_for_backend
+
+    def _qdq_graph(np_zp_dtype: Any, name: str) -> onnx.GraphProto:
+        scale = numpy_helper.from_array(np.array(0.1, dtype=np.float32), name=f"{name}_s")
+        zp = numpy_helper.from_array(np.array(0, dtype=np_zp_dtype), name=f"{name}_zp")
+        return helper.make_graph(
+            [
+                helper.make_node("QuantizeLinear", ["x", f"{name}_s", f"{name}_zp"], [f"{name}_xq"]),
+                helper.make_node("DequantizeLinear", [f"{name}_xq", f"{name}_s", f"{name}_zp"], ["y"]),
+            ],
+            name,
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            initializer=[scale, zp],
+        )
+
+    def _wrap_model(graph: onnx.GraphProto) -> onnx.ModelProto:
+        return helper.make_model(graph, ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
+
+    c0_g = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "fp32",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    c1_g = _qdq_graph(np.uint8, "u8_qdq")
+    c2_g = _qdq_graph(np.int8, "s8_qdq")
+
+    site = make_choice_site_node(
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[c0_g, c1_g, c2_g],
+        candidate_meta=[
+            {"precision": "fp32"},
+            {"precision": "int8_static_qdq"},
+            {"precision": "int8_static_qdq"},
+        ],
+        inputs=["inp"],
+        outputs=["out"],
+    )
+    pm = helper.make_model(
+        helper.make_graph(
+            [site],
+            "qdq_sym_test",
+            [helper.make_tensor_value_info("inp", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    cands = {"g0": [_wrap_model(c0_g), _wrap_model(c1_g), _wrap_model(c2_g)]}
+    trt_prof = TargetBackendProfile.for_backend("trt")
+    allowed_trt, rep_trt = filter_candidates_for_backend(
+        pm, cands, "trt", target_profile=trt_prof, probe_ep=False
+    )
+    assert allowed_trt["g0"] == [0, 2]
+    assert "UINT8" in rep_trt["rejected_reasons"]["g0"][1]
+
+    ov_prof = TargetBackendProfile.for_backend("openvino")
+    allowed_ov, _ = filter_candidates_for_backend(
+        pm, cands, "openvino", target_profile=ov_prof, probe_ep=False
+    )
+    assert 1 in allowed_ov["g0"]
+
+
+def test_prune_trt_candidates_pins_pure_integer_shape_sites_to_baseline() -> None:
+    """Pure INT64/INT32/BOOL shape sites are pinned to baseline [0] on TensorRT."""
+    from onnx import TensorProto, helper, numpy_helper
+    from markat.resolve.trt import prune_trt_candidates
+
+    axes = numpy_helper.from_array(np.array([0], dtype=np.int64), name="axes")
+    shape_t = numpy_helper.from_array(np.array([1, 4], dtype=np.int64), name="shape")
+    c0 = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["c_axes"], value=axes),
+                helper.make_node("Unsqueeze", ["x", "c_axes"], ["y"]),
+            ],
+            "int64_unsq",
+            [helper.make_tensor_value_info("x", TensorProto.INT64, [4])],
+            [helper.make_tensor_value_info("y", TensorProto.INT64, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    c1 = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["c_shape"], value=shape_t),
+                helper.make_node("Reshape", ["x", "c_shape"], ["y"]),
+            ],
+            "int64_resh",
+            [helper.make_tensor_value_info("x", TensorProto.INT64, [4])],
+            [helper.make_tensor_value_info("y", TensorProto.INT64, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    allowed, _ = prune_trt_candidates({"cg_shape": [c0, c1]}, max_candidates_per_group=2)
+    assert allowed["cg_shape"] == [0]

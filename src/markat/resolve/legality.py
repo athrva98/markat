@@ -241,10 +241,18 @@ def _check_graph_nodes_legality(
     elem_types = _infer_graph_elem_types(graph, outer_types)
     for node in graph.node:
         op = node.op_type
+        in_types = _node_input_elem_types(node, elem_types)
         if op in _DYNAMIC_QUANT_OPS and not profile.allow_dynamic_quant:
             return f"op {op} disallowed by allow_dynamic_quant=False"
         if op in _QDQ_OPS and (not profile.int8_kernels or profile.quant_format not in ("qdq", "both")):
             return f"op {op} disallowed (int8_kernels={profile.int8_kernels}, quant_format={profile.quant_format!r})"
+        if (
+            op in _QDQ_OPS
+            and profile.qdq_symmetry.startswith("symmetric")
+            and "asymmetric" not in profile.qdq_symmetry
+            and TensorProto.UINT8 in in_types
+        ):
+            return f"UINT8 {op} disallowed by qdq_symmetry={profile.qdq_symmetry!r}"
         if op in _QOPERATOR_OPS and (
             not profile.int8_kernels or profile.quant_format not in ("qoperator", "both")
         ):
@@ -255,7 +263,6 @@ def _check_graph_nodes_legality(
         if op in _SCAN_LOOP_OPS and profile.unroll_fixed_scan:
             return f"op {op} disallowed by unroll_fixed_scan=True"
 
-        in_types = _node_input_elem_types(node, elem_types)
         if op in _CONV_OPS:
             if TensorProto.FLOAT16 in in_types and torch.float16 not in profile.conv_dtypes:
                 return f"FLOAT16 {op} disallowed by conv_dtypes"
