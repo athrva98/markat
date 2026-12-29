@@ -612,6 +612,92 @@ def _evaluate_recipe_entry(
         active.remove(target_name)
 
 
+def _lower_isnan_to_not_equal(model: ModelProto) -> int:
+    """Lower ``IsNaN(x)`` to IEEE-754 identical ``Not(Equal(x, x))``.
+
+    OpenVINO EP does not register ``IsNaN`` and falls back to CPU EP;
+    ``Not(Equal(x, x))`` is bit-for-bit identical for all float dtypes and
+    executes natively across OpenVINO, CUDA, TensorRT, MLAS, and JAX/XLA.
+    """
+    replaced = 0
+
+    def _collect_names(nodes: Sequence[NodeProto], used: set[str]) -> None:
+        for n in nodes:
+            for nm in n.input:
+                if nm:
+                    used.add(nm)
+            for nm in n.output:
+                if nm:
+                    used.add(nm)
+
+    def _unique_name(base: str, used: set[str]) -> str:
+        cand = base
+        idx = 0
+        while cand in used:
+            idx += 1
+            cand = f"{base}_{idx}"
+        used.add(cand)
+        return cand
+
+    def _rewrite_node_list(nodes: Any, used: set[str]) -> int:
+        local = 0
+        new_nodes: list[NodeProto] = []
+        for node in nodes:
+            for attr in node.attribute:
+                if attr.type == AttributeProto.GRAPH:
+                    local += _rewrite_graph(attr.g)
+                elif attr.type == AttributeProto.GRAPHS:
+                    for sub_g in attr.graphs:
+                        local += _rewrite_graph(sub_g)
+            if (
+                node.op_type == "IsNaN"
+                and node.domain in ("", "ai.onnx")
+                and len(node.input) == 1
+                and len(node.output) == 1
+            ):
+                x_name = node.input[0]
+                y_name = node.output[0]
+                eq_out = _unique_name(f"{node.name or y_name}_isnan_eq", used)
+                eq_node = helper.make_node(
+                    "Equal",
+                    [x_name, x_name],
+                    [eq_out],
+                    name=_unique_name(f"{node.name or y_name}_eq", used),
+                )
+                not_node = helper.make_node(
+                    "Not",
+                    [eq_out],
+                    [y_name],
+                    name=_unique_name(f"{node.name or y_name}_not", used),
+                )
+                new_nodes.extend((eq_node, not_node))
+                local += 1
+            else:
+                new_nodes.append(node)
+        if local > 0:
+            del nodes[:]
+            nodes.extend(new_nodes)
+        return local
+
+    def _rewrite_graph(graph: GraphProto) -> int:
+        used: set[str] = set()
+        for vi in (*graph.input, *graph.output, *graph.value_info):
+            if vi.name:
+                used.add(vi.name)
+        for init in graph.initializer:
+            if init.name:
+                used.add(init.name)
+        _collect_names(graph.node, used)
+        return _rewrite_node_list(graph.node, used)
+
+    replaced += _rewrite_graph(model.graph)
+    for fn in model.functions:
+        used_fn: set[str] = set(fn.input) | set(fn.output)
+        _collect_names(fn.node, used_fn)
+        replaced += _rewrite_node_list(fn.node, used_fn)
+    return replaced
+
+
 def _materialize_winning_recipes(
     model: ModelProto,
     referenced_tensors: set[str],
@@ -1781,6 +1867,7 @@ def materialize_onnx(
         weight_store=derived_weight_store if keep_external_data else None,
         keep_external_data=keep_external_data,
     )
+    _lower_isnan_to_not_equal(model)
 
     final_referenced: set[str] = set()
     _collect_referenced_tensors(model.graph, final_referenced)

@@ -2125,3 +2125,41 @@ def test_u1_final_f002_explicit_base_dir_precedence_over_store_base_dir(tmp_path
     )
     assert store.get_torch(cc.name).tolist() == [7.0, 8.0]
 
+
+def test_materialize_lowers_isnan_to_not_equal_exact_parity() -> None:
+    """IsNaN(x) lowers to exact IEEE-754 Not(Equal(x, x)) during materialization."""
+    zero = numpy_helper.from_array(np.zeros((1, 5), dtype=np.float32), name="zero")
+    g = helper.make_graph(
+        [
+            helper.make_node("IsNaN", ["x"], ["mask"], name="sdpa_isnan"),
+            helper.make_node("Where", ["mask", "zero", "x"], ["y"], name="sdpa_where"),
+        ],
+        "isnan_g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 5])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 5])],
+        initializer=[zero],
+    )
+    m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
+    mat, _ = materialize_onnx(m, {}, check_model=True)
+    ops = [n.op_type for n in mat.graph.node]
+    assert "IsNaN" not in ops
+    assert "Equal" in ops
+    assert "Not" in ops
+
+    x_val = np.array([[1.0, np.nan, -0.0, np.inf, -np.inf]], dtype=np.float32)
+    expected = np.array([[1.0, 0.0, -0.0, np.inf, -np.inf]], dtype=np.float32)
+    sess = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"])
+    got = sess.run(None, {"x": x_val})[0]
+    assert np.array_equal(got, expected)
+
+    # Without ORT's own graph optimizer rewriting Where(Not(Equal(x,x)), 0, x),
+    # our Not(Equal(x, x)) lowering preserves the -0.0 sign bit identically to IsNaN.
+    so_unopt = ort.SessionOptions()
+    so_unopt.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    sess_unopt = ort.InferenceSession(
+        mat.SerializeToString(), sess_options=so_unopt, providers=["CPUExecutionProvider"]
+    )
+    got_unopt = sess_unopt.run(None, {"x": x_val})[0]
+    assert np.array_equal(got_unopt, expected)
+    assert np.signbit(got_unopt[0, 2]) == np.signbit(expected[0, 2])
+
