@@ -1939,7 +1939,7 @@ def _cmd_local(args: argparse.Namespace) -> int:
     out_path = args.out if args.out is not None else Path("registry_shard.json")
     trt_cache_root = args.ponnx_dir / "trt_cache"
 
-    with tempfile.TemporaryDirectory(prefix="markat_reg_local_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="markat_reg_local_", ignore_cleanup_errors=True) as tmp_dir:
         tmp_path = Path(tmp_dir)
         for entry in entries:
             key = entry["key"]
@@ -1963,6 +1963,7 @@ def _cmd_local(args: argparse.Namespace) -> int:
 
             cpu_sess = ort.InferenceSession(base_src, providers=["CPUExecutionProvider"])
             ref_outputs = cpu_sess.run(None, feed)
+            del cpu_sess
 
             for backend in backends:
                 preset_name = BACKEND_TO_ORACLE_PRESET[backend]
@@ -2045,6 +2046,7 @@ def _cmd_local(args: argparse.Namespace) -> int:
                         )
                     got_outputs = win_sess.run(None, feed)
                     profile_path = win_sess.end_profiling()
+                    del win_sess
                     events = json.loads(Path(profile_path).read_text(encoding="utf-8"))
                     node_events = [
                         ev
