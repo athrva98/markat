@@ -91,7 +91,7 @@ def _make_cand_model(
     return helper.make_model(
         graph,
         ir_version=10,
-        opset_imports=[helper.make_opsetid("", 19)],
+        opset_imports=[helper.make_opsetid("", 18)],
     )
 
 
@@ -125,7 +125,7 @@ def _make_ponnx_with_candidates(
         graph,
         ir_version=10,
         opset_imports=[
-            helper.make_opsetid("", 19),
+            helper.make_opsetid("", 18),
             helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
         ],
     )
@@ -440,7 +440,7 @@ def test_filter_candidates_edge_cases_and_seed_extraction() -> None:
         ),
         ir_version=10,
         opset_imports=[
-            helper.make_opsetid("", 19),
+            helper.make_opsetid("", 18),
             helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION),
         ],
     )

@@ -132,6 +132,8 @@ def _make_multi_group_scale_ponnx(
 class _QuantCountOracle:
     """Deterministic latency oracle: more quantized (Add) sites => strictly faster latency."""
 
+    ep_name = "CPUExecutionProvider"
+
     def __init__(self, *, base_ms: float = 20.0, gain_per_site_ms: float = 0.8) -> None:
         self.base_ms = base_ms
         self.gain_per_site_ms = gain_per_site_ms
@@ -394,6 +396,8 @@ def test_bisection_triggered_by_uniform_top_base_prec_and_extra_seed() -> None:
 
     # Case 2: c_uniform_base_prec (all 1) triggers bisection when c_uniform_top (all 2) is slower.
     class _PreferCand1Oracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(
             self,
             model_path_or_proto: Path | str | onnx.ModelProto,
@@ -550,6 +554,8 @@ def test_disk_backed_honors_extra_seeds_allowed_candidates_and_bisection(tmp_pat
     assert res_top_db.winning_choices == {"g00": 2, "g01": 2, "g02": 0, "g03": 2}
 
     class _PreferCand1DbOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(
             self,
             model_path_or_proto: Path | str | onnx.ModelProto,
@@ -704,6 +710,8 @@ def test_strict_monotonicity_rejects_equal_or_slower_p50_even_with_lower_mean() 
     )
 
     class _LowerMeanSameP50Oracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(
             self,
             model_path_or_proto: Any,

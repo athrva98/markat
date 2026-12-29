@@ -193,6 +193,8 @@ def _make_mixed_single_and_repeated_ponnx(
 class _FastSiteCountOracle:
     """Deterministic oracle: each fast (Add) site reduces latency by gain_per_site_ms."""
 
+    ep_name = "CPUExecutionProvider"
+
     def __init__(self, *, base_ms: float = 20.0, gain_per_site_ms: float = 1.0) -> None:
         self.base_ms = base_ms
         self.gain_per_site_ms = gain_per_site_ms
@@ -449,6 +451,8 @@ def test_extra_seeds_evaluated_when_c_init_falls_back_single_and_disk_backed(
     )
 
     class _PreferCand2Oracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(
             self,
             model_path_or_proto: Path | str | onnx.ModelProto,
@@ -544,6 +548,8 @@ def test_boundary_single_site_no_drilldown_and_monotonic_guard_and_all_toxic() -
     )
 
     class _MixedSlowerThanBaseOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(
             self,
             model_path_or_proto: Path | str | onnx.ModelProto,

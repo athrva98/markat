@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import onnx
 import onnxruntime as ort
+import pytest
 import torch
 import torch.nn as nn
 from onnx import TensorProto, helper, numpy_helper
@@ -281,20 +282,18 @@ def test_stage2_run_ort_outputs_external_data_error_paths_and_norm_mid_graph(mon
         )
         is None
     )
-    # Unsaveable model returns None cleanly.
+    # Unsaveable model propagates the I/O error instead of silently returning None.
     def _boom(*args, **kwargs):
         raise RuntimeError("disk full")
 
     monkeypatch.setattr(onnx_mod, "save_model", _boom)
-    assert (
+    with pytest.raises(RuntimeError, match="disk full"):
         _run_ort_outputs(
             m,
             {m.graph.input[0].name: x.numpy()},
             providers=["CPUExecutionProvider"],
             external_data_threshold_bytes=1,
         )
-        is None
-    )
 
     # Also exercise MatMul -> RMSNorm inside a single ChoiceSite (upcast from FP16 MatMul output).
     from markat.ponnx.exporter import _build_whole_site_precision_candidate

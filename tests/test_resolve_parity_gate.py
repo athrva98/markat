@@ -23,6 +23,8 @@ from markat.resolve.stage2 import _outputs_pass_parity_gate, _run_ort_outputs, r
 class _FakeFasterNonBaselineOracle:
     """Reports candidate 1 as much faster than baseline candidate 0."""
 
+    ep_name = "CPUExecutionProvider"
+
     def benchmark(self, model: onnx.ModelProto, input_feed: object, *, enable_profiling: bool = False) -> LatencyStats:
         is_bad = any(n.op_type == "Div" for n in model.graph.node)
         p50 = 1.0 if is_bad else 10.0
