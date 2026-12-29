@@ -907,7 +907,10 @@ def _render_colab_runner_script(
         [
             "onnx",
             "onnxscript",
+            "onnx_ir",
+            "ml_dtypes",
             "onnxruntime-gpu",
+            "tensorrt-cu12<11",
             "pyyaml",
             "maturin",
             "timm",
@@ -918,8 +921,10 @@ def _render_colab_runner_script(
         else [
             "onnx",
             "onnxscript",
+            "onnx_ir",
+            "ml_dtypes",
+            "absl-py",
             "onnxruntime",
-            "jaxonnxruntime",
             "pyyaml",
             "maturin",
             "timm",
@@ -933,6 +938,30 @@ def _render_colab_runner_script(
         else None
     )
     gate_args = [arg if arg != "python" else "__SYS_EXECUTABLE__" for arg in gate_cmd]
+    tpu_no_deps_install = (
+        'subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "jaxonnxruntime"], check=True, env=env)\n'
+        if target_kind == "tpu"
+        else ""
+    )
+    gpu_ld_setup = (
+        """import site
+_search_roots = list(dict.fromkeys([*site.getsitepackages(), site.getusersitepackages(), *sys.path]))
+_lib_dirs = []
+for _base in _search_roots:
+    _bp = Path(_base)
+    if not _bp.is_dir():
+        continue
+    for _sub in ("tensorrt_libs", "tensorrt", "nvidia/cuda_runtime/lib", "nvidia/cudnn/lib", "nvidia/cublas/lib", "nvidia/cufft/lib", "nvidia/curand/lib", "nvidia/nvjitlink/lib", "nvidia/cuda_nvrtc/lib"):
+        _cand = _bp / _sub
+        if _cand.is_dir():
+            _lib_dirs.append(str(_cand))
+if _lib_dirs:
+    _prev = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = ":".join(list(dict.fromkeys(_lib_dirs)) + ([_prev] if _prev else []))
+"""
+        if target_kind == "gpu"
+        else ""
+    )
     return f"""import os
 import shutil
 import subprocess
@@ -958,8 +987,8 @@ if shutil.which("cargo", path=env["PATH"]) is None:
     )
     env["PATH"] = f"{{cargo_bin}}:{{env['PATH']}}"
 
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", *{extra_pkgs!r}], check=True, env=env)
-subprocess.run(
+subprocess.run([sys.executable, "-m", "pip", "install", *{extra_pkgs!r}], check=True, env=env)
+{tpu_no_deps_install}{gpu_ld_setup}subprocess.run(
     ["maturin", "build", "--release", "--out", str(repo_dir / "dist")],
     cwd=str(repo_dir),
     check=True,
@@ -1175,102 +1204,374 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
         return model, (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_image":
+        import torch.nn as nn
         from transformers import AutoModel  # type: ignore[import-not-found]
 
-        model = AutoModel.from_pretrained(repo).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+        inner = AutoModel.from_pretrained(repo).eval()
+
+        class _ImgWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                out = self.m(pixel_values=x)
+                return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        return _ImgWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_det":
+        import torch.nn as nn
         from transformers import AutoModelForObjectDetection  # type: ignore[import-not-found]
 
-        model = AutoModelForObjectDetection.from_pretrained(repo).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+        inner = AutoModelForObjectDetection.from_pretrained(repo).eval()
+
+        class _DetWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                out = self.m(pixel_values=x)
+                if hasattr(out, "pred_boxes") and out.pred_boxes is not None:
+                    return out.logits, out.pred_boxes
+                return out.logits if hasattr(out, "logits") else out[0]
+
+        return _DetWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_seg":
+        import torch.nn as nn
         from transformers import AutoModelForSemanticSegmentation  # type: ignore[import-not-found]
 
-        model = AutoModelForSemanticSegmentation.from_pretrained(repo).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+        inner = AutoModelForSemanticSegmentation.from_pretrained(repo).eval()
+
+        class _SegWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                out = self.m(pixel_values=x)
+                return out.logits if hasattr(out, "logits") else out[0]
+
+        return _SegWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_depth":
+        import torch.nn as nn
         from transformers import AutoModelForDepthEstimation  # type: ignore[import-not-found]
 
-        model = AutoModelForDepthEstimation.from_pretrained(repo).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+        inner = AutoModelForDepthEstimation.from_pretrained(repo).eval()
+
+        class _DepthWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                out = self.m(pixel_values=x)
+                return out.predicted_depth if hasattr(out, "predicted_depth") else out[0]
+
+        return _DepthWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_pose":
+        import torch.nn as nn
         from transformers import VitPoseForPoseEstimation  # type: ignore[import-not-found]
 
-        model = VitPoseForPoseEstimation.from_pretrained(repo).eval()
+        inner = VitPoseForPoseEstimation.from_pretrained(repo).eval()
         pixel_values = torch.randn(*shape, dtype=torch.float32)
         if "plus" in key.lower() or "dataset_index=0" in str(entry.get("notes", "")):
-            return model, (pixel_values, torch.tensor([0], dtype=torch.long))
-        return model, (pixel_values,)
+            class _PosePlusWrap(nn.Module):
+                def __init__(self, m: Any) -> None:
+                    super().__init__()
+                    self.m = m
+
+                def forward(self, x: Any, dataset_index: Any) -> Any:
+                    return self.m(pixel_values=x, dataset_index=dataset_index).heatmaps
+
+            return _PosePlusWrap(inner).eval(), (pixel_values, torch.tensor([0], dtype=torch.long))
+
+        class _PoseWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                return self.m(pixel_values=x).heatmaps
+
+        return _PoseWrap(inner).eval(), (pixel_values,)
 
     if loader == "hf_clip_vis":
+        import torch.nn as nn
         from transformers import CLIPVisionModel  # type: ignore[import-not-found]
 
-        model = CLIPVisionModel.from_pretrained(repo).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+        inner = CLIPVisionModel.from_pretrained(repo).eval()
+
+        class _ClipVisWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                out = self.m(pixel_values=x)
+                return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        return _ClipVisWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_vlm_vision":
+        import torch.nn as nn
         from transformers import AutoModel  # type: ignore[import-not-found]
 
         full = AutoModel.from_pretrained(repo).eval()
-        model = getattr(full, "vision_model", full).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+        inner = getattr(full, "vision_model", full).eval()
+
+        class _VlmVisWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                out = self.m(pixel_values=x)
+                return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        return _VlmVisWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_sam_vision":
+        import torch.nn as nn
         from transformers import Sam2Model  # type: ignore[import-not-found]
 
         full = Sam2Model.from_pretrained(repo).eval()
-        model = getattr(full, "vision_encoder", full).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+        inner = getattr(full, "vision_encoder", full).eval()
+
+        class _SamVisWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                out = self.m(x)
+                return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        return _SamVisWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_audio":
+        import torch.nn as nn
+
         if "whisper" in repo.lower():
             from transformers import WhisperModel  # type: ignore[import-not-found]
 
-            model = WhisperModel.from_pretrained(repo).encoder.eval()
+            inner = WhisperModel.from_pretrained(repo).encoder.eval()
         else:
             from transformers import AutoModel  # type: ignore[import-not-found]
 
             full = AutoModel.from_pretrained(repo).eval()
-            model = getattr(full, "encoder", getattr(full, "audio_model", full)).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+            inner = getattr(full, "encoder", getattr(full, "audio_model", full)).eval()
+
+        class _AudioWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                out = self.m(x)
+                return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        return _AudioWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "hf_slm":
+        import torch.nn as nn
         from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
 
-        model = AutoModelForCausalLM.from_pretrained(repo).eval()
-        return model, (torch.randint(0, 1000, shape, dtype=torch.long),)
+        inner = AutoModelForCausalLM.from_pretrained(repo).eval()
+
+        class _SlmWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, input_ids: Any) -> Any:
+                return self.m(input_ids=input_ids, use_cache=False).logits
+
+        return _SlmWrap(inner).eval(), (torch.randint(0, 1000, shape, dtype=torch.long),)
 
     if loader == "hf_timeseries":
+        import torch.nn as nn
         from transformers import AutoModel  # type: ignore[import-not-found]
 
         full = AutoModel.from_pretrained(repo).eval()
-        model = getattr(full, "encoder", full).eval()
-        return model, (torch.randn(*shape, dtype=torch.float32),)
+        inner = getattr(full, "encoder", full).eval()
+
+        class _TsWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, x: Any) -> Any:
+                if hasattr(self.m, "config") and hasattr(self.m.config, "prediction_length"):
+                    out = self.m(past_values=x)
+                    return out.prediction_outputs if hasattr(out, "prediction_outputs") else out[0]
+                out = self.m(x)
+                return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        return _TsWrap(inner).eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "av_onnx":
         return _load_external_onnx_adapter(entry)
 
-    if loader in ("av_wayformer", "av_hivt_decoder", "av_hivt_temporal", "av_qcnet_mlp"):
-        raise RuntimeError(
-            f"External AV checkpoint adapter {loader!r} for {key!r} ({repo}) requires "
-            "upstream repository weights in the runtime environment."
-        )
+    if loader == "av_wayformer":
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
-    if loader in ("slam_matcher", "slam_keypoint"):
-        raise RuntimeError(
-            f"External SLAM adapter {loader!r} for {key!r} ({repo}) requires "
-            "upstream lightglue/superpoint package and checkpoint weights."
-        )
+        ckpt_path = hf_hub_download(repo, "brier_fde=1.45.ckpt")
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else {}
+        sa_groups = sorted({
+            ".".join(k.split(".")[:3])
+            for k in sd
+            if k.startswith("perceiver_encoder.self_attn_") and k.endswith(".attention.q_proj.weight")
+        })
+
+        class _WayFormerBlock(nn.Module):
+            def __init__(self, d_model: int = 256, nhead: int = 8, ffn_dim: int = 1024) -> None:
+                super().__init__()
+                self.norm1 = nn.LayerNorm(d_model)
+                self.q_proj = nn.Linear(d_model, d_model)
+                self.k_proj = nn.Linear(d_model, d_model)
+                self.v_proj = nn.Linear(d_model, d_model)
+                self.o_proj = nn.Linear(d_model, d_model)
+                self.nhead = nhead
+                self.d_head = d_model // nhead
+                self.norm2 = nn.LayerNorm(d_model)
+                self.ffn1 = nn.Linear(d_model, ffn_dim)
+                self.ffn2 = nn.Linear(ffn_dim, d_model)
+
+            def forward(self, x: Any) -> Any:
+                b, n, c = x.shape
+                h = self.norm1(x)
+                q = self.q_proj(h).view(b, n, self.nhead, self.d_head).transpose(1, 2)
+                k = self.k_proj(h).view(b, n, self.nhead, self.d_head).transpose(1, 2)
+                v = self.v_proj(h).view(b, n, self.nhead, self.d_head).transpose(1, 2)
+                attn = F.scaled_dot_product_attention(q, k, v)
+                out = self.o_proj(attn.transpose(1, 2).contiguous().view(b, n, c))
+                x = x + out
+                return x + self.ffn2(F.gelu(self.ffn1(self.norm2(x))))
+
+        class _WayFormerEnc(nn.Module):
+            def __init__(self, n_layers: int) -> None:
+                super().__init__()
+                self.blocks = nn.ModuleList([_WayFormerBlock() for _ in range(n_layers)])
+                self.out_norm = nn.LayerNorm(256)
+
+            def forward(self, x: Any) -> Any:
+                for blk in self.blocks:
+                    x = blk(x)
+                return self.out_norm(x)
+
+        wf = _WayFormerEnc(max(len(sa_groups), 2))
+        for idx, grp in enumerate(sa_groups[: len(wf.blocks)]):
+            blk = wf.blocks[idx]
+            ap = f"{grp}.0.module"
+            fp = f"{grp}.1.module"
+            if f"{ap}.norm.weight" in sd and f"{fp}.1.weight" in sd:
+                blk.norm1.weight.data.copy_(sd[f"{ap}.norm.weight"])
+                blk.norm1.bias.data.copy_(sd[f"{ap}.norm.bias"])
+                for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    getattr(blk, proj).weight.data.copy_(sd[f"{ap}.attention.{proj}.weight"])
+                    getattr(blk, proj).bias.data.copy_(sd[f"{ap}.attention.{proj}.bias"])
+                blk.norm2.weight.data.copy_(sd[f"{fp}.0.weight"])
+                blk.norm2.bias.data.copy_(sd[f"{fp}.0.bias"])
+                blk.ffn1.weight.data.copy_(sd[f"{fp}.1.weight"])
+                blk.ffn1.bias.data.copy_(sd[f"{fp}.1.bias"])
+                blk.ffn2.weight.data.copy_(sd[f"{fp}.3.weight"])
+                blk.ffn2.bias.data.copy_(sd[f"{fp}.3.bias"])
+        return wf.eval(), (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "slam_keypoint":
+        import torch.nn as nn
+        from transformers import SuperPointForKeypointDetection  # type: ignore[import-not-found]
+
+        sp = SuperPointForKeypointDetection.from_pretrained(repo).eval()
+
+        class _SPDense(nn.Module):
+            def __init__(self, inner: Any) -> None:
+                super().__init__()
+                self.encoder = inner.encoder
+                self.kp = inner.keypoint_decoder
+                self.desc = inner.descriptor_decoder
+
+            def forward(self, pixel_values: Any) -> Any:
+                enc = self.encoder(pixel_values)[0]
+                scores = self.kp.conv_score_b(self.kp.relu(self.kp.conv_score_a(enc)))
+                d = self.desc.conv_descriptor_b(self.desc.relu(self.desc.conv_descriptor_a(enc)))
+                return scores, nn.functional.normalize(d, p=2, dim=1)
+
+        return _SPDense(sp).eval(), (torch.rand(*shape, dtype=torch.float32),)
 
     if loader == "lerobot":
+        import torch.nn as nn
+
+        if "act_aloha" in key:
+            from lerobot.policies.act.modeling_act import ACTPolicy  # type: ignore[import-not-found]
+
+            pol = ACTPolicy.from_pretrained(repo).eval()
+
+            class _ActWrap(nn.Module):
+                def __init__(self, inner: Any) -> None:
+                    super().__init__()
+                    self.model = inner.model
+
+                def forward(self, state: Any, img: Any) -> Any:
+                    return self.model({"observation.state": state, "observation.images": [img]})[0]
+
+            return _ActWrap(pol).eval(), (torch.randn(1, 14), torch.randn(*shape, dtype=torch.float32))
+        if "diffusion_pusht" in key:
+            from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy  # type: ignore[import-not-found]
+
+            pol = DiffusionPolicy.from_pretrained(repo).eval()
+            horizon = pol.config.horizon
+            act_dim = pol.config.action_feature.shape[0]
+            cond_dim = int(shape[-1])
+
+            class _DiffWrap(nn.Module):
+                def __init__(self, inner: Any) -> None:
+                    super().__init__()
+                    self.unet = inner.diffusion.unet
+
+                def forward(self, sample: Any, timestep: Any, global_cond: Any) -> Any:
+                    return self.unet(sample, timestep, global_cond=global_cond)
+
+            return _DiffWrap(pol).eval(), (
+                torch.randn(1, horizon, act_dim),
+                torch.tensor([5], dtype=torch.long),
+                torch.randn(1, cond_dim),
+            )
+        if "smolvla" in key:
+            from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy  # type: ignore[import-not-found]
+
+            pol = SmolVLAPolicy.from_pretrained(repo).eval()
+            ve = pol.model.vlm_with_expert.get_vlm_model().vision_model.eval().float()
+
+            class _SmolVlaVisWrap(nn.Module):
+                def __init__(self, inner: Any) -> None:
+                    super().__init__()
+                    self.inner = inner
+
+                def forward(self, pixel_values: Any) -> Any:
+                    return self.inner(pixel_values=pixel_values).last_hidden_state
+
+            return _SmolVlaVisWrap(ve).eval(), (torch.randn(*shape, dtype=torch.float32),)
+        raise RuntimeError(f"Unsupported lerobot model key {key!r} ({repo})")
+
+    if loader in ("av_hivt_decoder", "av_hivt_temporal", "av_qcnet_mlp"):
         raise RuntimeError(
-            f"External LeRobot adapter {loader!r} for {key!r} ({repo}) requires "
-            "the 'lerobot' package and policy weights in the runtime environment."
+            f"External AV checkpoint adapter {loader!r} for {key!r} ({repo}) requires "
+            "upstream repository checkout in sys.path."
+        )
+
+    if loader == "slam_matcher":
+        raise RuntimeError(
+            f"External SLAM adapter {loader!r} for {key!r} ({repo}) requires "
+            "upstream lightglue package and checkpoint weights."
         )
 
     raise ValueError(
@@ -1297,7 +1598,13 @@ def _cmd_export(args: argparse.Namespace) -> int:
         if isinstance(model, onnx.ModelProto):
             ponnx_model, _ = export_ponnx(model, inputs or None)
         else:
-            ponnx_model, _ = export_ponnx(model, inputs)
+            ponnx_model, _ = export_ponnx(
+                model,
+                inputs,
+                portable=True,
+                max_k=6,
+                num_workers=4,
+            )
         report = validate_ponnx(ponnx_model)
         if not report.valid:
             raise ValueError(f"Export validation failed for {entry['key']}: {report.issues}")
