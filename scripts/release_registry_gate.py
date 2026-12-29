@@ -1972,24 +1972,39 @@ def _cmd_local(args: argparse.Namespace) -> int:
                     fallback_to_cpu=False,
                     trt_cache_dir=trt_dir,
                 )
+                win_out_path = tmp_path / f"{key}_{backend}_resolved.onnx"
                 result = resolve_ponnx(
                     ponnx_path,
                     backend=preset_name,
                     input_feed=feed,
                     oracle=oracle,
                     base_dir=args.ponnx_dir,
+                    output_path=win_out_path,
                     min_sqnr_db=entry["min_sqnr_db"],
                     min_cosine=entry["min_cosine"],
                     trt_cache_dir=trt_dir,
                     probe_ep=True,
                     fallback_to_cpu=False,
                 )
-                win_src, win_bytes_len = _save_or_bytes_source(
-                    result.winning_model,
-                    tmp_path,
-                    f"{key}_{backend}_win",
-                    force_path=(backend == "tpu"),
+                from markat.ponnx.external_data import (
+                    collect_external_locations,
+                    model_has_external_tensors,
                 )
+
+                if win_out_path.is_file() and model_has_external_tensors(result.winning_model):
+                    win_src: str | bytes = str(win_out_path)
+                    win_bytes_len = win_out_path.stat().st_size
+                    for rel_loc in sorted(collect_external_locations(result.winning_model)):
+                        sidecar_path = win_out_path.parent / rel_loc
+                        if sidecar_path.is_file():
+                            win_bytes_len += sidecar_path.stat().st_size
+                else:
+                    win_src, win_bytes_len = _save_or_bytes_source(
+                        result.winning_model,
+                        tmp_path,
+                        f"{key}_{backend}_win",
+                        force_path=(backend == "tpu"),
+                    )
                 timing_base_src = base_path_src if backend == "tpu" and base_path_src is not None else base_src
                 if backend == "tpu":
                     import jax  # type: ignore[import-not-found]

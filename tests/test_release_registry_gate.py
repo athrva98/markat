@@ -839,3 +839,125 @@ def test_hf_audio_seg_vlm_slm_loader_fixes(monkeypatch: pytest.MonkeyPatch) -> N
     )
     assert next(w_slm.parameters()).dtype == torch.float32
     assert w_slm(*ins_slm).dtype == torch.float32
+
+
+def test_cmd_local_passes_output_path_and_reuses_external_data_winning_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_cmd_local must pass output_path to resolve_ponnx and reuse external-data .onnx/.data outputs."""
+    import types
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    from unittest.mock import patch
+    from markat.ponnx import export_ponnx
+    import torch
+    import torch.nn as nn
+
+    manifest_path = tmp_path / "m.yaml"
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: ext_dummy\n"
+        "    repo: dummy/ext\n"
+        "    domain: llm\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 4]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [cpu]\n"
+        "    colab_gpu: T4\n"
+        "    notes: external-data winning model test\n",
+        encoding="utf-8",
+    )
+    ponnx_dir = tmp_path / "ponnx"
+    ponnx_dir.mkdir()
+    mod = nn.Sequential(nn.Linear(4, 4)).eval()
+    x = torch.randn(1, 4)
+    pm, _ = export_ponnx(mod, x, portable=True, max_k=2, num_workers=1)
+    (ponnx_dir / "ext_dummy.ponnx").write_bytes(pm.SerializeToString())
+    np.savez(ponnx_dir / "ext_dummy_feed.npz", input_1=x.numpy())
+
+    # Build an external-data winning model (> threshold simulated by external_data tensors).
+    w_arr = mod[0].weight.detach().numpy().T.copy()
+    b_arr = mod[0].bias.detach().numpy().copy()
+    win_proto = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("MatMul", ["input_1", "w"], ["mm"]),
+                helper.make_node("Add", ["mm", "b"], ["y"]),
+            ],
+            "ext_win",
+            [helper.make_tensor_value_info("input_1", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            initializer=[
+                numpy_helper.from_array(w_arr, "w"),
+                numpy_helper.from_array(b_arr, "b"),
+            ],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+
+    seen_output_paths: list[Any] = []
+    seen_win_sources: list[Any] = []
+
+    def _fake_resolve_ponnx(*args: Any, **kwargs: Any) -> Any:
+        out_p = kwargs.get("output_path")
+        seen_output_paths.append(out_p)
+        assert out_p is not None
+        out_path = Path(out_p)
+        ext_clone = onnx.ModelProto()
+        ext_clone.CopyFrom(win_proto)
+        onnx.save_model(
+            ext_clone,
+            str(out_path),
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location=f"{out_path.name}.data",
+            size_threshold=0,
+        )
+        return types.SimpleNamespace(
+            winning_model=onnx.load(str(out_path), load_external_data=False),
+            stage2_result=types.SimpleNamespace(winning_choices={}, fell_back_to_baseline=False),
+        )
+
+    orig_save_or_bytes = gate._save_or_bytes_source
+
+    def _spy_save_or_bytes(model: Any, td: Path, stem: str, **kw: Any) -> Any:
+        if stem.endswith("_win"):
+            raise AssertionError("_cmd_local should reuse output_path directly for external-data winning model")
+        return orig_save_or_bytes(model, td, stem, **kw)
+
+    def _fake_paired(oracle: Any, base_src: Any, win_src: Any, feed: Any, **kw: Any) -> tuple[float, float]:
+        seen_win_sources.append(win_src)
+        return (10.0, 5.0)
+
+    out_json = tmp_path / "ext_shard.json"
+    with patch("markat.resolve.resolve_ponnx", side_effect=_fake_resolve_ponnx), patch.object(
+        gate, "_save_or_bytes_source", side_effect=_spy_save_or_bytes
+    ), patch.object(gate, "_paired_interleaved_p50", side_effect=_fake_paired):
+        rc = gate._cmd_local(
+            gate._parse_args(
+                [
+                    "--mode",
+                    "local",
+                    "--manifest",
+                    str(manifest_path),
+                    "--ponnx-dir",
+                    str(ponnx_dir),
+                    "--backends",
+                    "cpu",
+                    "--out",
+                    str(out_json),
+                ]
+            )
+        )
+    assert rc == 0
+    assert seen_output_paths and seen_output_paths[0] is not None
+    assert len(seen_win_sources) == 1
+    assert isinstance(seen_win_sources[0], str) and seen_win_sources[0] == str(seen_output_paths[0])
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    row = doc["results"][0]
+    assert row["status"] == "ok"
+    assert row["artifact_bytes"] > 0
