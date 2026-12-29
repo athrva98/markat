@@ -2189,3 +2189,104 @@ def test_materialize_lowers_mish_to_softplus_tanh_exact_parity() -> None:
         assert np.all(np.isfinite(got))
         np.testing.assert_allclose(got, ref, rtol=tol, atol=tol)
 
+
+def test_portable_export_reuses_structural_onnx_templates_with_per_site_calib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calibrated portable export must reuse FP32/structural ONNX templates across identical sites."""
+    import markat.ponnx.exporter as exporter_mod
+    from markat.ponnx import materialize_onnx
+
+    torch.manual_seed(0)
+
+    class _Block(nn.Module):
+        def __init__(self, gain: float) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(16, 16)
+            self.act = nn.ReLU()
+            self.fc2 = nn.Linear(16, 16)
+            with torch.no_grad():
+                self.fc1.weight.mul_(gain)
+                self.fc2.weight.mul_(0.5)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc2(self.act(self.fc1(x)))
+
+    model = nn.Sequential(_Block(1.0), _Block(2.0), _Block(4.0), _Block(8.0)).eval()
+    x = torch.randn(4, 16)
+
+    orig_export = exporter_mod._export_subgraph_to_onnx
+    export_calls = 0
+
+    def _counting_export(*args: Any, **kwargs: Any) -> Any:
+        nonlocal export_calls
+        export_calls += 1
+        return orig_export(*args, **kwargs)
+
+    monkeypatch.setattr(exporter_mod, "_export_subgraph_to_onnx", _counting_export)
+    pm, rep = exporter_mod.export_ponnx(
+        model,
+        x,
+        portable=True,
+        max_k=6,
+        num_workers=1,
+    )
+    site_nodes = [n for n in pm.graph.node if n.op_type == "ChoiceSite"]
+    assert len(site_nodes) >= 4
+    unique_groups = {
+        next(a.s.decode("utf-8") for a in n.attribute if a.name == "choice_group_id")
+        for n in site_nodes
+    }
+    assert export_calls < len(site_nodes), f"expected reuse, got export_calls={export_calls} for {len(site_nodes)} sites"
+    assert export_calls <= len(unique_groups) * 2
+
+    # Materialize baseline (choice=0) and verify exact FP32 parity.
+    base_choices = {gid: 0 for gid in unique_groups}
+    base_onnx, _ = materialize_onnx(pm, base_choices, check_model=True)
+    with torch.no_grad():
+        ref = model(x).numpy()
+    inp_name = base_onnx.graph.input[0].name
+    got_fp32 = ort.InferenceSession(
+        base_onnx.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {inp_name: x.numpy()})[0]
+    np.testing.assert_allclose(got_fp32, ref, rtol=1e-5, atol=1e-5)
+
+    # Select int8_static_qdq per site where available and verify no cross-site scale aliasing.
+    import json as _json
+
+    qdq_choices = dict(base_choices)
+    for n in site_nodes:
+        attrs = {a.name: a for a in n.attribute}
+        gid = attrs["choice_group_id"].s.decode("utf-8")
+        meta_attr = attrs["candidate_meta_json"]
+        cands = (
+            _json.loads(meta_attr.s.decode("utf-8"))
+            if meta_attr.s
+            else [_json.loads(b.decode("utf-8")) for b in meta_attr.strings]
+        )
+        for c_idx, cm in enumerate(cands):
+            if cm.get("dialect") == "static_qdq_int8":
+                qdq_choices[gid] = c_idx
+                break
+    assert any(v != 0 for v in qdq_choices.values())
+    qdq_onnx, _ = materialize_onnx(pm, qdq_choices, check_model=True)
+    got_qdq = ort.InferenceSession(
+        qdq_onnx.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {inp_name: x.numpy()})[0]
+    noise = ref - got_qdq
+    sqnr = 10.0 * np.log10(max(float(np.sum(ref ** 2)), 1e-30) / max(float(np.sum(noise ** 2)), 1e-30))
+    assert sqnr >= 30.0
+    # Confirm distinct per-site activation quantization scales exist across the repeated blocks.
+    init_map = {init.name: numpy_helper.to_array(init) for init in qdq_onnx.graph.initializer}
+    for cn in qdq_onnx.graph.node:
+        if cn.op_type == "Constant" and cn.output and cn.attribute and cn.attribute[0].name == "value":
+            init_map[cn.output[0]] = numpy_helper.to_array(cn.attribute[0].t)
+    q_scales = [
+        float(np.asarray(v).reshape(-1)[0])
+        for n in qdq_onnx.graph.node
+        if n.op_type == "QuantizeLinear" and len(n.input) >= 2 and n.input[1] in init_map
+        for v in (init_map[n.input[1]],)
+        if np.asarray(v).size == 1
+    ]
+    assert len(set(round(s, 8) for s in q_scales)) >= 4
+

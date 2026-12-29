@@ -5231,6 +5231,16 @@ def export_ponnx(
         tuple[str, tuple[Any, ...]],
         tuple[list[GraphProto], list[dict[str, Any]], list[str], list[tuple[str, WeightRecipe]]],
     ] = {}
+    struct_template_cache: dict[
+        tuple[str, tuple[Any, ...]],
+        tuple[
+            GraphProto,
+            dict[str, Any],
+            list[tuple[GraphProto, dict[str, Any], list[float], set[str]]],
+            list[str],
+            list[tuple[str, WeightRecipe]],
+        ],
+    ] = {}
     site_results: dict[str, _SiteExportResult] = {}
 
     # Phase 1: Sequential FX extraction, structural grouping, and e-graph lifting.
@@ -5337,133 +5347,189 @@ def export_ponnx(
                 )
                 continue
 
-        lifted = lifted_by_site.get(site.site_id)
-        if lifted is None:
-            lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
-
-        base_graph = _export_subgraph_to_onnx(
-            base_gm,
-            base_w_names,
-            act_ex,
-            base_w_ex,
-            profile.opset_version,
-            f"{site.site_id}_c0",
-            downcast_fp64_trig=not profile.supports_fp64_trig,
-        )
-
-        candidates_graphs: list[GraphProto] = [base_graph]
-        base_meta: dict[str, Any] = {
-            "is_baseline": True,
-            "cost_vec": [0.0, 0.0, 0.0, 0.0, 0.0],
-            "exact": True,
-            "expansions": 0,
-        }
-        if portable:
-            base_meta["dialect"] = "fp32"
-        candidate_meta: list[dict[str, Any]] = [base_meta]
-
+        candidates_graphs: list[GraphProto]
+        candidate_meta: list[dict[str, Any]]
         site_recipes: dict[str, WeightRecipe] = {}
         struct_graphs: list[tuple[GraphProto, list[float], set[str]]] = []
-        seen_graph_sigs: set[tuple[Any, ...]] = {
-            _canonical_graph_signature(base_graph, recipe_table)
-        }
-        base_out_types = [o.type.tensor_type.elem_type for o in base_graph.output]
-        if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
-            n_prec = len(resolved_prec_list)
-            if effective_max_k - 1 >= 2 * n_prec + 1:
-                struct_cap = effective_max_k - 1 - 2 * n_prec
+        used_struct_template = False
+
+        if use_calib_stats and cache_key in struct_template_cache:
+            (
+                tmpl_base_graph,
+                tmpl_base_meta,
+                tmpl_struct_entries,
+                tmpl_weights,
+                tmpl_recipes,
+            ) = struct_template_cache[cache_key]
+            if len(tmpl_weights) == len(base_w_names):
+                weight_remap = dict(zip(tmpl_weights, base_w_names))
+                for r_idx, (tmpl_r_name, tmpl_r) in enumerate(tmpl_recipes):
+                    remapped_inputs = tuple(weight_remap.get(inp, inp) for inp in tmpl_r.inputs)
+                    site_r_name = f"__ponnx_w_{site.site_id}_{r_idx}"
+                    remapped_recipe = WeightRecipe(
+                        op=tmpl_r.op,
+                        inputs=remapped_inputs,
+                        params=dict(tmpl_r.params),
+                    )
+                    recipe_table[site_r_name] = remapped_recipe
+                    site_recipes[site_r_name] = remapped_recipe
+                    weight_remap[tmpl_r_name] = site_r_name
+                base_graph = _clone_and_remap_graph(
+                    tmpl_base_graph, weight_remap, f"{site.site_id}_c0"
+                )
+                candidates_graphs = [base_graph]
+                candidate_meta = [dict(tmpl_base_meta)]
+                for c_idx, (s_tmpl_graph, s_tmpl_meta, s_tmpl_cv, s_tmpl_weights) in enumerate(
+                    tmpl_struct_entries, start=1
+                ):
+                    remapped_s_graph = _clone_and_remap_graph(
+                        s_tmpl_graph, weight_remap, f"{site.site_id}_c{c_idx}"
+                    )
+                    remapped_s_weights = {weight_remap.get(w, w) for w in s_tmpl_weights}
+                    candidates_graphs.append(remapped_s_graph)
+                    candidate_meta.append(dict(s_tmpl_meta))
+                    struct_graphs.append((remapped_s_graph, list(s_tmpl_cv), remapped_s_weights))
+                used_struct_template = True
+
+        if not used_struct_template:
+            lifted = lifted_by_site.get(site.site_id)
+            if lifted is None:
+                lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
+
+            base_graph = _export_subgraph_to_onnx(
+                base_gm,
+                base_w_names,
+                act_ex,
+                base_w_ex,
+                profile.opset_version,
+                f"{site.site_id}_c0",
+                downcast_fp64_trig=not profile.supports_fp64_trig,
+            )
+
+            candidates_graphs = [base_graph]
+            base_meta: dict[str, Any] = {
+                "is_baseline": True,
+                "cost_vec": [0.0, 0.0, 0.0, 0.0, 0.0],
+                "exact": True,
+                "expansions": 0,
+            }
+            if portable:
+                base_meta["dialect"] = "fp32"
+            candidate_meta = [base_meta]
+
+            seen_graph_sigs: set[tuple[Any, ...]] = {
+                _canonical_graph_signature(base_graph, recipe_table)
+            }
+            base_out_types = [o.type.tensor_type.elem_type for o in base_graph.output]
+            if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
+                n_prec = len(resolved_prec_list)
+                if effective_max_k - 1 >= 2 * n_prec + 1:
+                    struct_cap = effective_max_k - 1 - 2 * n_prec
+                else:
+                    struct_cap = max(0, effective_max_k - 1 - n_prec)
             else:
-                struct_cap = max(0, effective_max_k - 1 - n_prec)
-        else:
-            struct_cap = max(0, effective_max_k - 1)
+                struct_cap = max(0, effective_max_k - 1)
 
-        if struct_cap > 0 and site.site_id in search_results:
-            island, pareto = search_results[site.site_id]
-            if island is not None and island.nodes and island.roots:
-                if pareto:
-                    candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
-                alt_candidates = list(pareto[1:])
-                if use_surrogate and len(alt_candidates) > 1:
-                    from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
+            if struct_cap > 0 and site.site_id in search_results:
+                island, pareto = search_results[site.site_id]
+                if island is not None and island.nodes and island.roots:
+                    if pareto:
+                        candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
+                    alt_candidates = list(pareto[1:])
+                    if use_surrogate and len(alt_candidates) > 1:
+                        from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
 
-                    alt_candidates = [
-                        cand
-                        for _, cand in sorted(
-                            enumerate(alt_candidates),
-                            key=lambda item: (
-                                float(
-                                    cost_surrogate.predict_delta(
-                                        SurrogateCostVec(*item[1].cost_vec)
-                                    )
+                        alt_candidates = [
+                            cand
+                            for _, cand in sorted(
+                                enumerate(alt_candidates),
+                                key=lambda item: (
+                                    float(
+                                        cost_surrogate.predict_delta(
+                                            SurrogateCostVec(*item[1].cost_vec)
+                                        )
+                                    ),
+                                    item[0],
                                 ),
-                                item[0],
-                            ),
-                        )
-                    ]
-                for c_idx, cand in enumerate(alt_candidates, start=1):
-                    if len(struct_graphs) >= struct_cap:
-                        break
-                    try:
-                        cand_recipes: dict[str, WeightRecipe] = {}
-                        cand_gm, cand_w_names, cand_act_ex, cand_w_ex = _materialize_candidate_fx(
-                            cand,
-                            island,
-                            lifted.eg,
-                            lifted.act_inputs,
-                            len(site.output_names),
-                            base_weights,
-                            cand_recipes,
-                            site.site_id,
-                            c_idx,
-                            opaque_fx_nodes=lifted.opaque_fx_nodes,
-                            modules=lifted.modules,
-                        )
-                        cand_graph = _export_subgraph_to_onnx(
-                            cand_gm,
-                            cand_w_names,
-                            cand_act_ex,
-                            cand_w_ex,
-                            profile.opset_version,
-                            f"{site.site_id}_c{c_idx}",
-                            downcast_fp64_trig=not profile.supports_fp64_trig,
-                        )
-                        cand_out_types = [o.type.tensor_type.elem_type for o in cand_graph.output]
-                        if cand_out_types != base_out_types:
-                            continue
-                        cand_sig = _canonical_graph_signature(
-                            cand_graph, {**recipe_table, **cand_recipes}
-                        )
-                        if cand_sig in seen_graph_sigs:
-                            continue
-                        seen_graph_sigs.add(cand_sig)
-                        site_recipes.update(cand_recipes)
-                        recipe_table.update(cand_recipes)
-                        candidates_graphs.append(cand_graph)
-                        cv_list = [float(x) for x in cand.cost_vec]
-                        struct_graphs.append((cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())))
-                        meta_entry: dict[str, Any] = {
-                            "is_baseline": False,
-                            "cost_vec": cv_list,
-                            "exact": bool(cand.exact),
-                            "expansions": int(cand.expansions),
-                        }
-                        if portable:
-                            meta_entry["dialect"] = "fp32_struct"
-                        if use_surrogate:
-                            from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
-
-                            meta_entry["surrogate_delta"] = float(
-                                cost_surrogate.predict_delta(
-                                    SurrogateCostVec(*cand.cost_vec)
-                                )
                             )
-                        candidate_meta.append(meta_entry)
-                    except (ValueError, RuntimeError):
-                        continue
-        elif site.site_id in search_results:
-            island, pareto = search_results[site.site_id]
-            if island is not None and island.nodes and island.roots and pareto:
-                candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
+                        ]
+                    for c_idx, cand in enumerate(alt_candidates, start=1):
+                        if len(struct_graphs) >= struct_cap:
+                            break
+                        try:
+                            cand_recipes: dict[str, WeightRecipe] = {}
+                            cand_gm, cand_w_names, cand_act_ex, cand_w_ex = _materialize_candidate_fx(
+                                cand,
+                                island,
+                                lifted.eg,
+                                lifted.act_inputs,
+                                len(site.output_names),
+                                base_weights,
+                                cand_recipes,
+                                site.site_id,
+                                c_idx,
+                                opaque_fx_nodes=lifted.opaque_fx_nodes,
+                                modules=lifted.modules,
+                            )
+                            cand_graph = _export_subgraph_to_onnx(
+                                cand_gm,
+                                cand_w_names,
+                                cand_act_ex,
+                                cand_w_ex,
+                                profile.opset_version,
+                                f"{site.site_id}_c{c_idx}",
+                                downcast_fp64_trig=not profile.supports_fp64_trig,
+                            )
+                            cand_out_types = [o.type.tensor_type.elem_type for o in cand_graph.output]
+                            if cand_out_types != base_out_types:
+                                continue
+                            cand_sig = _canonical_graph_signature(
+                                cand_graph, {**recipe_table, **cand_recipes}
+                            )
+                            if cand_sig in seen_graph_sigs:
+                                continue
+                            seen_graph_sigs.add(cand_sig)
+                            site_recipes.update(cand_recipes)
+                            recipe_table.update(cand_recipes)
+                            candidates_graphs.append(cand_graph)
+                            cv_list = [float(x) for x in cand.cost_vec]
+                            struct_graphs.append((cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())))
+                            meta_entry: dict[str, Any] = {
+                                "is_baseline": False,
+                                "cost_vec": cv_list,
+                                "exact": bool(cand.exact),
+                                "expansions": int(cand.expansions),
+                            }
+                            if portable:
+                                meta_entry["dialect"] = "fp32_struct"
+                            if use_surrogate:
+                                from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
+
+                                meta_entry["surrogate_delta"] = float(
+                                    cost_surrogate.predict_delta(
+                                        SurrogateCostVec(*cand.cost_vec)
+                                    )
+                                )
+                            candidate_meta.append(meta_entry)
+                        except (ValueError, RuntimeError):
+                            continue
+            elif site.site_id in search_results:
+                island, pareto = search_results[site.site_id]
+                if island is not None and island.nodes and island.roots and pareto:
+                    candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
+
+            if use_calib_stats and (not struct_graphs or base_w_names == lifted.weight_names):
+                tmpl_struct_list = [
+                    (s_g, dict(s_m), list(s_cv), set(s_w))
+                    for (s_g, s_cv, s_w), s_m in zip(struct_graphs, candidate_meta[1:])
+                ]
+                struct_template_cache[cache_key] = (
+                    base_graph,
+                    dict(candidate_meta[0]),
+                    tmpl_struct_list,
+                    list(base_w_names),
+                    list(site_recipes.items()),
+                )
 
         if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
             # Always emit precision candidates on base_graph first so structural
@@ -5543,7 +5609,9 @@ def export_ponnx(
                             )
                         candidate_meta.append(prec_meta)
 
-        if len(candidates_graphs) == 1 or base_w_names == lifted.weight_names:
+        if (not used_struct_template) and (
+            len(candidates_graphs) == 1 or base_w_names == lifted.weight_names
+        ):
             group_cache[cache_key] = (
                 candidates_graphs,
                 candidate_meta,
