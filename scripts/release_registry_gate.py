@@ -1137,6 +1137,31 @@ def _collect_external_locations(model_or_graph: Any, seen: set[str]) -> None:
         seen.add(rel_loc)
 
 
+_AV_ONNX_FILENAME_HINTS: dict[str, str] = {
+    "sparsedrive_backbone": "sparsedrive_backbone.onnx",
+    "diffusion_planner_encoder": "diffusion_planner_encoder.onnx",
+    "bevformer_tiny": "bevformer_tiny_fixed.onnx",
+    "uniad_stage6": "engines/stage6.onnx",
+    "openpilot_supercombo": "0468a55e-bf03-45c9-a32e-e5d05f42b412/24576/big_driving_supercombo.onnx",
+}
+
+
+def _collect_base_choices(ponnx_model: Any) -> dict[str, int]:
+    """Return baseline choice index ``0`` for every ``choice_group_id`` in *ponnx_model*."""
+    from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
+
+    base_choices: dict[str, int] = {}
+    for node in ponnx_model.graph.node:
+        if node.op_type == CHOICE_SITE_OP and node.domain == PONNX_DOMAIN:
+            gid = next(
+                (a.s.decode("utf-8") for a in node.attribute if a.name == "choice_group_id"),
+                "",
+            )
+            if gid and gid not in base_choices:
+                base_choices[gid] = 0
+    return base_choices
+
+
 def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
     """Explicit adapter for external ONNX AV repos (requires ``huggingface_hub``)."""
     from pathlib import PurePosixPath
@@ -1153,9 +1178,12 @@ def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
     onnx_files = [f for f in list_repo_files(repo) if f.endswith(".onnx")]
     if not onnx_files:
         raise RuntimeError(f"No .onnx file found in Hugging Face repo {repo!r} for {entry['key']!r}")
+    hint = _AV_ONNX_FILENAME_HINTS.get(entry["key"])
     key_stem = entry["key"].lower()
     matched = [f for f in onnx_files if key_stem in Path(f).stem.lower()]
-    if len(matched) == 1:
+    if hint is not None and hint in onnx_files:
+        chosen = hint
+    elif len(matched) == 1:
         chosen = matched[0]
     elif len(matched) > 1:
         raise RuntimeError(
@@ -1399,6 +1427,19 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
 
         full = AutoModel.from_pretrained(repo).eval()
         inner = getattr(full, "encoder", full).eval()
+        is_token_encoder = "chronos" in repo.lower() or hasattr(inner, "embed_tokens")
+
+        class _TsTokenWrap(nn.Module):
+            def __init__(self, m: Any) -> None:
+                super().__init__()
+                self.m = m
+
+            def forward(self, input_ids: Any) -> Any:
+                out = self.m(input_ids=input_ids)
+                return out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        if is_token_encoder:
+            return _TsTokenWrap(inner).eval(), (torch.randint(0, 1000, shape, dtype=torch.long),)
 
         class _TsWrap(nn.Module):
             def __init__(self, m: Any) -> None:
@@ -1467,23 +1508,45 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
                     x = blk(x)
                 return self.out_norm(x)
 
+        if not sa_groups:
+            raise RuntimeError(
+                f"WayFormer checkpoint {ckpt_path} in {repo!r} missing expected "
+                "'perceiver_encoder.self_attn_*.attention.q_proj.weight' keys"
+            )
         wf = _WayFormerEnc(max(len(sa_groups), 2))
         for idx, grp in enumerate(sa_groups[: len(wf.blocks)]):
             blk = wf.blocks[idx]
             ap = f"{grp}.0.module"
             fp = f"{grp}.1.module"
-            if f"{ap}.norm.weight" in sd and f"{fp}.1.weight" in sd:
-                blk.norm1.weight.data.copy_(sd[f"{ap}.norm.weight"])
-                blk.norm1.bias.data.copy_(sd[f"{ap}.norm.bias"])
-                for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
-                    getattr(blk, proj).weight.data.copy_(sd[f"{ap}.attention.{proj}.weight"])
-                    getattr(blk, proj).bias.data.copy_(sd[f"{ap}.attention.{proj}.bias"])
-                blk.norm2.weight.data.copy_(sd[f"{fp}.0.weight"])
-                blk.norm2.bias.data.copy_(sd[f"{fp}.0.bias"])
-                blk.ffn1.weight.data.copy_(sd[f"{fp}.1.weight"])
-                blk.ffn1.bias.data.copy_(sd[f"{fp}.1.bias"])
-                blk.ffn2.weight.data.copy_(sd[f"{fp}.3.weight"])
-                blk.ffn2.bias.data.copy_(sd[f"{fp}.3.bias"])
+            required_keys = [
+                f"{ap}.norm.weight",
+                f"{ap}.norm.bias",
+                *(f"{ap}.attention.{proj}.weight" for proj in ("q_proj", "k_proj", "v_proj", "o_proj")),
+                *(f"{ap}.attention.{proj}.bias" for proj in ("q_proj", "k_proj", "v_proj", "o_proj")),
+                f"{fp}.0.weight",
+                f"{fp}.0.bias",
+                f"{fp}.1.weight",
+                f"{fp}.1.bias",
+                f"{fp}.3.weight",
+                f"{fp}.3.bias",
+            ]
+            missing = [k for k in required_keys if k not in sd]
+            if missing:
+                raise RuntimeError(
+                    f"WayFormer checkpoint {ckpt_path} in {repo!r} missing required keys "
+                    f"for {grp!r}: {missing}"
+                )
+            blk.norm1.weight.data.copy_(sd[f"{ap}.norm.weight"])
+            blk.norm1.bias.data.copy_(sd[f"{ap}.norm.bias"])
+            for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                getattr(blk, proj).weight.data.copy_(sd[f"{ap}.attention.{proj}.weight"])
+                getattr(blk, proj).bias.data.copy_(sd[f"{ap}.attention.{proj}.bias"])
+            blk.norm2.weight.data.copy_(sd[f"{fp}.0.weight"])
+            blk.norm2.bias.data.copy_(sd[f"{fp}.0.bias"])
+            blk.ffn1.weight.data.copy_(sd[f"{fp}.1.weight"])
+            blk.ffn1.bias.data.copy_(sd[f"{fp}.1.bias"])
+            blk.ffn2.weight.data.copy_(sd[f"{fp}.3.weight"])
+            blk.ffn2.bias.data.copy_(sd[f"{fp}.3.bias"])
         return wf.eval(), (torch.randn(*shape, dtype=torch.float32),)
 
     if loader == "slam_keypoint":
@@ -1596,7 +1659,13 @@ def _cmd_export(args: argparse.Namespace) -> int:
     for entry in entries:
         model, inputs = _load_real_model_and_inputs(entry)
         if isinstance(model, onnx.ModelProto):
-            ponnx_model, _ = export_ponnx(model, inputs or None)
+            from markat.ponnx.onnx_importer import import_onnx_to_ponnx
+
+            ponnx_model, _ = import_onnx_to_ponnx(
+                model,
+                precision_choices=("fp16", "int8_dynamic", "int8_qdq"),
+                max_chunk_nodes=64,
+            )
         else:
             ponnx_model, _ = export_ponnx(
                 model,
@@ -1623,7 +1692,11 @@ def _cmd_export(args: argparse.Namespace) -> int:
         else:
             ponnx_path.write_bytes(ponnx_model.SerializeToString())
 
-        base_onnx, _ = materialize_onnx(ponnx_model, {})
+        base_onnx, _ = materialize_onnx(
+            ponnx_model,
+            _collect_base_choices(ponnx_model),
+            base_dir=out_dir,
+        )
         init_names = {init.name for init in base_onnx.graph.initializer if init.name}
         graph_inputs = [vi.name for vi in base_onnx.graph.input if vi.name not in init_names]
         if inputs:
@@ -1809,17 +1882,7 @@ def _cmd_local(args: argparse.Namespace) -> int:
             ponnx_model = onnx.load(str(ponnx_path), load_external_data=False)
             npz = np.load(str(feed_path))
             feed = {name: npz[name] for name in npz.files}
-            from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
-
-            base_choices: dict[str, int] = {}
-            for _node in ponnx_model.graph.node:
-                if _node.op_type == CHOICE_SITE_OP and _node.domain == PONNX_DOMAIN:
-                    _gid = next(
-                        (a.s.decode("utf-8") for a in _node.attribute if a.name == "choice_group_id"),
-                        "",
-                    )
-                    if _gid and _gid not in base_choices:
-                        base_choices[_gid] = 0
+            base_choices = _collect_base_choices(ponnx_model)
             base_onnx, _ = materialize_onnx(ponnx_model, base_choices, base_dir=args.ponnx_dir)
             base_src, _ = _save_or_bytes_source(base_onnx, tmp_path, f"{key}_base")
             base_path_src: str | bytes | None = None
@@ -1871,8 +1934,12 @@ def _cmd_local(args: argparse.Namespace) -> int:
                     expected_ep = EXACT_NATIVE_EPS[backend]
                     if expected_ep == "OpenVINOExecutionProvider":
                         from markat.backends.probe import maybe_add_openvino_win_libs
+                        from markat.benchmark.oracle import _inline_external_data_for_openvino
 
                         maybe_add_openvino_win_libs([expected_ep])
+                        win_src = _inline_external_data_for_openvino(
+                            win_src, "OpenVINOExecutionProvider"
+                        )
                     sess_opts = ort.SessionOptions()
                     sess_opts.enable_profiling = True
                     sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")

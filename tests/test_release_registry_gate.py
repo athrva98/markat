@@ -488,3 +488,222 @@ def test_colab_dispatch_runs_stop_even_when_exec_raises(
         gate.validate_colab_target("B200", None)
     with pytest.raises(ValueError, match="Unsupported Colab TPU"):
         gate.validate_colab_target(None, "v2")
+
+
+def test_cmd_export_materializes_choice_sites_without_key_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import onnx
+    import torch
+    import torch.nn as nn
+    from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
+
+    manifest_path = _write_manifest(
+        tmp_path / "manifest.yaml",
+        {
+            "schema": gate.MANIFEST_SCHEMA,
+            "models": [
+                {
+                    "key": "seq_mlp",
+                    "repo": "org/seq-mlp",
+                    "domain": "vision_backbone",
+                    "loader": "timm",
+                    "input_shape": [1, 16],
+                    "min_sqnr_db": 35.0,
+                    "min_cosine": 0.999,
+                    "required_backends": ["cpu"],
+                    "colab_gpu": "T4",
+                    "notes": "regression test for _collect_base_choices",
+                }
+            ],
+        },
+    )
+    torch.manual_seed(0)
+    mod = nn.Sequential(nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 16)).eval()
+    monkeypatch.setattr(
+        gate,
+        "_load_real_model_and_inputs",
+        lambda _entry: (mod, (torch.randn(1, 16, dtype=torch.float32),)),
+    )
+    out_dir = tmp_path / "exported"
+    rc = gate._cmd_export(
+        gate._parse_args(
+            ["--mode", "export", "--manifest", str(manifest_path), "--out-dir", str(out_dir)]
+        )
+    )
+    assert rc == 0
+    ponnx_path = out_dir / "seq_mlp.ponnx"
+    assert ponnx_path.is_file()
+    assert (out_dir / "seq_mlp_feed.npz").is_file()
+    pm = onnx.load(str(ponnx_path))
+    has_site = any(
+        n.op_type == CHOICE_SITE_OP and n.domain == PONNX_DOMAIN for n in pm.graph.node
+    )
+    assert has_site is True
+    base_choices = gate._collect_base_choices(pm)
+    assert len(base_choices) >= 1
+    assert all(v == 0 for v in base_choices.values())
+
+
+def test_cmd_export_dispatches_onnx_proto_to_import_onnx_to_ponnx(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper
+
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    w_init = helper.make_tensor("w", TensorProto.FLOAT, [4, 4], np.eye(4, dtype=np.float32).ravel())
+    node = helper.make_node("MatMul", ["x", "w"], ["y"])
+    graph = helper.make_graph([node], "mm_graph", [x_vi], [y_vi], [w_init])
+    model_proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+
+    manifest_path = _write_manifest(
+        tmp_path / "manifest.yaml",
+        {
+            "schema": gate.MANIFEST_SCHEMA,
+            "models": [
+                {
+                    "key": "raw_onnx_mm",
+                    "repo": "org/raw-onnx",
+                    "domain": "av_backbone",
+                    "loader": "av_onnx",
+                    "input_shape": [1, 4],
+                    "min_sqnr_db": 35.0,
+                    "min_cosine": 0.999,
+                    "required_backends": ["cpu"],
+                    "colab_gpu": "T4",
+                    "notes": "regression test for import_onnx_to_ponnx dispatch",
+                }
+            ],
+        },
+    )
+    captured: dict[str, Any] = {}
+    import markat.ponnx.onnx_importer as onnx_importer
+
+    real_import = onnx_importer.import_onnx_to_ponnx
+
+    def _spy_import(model: Any, **kwargs: Any) -> Any:
+        captured["kwargs"] = dict(kwargs)
+        return real_import(model, **kwargs)
+
+    monkeypatch.setattr(onnx_importer, "import_onnx_to_ponnx", _spy_import)
+    monkeypatch.setattr(
+        gate, "_load_real_model_and_inputs", lambda _entry: (model_proto, ())
+    )
+    out_dir = tmp_path / "exported_onnx"
+    rc = gate._cmd_export(
+        gate._parse_args(
+            ["--mode", "export", "--manifest", str(manifest_path), "--out-dir", str(out_dir)]
+        )
+    )
+    assert rc == 0
+    assert captured["kwargs"] == {
+        "precision_choices": ("fp16", "int8_dynamic", "int8_qdq"),
+        "max_chunk_nodes": 64,
+    }
+    assert (out_dir / "raw_onnx_mm.ponnx").is_file()
+    assert (out_dir / "raw_onnx_mm_feed.npz").is_file()
+
+
+@pytest.mark.parametrize(
+    ("key", "repo", "repo_files", "expected_filename"),
+    [
+        (
+            "uniad_stage6",
+            "PeterBaker/uniad-trt-model",
+            ["engines/stage1.onnx", "engines/stage6.onnx"],
+            "engines/stage6.onnx",
+        ),
+        (
+            "openpilot_supercombo",
+            "commaai/openpilot_driving_models",
+            [
+                "0468a55e-bf03-45c9-a32e-e5d05f42b412/24576/big_driving_supercombo.onnx",
+                "1365126a-e71e-4778-be00-8ab92dc82c09/12864/big_driving_supercombo.onnx",
+            ],
+            "0468a55e-bf03-45c9-a32e-e5d05f42b412/24576/big_driving_supercombo.onnx",
+        ),
+    ],
+)
+def test_load_external_onnx_adapter_uses_filename_hints(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    key: str,
+    repo: str,
+    repo_files: list[str],
+    expected_filename: str,
+) -> None:
+    import types
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper
+
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])
+    w_init = helper.make_tensor("w", TensorProto.FLOAT, [2, 2], np.eye(2, dtype=np.float32).ravel())
+    graph = helper.make_graph([helper.make_node("MatMul", ["x", "w"], ["y"])], "g", [x_vi], [y_vi], [w_init])
+    proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+
+    downloaded: list[str] = []
+
+    def _fake_download(repo_id: str, filename: str, local_dir: str) -> str:
+        assert repo_id == repo
+        downloaded.append(filename)
+        dst = Path(local_dir) / filename
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(proto.SerializeToString())
+        return str(dst)
+
+    fake_hf = types.SimpleNamespace(
+        list_repo_files=lambda r: list(repo_files) if r == repo else [],
+        hf_hub_download=_fake_download,
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    loaded_proto, loaded_inputs = gate._load_external_onnx_adapter({"key": key, "repo": repo})
+    assert isinstance(loaded_proto, onnx.ModelProto)
+    assert loaded_inputs == ()
+    assert downloaded == [expected_filename]
+
+
+def test_av_wayformer_raises_on_missing_checkpoint_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import types
+    import torch
+
+    ckpt_empty = tmp_path / "empty.ckpt"
+    torch.save({"state_dict": {"unrelated.weight": torch.zeros(1)}}, ckpt_empty)
+    fake_hf = types.SimpleNamespace(hf_hub_download=lambda *_a, **_k: str(ckpt_empty))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    with pytest.raises(RuntimeError, match="missing expected"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "wayformer_perceiver_b16",
+                "repo": "GALLERVICH/WayFormer-head",
+                "loader": "av_wayformer",
+                "input_shape": [1, 4, 256],
+            }
+        )
+
+    ckpt_partial = tmp_path / "partial.ckpt"
+    torch.save(
+        {
+            "state_dict": {
+                "perceiver_encoder.self_attn_0.0.module.attention.q_proj.weight": torch.zeros(256, 256)
+            }
+        },
+        ckpt_partial,
+    )
+    fake_hf_partial = types.SimpleNamespace(hf_hub_download=lambda *_a, **_k: str(ckpt_partial))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_partial)
+    with pytest.raises(RuntimeError, match="missing required keys"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "wayformer_perceiver_b16",
+                "repo": "GALLERVICH/WayFormer-head",
+                "loader": "av_wayformer",
+                "input_shape": [1, 4, 256],
+            }
+        )
