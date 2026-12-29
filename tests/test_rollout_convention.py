@@ -298,8 +298,13 @@ def test_exported_schedule_and_runner_follow_declared_convention(tmp_path: Path)
 
 
 def test_runner_header_legacy_schedules_and_inconsistent_fields() -> None:
+    with pytest.raises(ValueError, match="scene_cache_tensors entry must define a non-None 'shape'"):
+        _generate_cpp20_runner_header(
+            {"num_steps": 4, "dt": 0.25, "scene_cache_tensors": [{}]}
+        )
+
     legacy_zero = _generate_cpp20_runner_header(
-        {"num_steps": 4, "dt": 0.25, "scene_cache_tensors": [{}]}
+        {"num_steps": 4, "dt": 0.25, "scene_cache_tensors": [{"shape": [1, 4]}]}
     )
     constants = _runner_constants(legacy_zero)
     assert constants == {"kStartTime": 0.0, "kEndTime": 1.0, "kStepDt": 0.25}
@@ -312,7 +317,7 @@ def test_runner_header_legacy_schedules_and_inconsistent_fields() -> None:
         {
             "num_steps": 4,
             "dt": 0.25,
-            "scene_cache_tensors": [{}],
+            "scene_cache_tensors": [{"shape": [1, 4]}],
             "promoted_constant_tensors": [
                 {"step_initializer": "cached_scene_0", "shape": [4], "source": "step_initializer"},
                 {"step_initializer": "cached_scene_2", "shape": [4], "source": "step_initializer"},
@@ -322,7 +327,7 @@ def test_runner_header_legacy_schedules_and_inconsistent_fields() -> None:
     assert "kNumSceneCacheBuffers = 1" in promoted_header
 
     legacy_one = _generate_cpp20_runner_header(
-        {"num_steps": 4, "dt": -0.25, "scene_cache_tensors": [{}]}
+        {"num_steps": 4, "dt": -0.25, "scene_cache_tensors": [{"shape": [1, 4]}]}
     )
     constants = _runner_constants(legacy_one)
     assert constants == {"kStartTime": 1.0, "kEndTime": 0.0, "kStepDt": -0.25}

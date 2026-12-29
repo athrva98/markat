@@ -69,7 +69,7 @@ def _run_head_restructure(
         monkeypatch.delenv("MARKAT_SDPA_HEAD_RESTRUCTURE", raising=False)
     else:
         monkeypatch.setenv("MARKAT_SDPA_HEAD_RESTRUCTURE", env_value)
-    gm = ingest_model(copy.deepcopy(model), example_inputs=inputs, frontend="symbolic")
+    gm = ingest_model(copy.deepcopy(model), example_inputs=inputs, frontend="fx")
     propagate_metadata(gm, example_inputs=inputs)
     with torch.no_grad():
         ref = gm(*inputs)
@@ -153,7 +153,7 @@ def test_sdpa_head_restructure_opt_out(monkeypatch: pytest.MonkeyPatch, opt_out:
     assert torch.allclose(ref, out, atol=1e-5, rtol=1e-5)
 
     gqa = _HeadSplitAttention(dim=32, heads=4, kv_heads=2, is_causal=False, scale=0.125).eval()
-    gm_gqa = ingest_model(copy.deepcopy(gqa), example_inputs=(x,), frontend="symbolic")
+    gm_gqa = ingest_model(copy.deepcopy(gqa), example_inputs=(x,), frontend="fx")
     sdpa_node = next(
         n for n in gm_gqa.graph.nodes if n.op == "call_function" and n.target is F.scaled_dot_product_attention
     )

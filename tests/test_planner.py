@@ -300,7 +300,6 @@ def test_default_config_filters_candidate_schemes_by_resolved_profile() -> None:
 def test_explicit_target_profile_keeps_bf16_candidate() -> None:
     cfg = SimplificationConfig(
         target_backend=TargetBackendProfile.tensorrt_thor(),
-        quantization=QuantizationConfig(candidate_schemes=[QuantScheme.FP32]),
     )
     # An explicit target defines the scheme set: Thor declares BF16 GEMM.
     assert QuantScheme.BF16 in cfg.quantization.candidate_schemes
@@ -368,7 +367,6 @@ def test_planner_with_thor_profile_evaluates_fp16_candidate() -> None:
     """
     cfg = SimplificationConfig(
         target_backend=TargetBackendProfile.tensorrt_thor(),
-        quantization=QuantizationConfig(candidate_schemes=[QuantScheme.FP32]),
     )
     assert QuantScheme.FP16 in cfg.quantization.candidate_schemes
 

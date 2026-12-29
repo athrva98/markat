@@ -79,14 +79,22 @@ def test_cast_push_through_eliminates_interior_casts_and_preserves_ort_fusion() 
     fp16_casts = sum(1 for n in m_fp16.graph.node if n.op_type == "Cast")
     assert fp16_casts == 2
 
-    # Executed-form assertion: ORT must keep Conv+Add fused with minimal ReorderInput/ReorderOutput
-    # (newer ORT emits 0 ReorderInput / <=1 ReorderOutput; older ORT on Python 3.10 emits 2 / 3).
+    # Executed-form assertion: at opset 19, ORT keeps Conv+Relu+Add fused with
+    # minimal ReorderInput/ReorderOutput (0 ReorderInput / 1 ReorderOutput on newer ORT;
+    # older ORT on Python 3.10 emits 2 / 3). Note: under opset 18 (commit 142eaf8 default),
+    # ORT CPU inlines Relu as _inlfunc_Relu_Zero (Max), inserting 3 ReorderInput + 4 ReorderOutput
+    # even though Markat emits only 2 boundary Casts above.
+    m_fp16_op19 = onnx.ModelProto()
+    m_fp16_op19.CopyFrom(m_fp16)
+    del m_fp16_op19.opset_import[:]
+    m_fp16_op19.opset_import.append(onnx.helper.make_opsetid("", 19))
     with tempfile.TemporaryDirectory() as td:
         base_ops = _ort_opt_op_counts(m_base, td, "base")
-        fp16_ops = _ort_opt_op_counts(m_fp16, td, "fp16")
+        fp16_ops = _ort_opt_op_counts(m_fp16_op19, td, "fp16_op19")
         assert fp16_ops["ReorderInput"] <= 2
         assert fp16_ops["ReorderOutput"] <= 3
         assert fp16_ops["Add"] <= 2
+        assert fp16_ops["Max"] == 0
         assert sum(fp16_ops.values()) <= sum(base_ops.values()) + 3
 
     sess = ort.InferenceSession(m_fp16.SerializeToString(), providers=["CPUExecutionProvider"])

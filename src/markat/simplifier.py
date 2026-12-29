@@ -8,13 +8,14 @@ from __future__ import annotations
 import copy
 import time
 from typing import Any, Sequence
+import warnings
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
 
 from markat.calibration.profiler import CalibrationProfiler, _output_reference_tensor
-from markat.config import SimplificationConfig
+from markat.config import _LEGACY_MODE_DEPRECATION_MSG, SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import (
     ALLOCATOR_META,
@@ -308,6 +309,15 @@ class MarkatSimplifier:
         disables the listed graph-rewrite keys and forces the listed layers
         back to FP32 while replaying the pipeline. ``None`` runs every pass.
         """
+        if (
+            not self.config.unified_egraph_mode or not self.config.algebraic.unified_egraph_mode
+        ) and not self.config.algebraic._legacy_mode_warned:
+            self.config.algebraic._legacy_mode_warned = True
+            warnings.warn(
+                _LEGACY_MODE_DEPRECATION_MSG,
+                DeprecationWarning,
+                stacklevel=2,
+            )
         norm_example = _normalize_input_tuple(example_inputs)
         cal_batches = _normalize_calibration_batches(calibration_data, norm_example)
         if norm_example is None and cal_batches:

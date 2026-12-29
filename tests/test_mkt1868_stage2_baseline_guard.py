@@ -11,6 +11,8 @@ from markat.resolve.stage2 import resolve_whole_graph
 
 
 class _FakeOracle:
+    ep_name = "CPUExecutionProvider"
+
     def __init__(self, latencies_by_node_count: dict[int, float]) -> None:
         self._lat = latencies_by_node_count
         self.profile_flags: list[bool] = []

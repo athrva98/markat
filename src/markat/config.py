@@ -160,6 +160,15 @@ class StructuralConfig:
     zero_threshold: float = 1e-7
 
 
+_DEFAULT_CANDIDATE_SCHEMES: tuple[QuantScheme, ...] = (
+    QuantScheme.FP32,
+    QuantScheme.BF16,
+    QuantScheme.INT8_STATIC_QDQ,
+    QuantScheme.INT8_DYNAMIC,
+    QuantScheme.INT8_WEIGHT_ONLY,
+)
+
+
 @dataclass
 class QuantizationConfig:
     """Settings for SmoothQuant/Hadamard outlier algebra and kinematic-safe quantization.
@@ -307,17 +316,20 @@ class SimplificationConfig:
             self.structural.min_block_sparsity = max(
                 self.structural.min_block_sparsity, tb.fmha_min_block_sparsity
             )
-            allowed = set(tb.allowed_schemes)
-            intersected = [
-                scheme for scheme in self.quantization.candidate_schemes if scheme in allowed
-            ]
-            if not intersected:
-                raise ValueError(
-                    f"No requested candidate_schemes {self.quantization.candidate_schemes!r} "
-                    f"are permitted by target backend {tb.name!r} "
-                    f"(allowed: {tb.allowed_schemes!r})"
-                )
-            self.quantization.candidate_schemes = intersected
+            if tuple(self.quantization.candidate_schemes) == _DEFAULT_CANDIDATE_SCHEMES:
+                self.quantization.candidate_schemes = list(tb.allowed_schemes)
+            else:
+                allowed = set(tb.allowed_schemes)
+                intersected = [
+                    scheme for scheme in self.quantization.candidate_schemes if scheme in allowed
+                ]
+                if not intersected:
+                    raise ValueError(
+                        f"No requested candidate_schemes {self.quantization.candidate_schemes!r} "
+                        f"are permitted by target backend {tb.name!r} "
+                        f"(allowed: {tb.allowed_schemes!r})"
+                    )
+                self.quantization.candidate_schemes = intersected
             if (
                 self.algebraic.egraph_max_peak_memory_bytes is None
                 and tb.max_peak_memory_bytes is not None
