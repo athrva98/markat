@@ -4171,10 +4171,18 @@ def _saturate_egraph_island(eg_obj: Any, rules: list[Any], config: AlgebraicConf
     """Run stratified (Tier 1 -> Tier 2) or standard saturation on one island."""
     if getattr(config, "unified_egraph_mode", False) and hasattr(eg_obj, "saturate_stratified"):
         total_limit = max(1, int(config.egraph_node_limit))
+        base_nodes = 0
+        num_nodes_fn = getattr(eg_obj, "num_nodes", None)
+        if callable(num_nodes_fn):
+            base_nodes = int(num_nodes_fn())
+        if total_limit <= base_nodes:
+            tier1_limit = total_limit
+        else:
+            tier1_limit = base_nodes + max(1, (total_limit - base_nodes) // 2)
         return eg_obj.saturate_stratified(
             rules,
             tier1_max_iterations=config.egraph_max_iterations,
-            tier1_node_limit=total_limit,
+            tier1_node_limit=tier1_limit,
             tier2_max_iterations=config.egraph_max_iterations,
             tier2_node_limit=total_limit,
         )

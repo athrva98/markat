@@ -249,7 +249,7 @@ def _export_and_check(
     rollout: HoistedDiffusionRollout,
     convention: str | None,
     expected: float,
-) -> None:
+) -> dict[str, object]:
     x0 = torch.zeros(2, 3)
     scene = torch.ones(2, 3)
     kwargs: dict[str, object] = {}
@@ -285,16 +285,22 @@ def _export_and_check(
     assert "kStartTime + static_cast<float>(k) * ControlLoopSchedule::kStepDt" in header
     assert "action_buffer[i] += ControlLoopSchedule::kStepDt * velocity_scratch[i];" in header
     assert _simulate_from_constants(constants["kStartTime"], constants["kStepDt"], 4) == expected
+    return schedule
 
 
 def test_exported_schedule_and_runner_follow_declared_convention(tmp_path: Path) -> None:
     # Declared on the rollout instance; export inherits it.
-    _export_and_check(tmp_path, "one", _analytic_rollout("noise_at_one"), None, -1.625)
+    sched_one = _export_and_check(tmp_path, "one", _analytic_rollout("noise_at_one"), None, -1.625)
+    assert sched_one["convention"] == "noise_at_one"
     # Historical default is unchanged, including the positive signed dt.
-    _export_and_check(tmp_path, "zero", _analytic_rollout("noise_at_zero"), None, 1.375)
+    sched_zero = _export_and_check(tmp_path, "zero", _analytic_rollout("noise_at_zero"), None, 1.375)
+    assert sched_zero["convention"] == "noise_at_zero"
     # Explicit export-time declaration overrides the instance default and
     # the ORT verification loop follows it (its fidelity stays high).
-    _export_and_check(tmp_path, "override", _analytic_rollout("noise_at_zero"), "noise_at_one", -1.625)
+    sched_override = _export_and_check(
+        tmp_path, "override", _analytic_rollout("noise_at_zero"), "noise_at_one", -1.625
+    )
+    assert sched_override["convention"] == "noise_at_one"
 
 
 def test_runner_header_legacy_schedules_and_inconsistent_fields() -> None:

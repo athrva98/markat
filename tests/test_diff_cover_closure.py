@@ -931,10 +931,11 @@ def test_exporter_whole_site_precision_dtype_inference_and_fp16_overflow() -> No
         act_input_names=["x", "img", "img2d", "str_in"],
         weight_names_set={"ovf_w", "w_ok"},
     )
-    assert cand is not None
     # Overflowing initializer must remain FLOAT32 rather than becoming Inf in FP16.
-    ovf_node = next(n for n in cand.node if n.op_type == "Add" and "ovf_w" in n.input)
-    assert ovf_node is not None
+    ovf_nodes = [n for n in cand.node if n.op_type == "Add" and "ovf_w" in n.input]
+    assert len(ovf_nodes) == 1
+    ovf_inits = [i for i in cand.initializer if i.name == "ovf_w"]
+    assert len(ovf_inits) == 1 and ovf_inits[0].data_type == TensorProto.FLOAT
 
 
 # ---------------------------------------------------------------------------
