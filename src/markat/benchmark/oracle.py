@@ -1204,7 +1204,20 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
     ``Max``/``Min`` sequences back into single TPU kernels.
     """
     has_target = any(
-        n.op_type in ("LayerNormalization", "Clip", "IsNaN", "HardSwish", "GreaterOrEqual", "LessOrEqual", "Tile", "Pad", "Conv")
+        n.op_type
+        in (
+            "LayerNormalization",
+            "Clip",
+            "IsNaN",
+            "HardSwish",
+            "HardSigmoid",
+            "GreaterOrEqual",
+            "LessOrEqual",
+            "Tile",
+            "Pad",
+            "Slice",
+            "Conv",
+        )
         for n in model_proto.graph.node
     )
     if not has_target:
@@ -1616,6 +1629,85 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             new_nodes.append(onnx.helper.make_node("Max", [add_h, const_names["zero"]], [lo_c], name=f"{prefix}_max_n"))
             new_nodes.append(onnx.helper.make_node("Min", [lo_c, const_names["one"]], [hi_c], name=f"{prefix}_min_n"))
             new_nodes.append(onnx.helper.make_node("Mul", [x_in, hi_c], [out_name], name=f"{prefix}_out_n"))
+        elif node.op_type == "HardSigmoid" and node.input and node.output:
+            x_in = node.input[0]
+            out_name = node.output[0]
+            alpha = 0.2
+            beta = 0.5
+            for attr in node.attribute:
+                if attr.name == "alpha":
+                    alpha = float(attr.f)
+                elif attr.name == "beta":
+                    beta = float(attr.f)
+            x_dt = tensor_dtypes.get(x_in, onnx.TensorProto.FLOAT)
+            tensor_dtypes[out_name] = x_dt
+            prefix = f"{node.name or f'hardsigmoid_{eps_counter}'}_decomp"
+            eps_counter += 1
+            const_specs = (
+                ("alpha", alpha),
+                ("beta", beta),
+                ("zero", 0.0),
+                ("one", 1.0),
+            )
+            const_names: dict[str, str] = {}
+            for cname, cval in const_specs:
+                tname = f"{prefix}_{cname}"
+                const_names[cname] = tname
+                if x_dt == onnx.TensorProto.FLOAT16:
+                    patched.graph.initializer.append(
+                        onnx.numpy_helper.from_array(np.array(cval, dtype=np.float16), name=tname)
+                    )
+                elif x_dt == onnx.TensorProto.DOUBLE:
+                    patched.graph.initializer.append(
+                        onnx.numpy_helper.from_array(np.array(cval, dtype=np.float64), name=tname)
+                    )
+                elif x_dt == onnx.TensorProto.BFLOAT16:
+                    f32_name = f"{tname}_f32"
+                    patched.graph.initializer.append(
+                        onnx.numpy_helper.from_array(np.array(cval, dtype=np.float32), name=f32_name)
+                    )
+                    new_nodes.append(
+                        onnx.helper.make_node("Cast", [f32_name], [tname], name=f"{tname}_cast", to=onnx.TensorProto.BFLOAT16)
+                    )
+                else:
+                    patched.graph.initializer.append(
+                        onnx.numpy_helper.from_array(np.array(cval, dtype=np.float32), name=tname)
+                    )
+            mul_a = f"{prefix}_mul_a"
+            add_b = f"{prefix}_add_b"
+            hi_c = f"{prefix}_hi"
+            for tmp_n in (mul_a, add_b, hi_c):
+                tensor_dtypes[tmp_n] = x_dt
+            new_nodes.append(onnx.helper.make_node("Mul", [x_in, const_names["alpha"]], [mul_a], name=f"{prefix}_mul_a_n"))
+            new_nodes.append(onnx.helper.make_node("Add", [mul_a, const_names["beta"]], [add_b], name=f"{prefix}_add_b_n"))
+            new_nodes.append(onnx.helper.make_node("Min", [add_b, const_names["one"]], [hi_c], name=f"{prefix}_min_n"))
+            new_nodes.append(onnx.helper.make_node("Max", [hi_c, const_names["zero"]], [out_name], name=f"{prefix}_max_n"))
+        elif node.op_type == "Slice" and len(node.input) >= 3 and node.output:
+            in_dt = tensor_dtypes.get(node.input[0])
+            if in_dt is not None and node.output[0] not in tensor_dtypes:
+                tensor_dtypes[node.output[0]] = in_dt
+            patched_slice = node
+            for idx, role in ((1, "starts"), (2, "ends")):
+                inp_name = node.input[idx]
+                arr_raw = init_arrays.get(inp_name)
+                if arr_raw is None:
+                    continue
+                arr_np = np.asarray(arr_raw)
+                if arr_np.dtype.kind not in ("i", "u"):
+                    continue
+                if np.any(arr_np > 2147483647) or np.any(arr_np < -2147483648):
+                    if patched_slice is node:
+                        patched_slice = onnx.NodeProto()
+                        patched_slice.CopyFrom(node)
+                    clamped_name = f"{node.name or f'slice_{eps_counter}'}_x32_{role}_{eps_counter}"
+                    eps_counter += 1
+                    clamped_arr = np.clip(arr_np, -2147483648, 2147483647).astype(np.int64)
+                    patched.graph.initializer.append(
+                        onnx.numpy_helper.from_array(clamped_arr, name=clamped_name)
+                    )
+                    init_arrays[clamped_name] = clamped_arr
+                    patched_slice.input[idx] = clamped_name
+            new_nodes.append(patched_slice)
         elif node.op_type == "GreaterOrEqual" and len(node.input) >= 2 and node.output:
             a_in, b_in = node.input[0], node.input[1]
             out_name = node.output[0]
