@@ -698,6 +698,101 @@ def _lower_isnan_to_not_equal(model: ModelProto) -> int:
     return replaced
 
 
+def _lower_mish_to_softplus_tanh(model: ModelProto) -> int:
+    """Lower ``Mish(x)`` to ``Mul(x, Tanh(Softplus(x)))``.
+
+    OpenVINO EP leaves several ``Mish`` subgraphs on the default CPU EP (triggering
+    ``disable_cpu_ep_fallback="1"`` failures on e.g. ``diffusion_pusht_unet``).
+    Expanding ``Mish`` to its ONNX definition executes strictly on OpenVINO EP
+    with identical semantics across FP32/FP16.
+    """
+    replaced = 0
+
+    def _collect_names(nodes: Sequence[NodeProto], used: set[str]) -> None:
+        for n in nodes:
+            for nm in n.input:
+                if nm:
+                    used.add(nm)
+            for nm in n.output:
+                if nm:
+                    used.add(nm)
+
+    def _unique_name(base: str, used: set[str]) -> str:
+        cand = base
+        idx = 0
+        while cand in used:
+            idx += 1
+            cand = f"{base}_{idx}"
+        used.add(cand)
+        return cand
+
+    def _rewrite_node_list(nodes: Any, used: set[str]) -> int:
+        local = 0
+        new_nodes: list[NodeProto] = []
+        for node in nodes:
+            for attr in node.attribute:
+                if attr.type == AttributeProto.GRAPH:
+                    local += _rewrite_graph(attr.g)
+                elif attr.type == AttributeProto.GRAPHS:
+                    for sub_g in attr.graphs:
+                        local += _rewrite_graph(sub_g)
+            if (
+                node.op_type == "Mish"
+                and node.domain in ("", "ai.onnx")
+                and len(node.input) == 1
+                and len(node.output) == 1
+            ):
+                x_name = node.input[0]
+                y_name = node.output[0]
+                stem = node.name or y_name
+                sp_out = _unique_name(f"{stem}_mish_sp", used)
+                th_out = _unique_name(f"{stem}_mish_th", used)
+                sp_node = helper.make_node(
+                    "Softplus",
+                    [x_name],
+                    [sp_out],
+                    name=_unique_name(f"{stem}_sp", used),
+                )
+                th_node = helper.make_node(
+                    "Tanh",
+                    [sp_out],
+                    [th_out],
+                    name=_unique_name(f"{stem}_th", used),
+                )
+                mul_node = helper.make_node(
+                    "Mul",
+                    [x_name, th_out],
+                    [y_name],
+                    name=_unique_name(f"{stem}_mul", used),
+                )
+                new_nodes.extend((sp_node, th_node, mul_node))
+                local += 1
+            else:
+                new_nodes.append(node)
+        if local > 0:
+            del nodes[:]
+            nodes.extend(new_nodes)
+        return local
+
+    def _rewrite_graph(graph: GraphProto) -> int:
+        used: set[str] = set()
+        for vi in (*graph.input, *graph.output, *graph.value_info):
+            if vi.name:
+                used.add(vi.name)
+        for init in graph.initializer:
+            if init.name:
+                used.add(init.name)
+        _collect_names(graph.node, used)
+        return _rewrite_node_list(graph.node, used)
+
+    replaced += _rewrite_graph(model.graph)
+    for fn in model.functions:
+        used_fn: set[str] = set(fn.input) | set(fn.output)
+        _collect_names(fn.node, used_fn)
+        replaced += _rewrite_node_list(fn.node, used_fn)
+    return replaced
+
+
 def _materialize_winning_recipes(
     model: ModelProto,
     referenced_tensors: set[str],
@@ -1868,6 +1963,7 @@ def materialize_onnx(
         keep_external_data=keep_external_data,
     )
     _lower_isnan_to_not_equal(model)
+    _lower_mish_to_softplus_tanh(model)
 
     final_referenced: set[str] = set()
     _collect_referenced_tensors(model.graph, final_referenced)
