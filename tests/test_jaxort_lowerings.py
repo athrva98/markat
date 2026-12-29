@@ -395,3 +395,90 @@ def test_lower_unsupported_ops_for_jaxort_slice_clamps_int64_max_for_x32() -> No
     ref_c = ort.InferenceSession(model_const.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
     got_c = ort.InferenceSession(lowered_const.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
     np.testing.assert_array_equal(got_c, ref_c)
+
+
+def test_jax_xla_oracle_tpu_defaults_to_high_matmul_precision() -> None:
+    """JaxXlaOracle defaults TPU FP32 matmul precision to 'high', while preserving overrides."""
+    from contextlib import contextmanager
+    from markat.benchmark.oracle import JaxXlaOracle
+
+    events: list[tuple[str, str | None]] = []
+    active_prec: list[str | None] = [None]
+
+    class _FakeJax:
+        @contextmanager
+        def default_matmul_precision(self, prec: str):
+            prev = active_prec[0]
+            active_prec[0] = prec
+            try:
+                yield
+            finally:
+                active_prec[0] = prev
+
+        def devices(self, backend: str):
+            return [f"{backend}:0"]
+
+        def device_put(self, arr, device=None):
+            return arr
+
+        def jit(self, fn):
+            events.append(("jit", active_prec[0]))
+
+            def _wrapped(*args):
+                events.append(("call", active_prec[0]))
+                return fn(*args)
+
+            return _wrapped
+
+    class _FakeConverter:
+        def convert(self, model_proto):
+            events.append(("convert", active_prec[0]))
+            return lambda x: x
+
+    model = _make_model(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+    )
+    feed = {"x": np.array([1.0, -2.0], dtype=np.float32)}
+
+    # TPU defaults to "high" and restores prior precision on exit.
+    events.clear()
+    oracle_tpu = JaxXlaOracle(backend="tpu", jax_module=_FakeJax(), converter_module=_FakeConverter())
+    assert oracle_tpu.matmul_precision == "high"
+    oracle_tpu.run_outputs(model, feed)
+    assert events == [("convert", "high"), ("jit", "high"), ("call", "high")]
+    assert active_prec[0] is None
+
+    # CPU does NOT force "high" unless explicitly requested.
+    events.clear()
+    oracle_cpu = JaxXlaOracle(backend="cpu", jax_module=_FakeJax(), converter_module=_FakeConverter())
+    assert oracle_cpu.matmul_precision is None
+    oracle_cpu.run_outputs(model, feed)
+    assert events == [("convert", None), ("jit", None), ("call", None)]
+
+    # Explicit override on TPU is respected.
+    events.clear()
+    oracle_ovr = JaxXlaOracle(
+        backend="tpu",
+        matmul_precision="default",
+        jax_module=_FakeJax(),
+        converter_module=_FakeConverter(),
+    )
+    assert oracle_ovr.matmul_precision == "default"
+    oracle_ovr.run_outputs(model, feed)
+    assert events == [("convert", "default"), ("jit", "default"), ("call", "default")]
+    assert active_prec[0] is None
+
+    # Explicit opt-in on CPU is respected.
+    events.clear()
+    oracle_cpu_high = JaxXlaOracle(
+        backend="cpu",
+        matmul_precision="high",
+        jax_module=_FakeJax(),
+        converter_module=_FakeConverter(),
+    )
+    assert oracle_cpu_high.matmul_precision == "high"
+    oracle_cpu_high.run_outputs(model, feed)
+    assert events == [("convert", "high"), ("jit", "high"), ("call", "high")]
+    assert active_prec[0] is None

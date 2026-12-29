@@ -12,6 +12,7 @@ t-test / bootstrap latency comparison (:func:`compare_latencies`).
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import gc
 import importlib
@@ -1891,6 +1892,7 @@ class JaxXlaOracle:
         converter_module: Any | None = None,
         profile_dir: Path | str | None = None,
         alpha: float = 0.05,
+        matmul_precision: str | None = None,
     ) -> None:
         _validate_alpha(alpha)
         if converter not in ("auto", "onnx2jax", "jaxonnxruntime"):
@@ -1903,7 +1905,15 @@ class JaxXlaOracle:
         self._converter_module = converter_module
         self.profile_dir = Path(profile_dir) if profile_dir is not None else None
         self.alpha = alpha
+        self.matmul_precision: str | None = (
+            "high" if (matmul_precision is None and backend == "tpu") else matmul_precision
+        )
         self._compiled_cache: dict[tuple[Any, ...], Callable[..., Any]] = {}
+
+    def _matmul_precision_ctx(self, jax_mod: Any) -> contextlib.AbstractContextManager[Any]:
+        if self.matmul_precision is not None and hasattr(jax_mod, "default_matmul_precision"):
+            return jax_mod.default_matmul_precision(self.matmul_precision)
+        return contextlib.nullcontext()
 
     def _load_jax(self) -> Any:
         if self._jax_module is not None:
@@ -2061,14 +2071,16 @@ class JaxXlaOracle:
             except Exception:
                 model_digest = None
         if model_digest is None:
-            forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
-            return jax_mod.jit(forward_fn)
-        cache_key = (model_digest, sig_shapes, str(device), conv_name)
+            with self._matmul_precision_ctx(jax_mod):
+                forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
+                return jax_mod.jit(forward_fn)
+        cache_key = (model_digest, sig_shapes, str(device), conv_name, self.matmul_precision)
         cached = self._compiled_cache.get(cache_key)
         if cached is not None:
             return cached
-        forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
-        jitted_fn = jax_mod.jit(forward_fn)
+        with self._matmul_precision_ctx(jax_mod):
+            forward_fn = self._lower_onnx_to_jax(model_proto, conv_name, conv_mod, jax_args)
+            jitted_fn = jax_mod.jit(forward_fn)
         if len(self._compiled_cache) >= 16:
             self._compiled_cache.pop(next(iter(self._compiled_cache)))
         self._compiled_cache[cache_key] = jitted_fn
@@ -2131,8 +2143,9 @@ class JaxXlaOracle:
         jitted_fn = self._get_compiled_callable(
             model_proto, jax_mod, conv_name, conv_mod, jax_args, device
         )
-        out = jitted_fn(*jax_args)
-        _block_until_ready(out, jax_mod)
+        with self._matmul_precision_ctx(jax_mod):
+            out = jitted_fn(*jax_args)
+            _block_until_ready(out, jax_mod)
         if isinstance(out, (tuple, list)):
             return [np.asarray(item) for item in out]
         return [np.asarray(out)]
@@ -2157,42 +2170,43 @@ class JaxXlaOracle:
             model_proto, jax_mod, conv_name, conv_mod, jax_args, device
         )
 
-        for _ in range(warmup_iters):
-            _block_until_ready(jitted_fn(*jax_args), jax_mod)
+        with self._matmul_precision_ctx(jax_mod):
+            for _ in range(warmup_iters):
+                _block_until_ready(jitted_fn(*jax_args), jax_mod)
 
-        profiler = getattr(jax_mod, "profiler", None)
-        trace_active = False
-        trace_dir: str | None = None
-        temp_trace_dir: tempfile.TemporaryDirectory[str] | None = None
-        if enable_profiling and profiler is not None and hasattr(profiler, "start_trace"):
-            if self.profile_dir is not None:
-                self.profile_dir.mkdir(parents=True, exist_ok=True)
-                trace_dir = str(self.profile_dir)
-            else:
-                temp_trace_dir = tempfile.TemporaryDirectory(
-                    prefix="markat_jax_profile_",
-                    ignore_cleanup_errors=True,
-                )
-                trace_dir = temp_trace_dir.name
-            profiler.start_trace(trace_dir)
-            trace_active = True
+            profiler = getattr(jax_mod, "profiler", None)
+            trace_active = False
+            trace_dir: str | None = None
+            temp_trace_dir: tempfile.TemporaryDirectory[str] | None = None
+            if enable_profiling and profiler is not None and hasattr(profiler, "start_trace"):
+                if self.profile_dir is not None:
+                    self.profile_dir.mkdir(parents=True, exist_ok=True)
+                    trace_dir = str(self.profile_dir)
+                else:
+                    temp_trace_dir = tempfile.TemporaryDirectory(
+                        prefix="markat_jax_profile_",
+                        ignore_cleanup_errors=True,
+                    )
+                    trace_dir = temp_trace_dir.name
+                profiler.start_trace(trace_dir)
+                trace_active = True
 
-        gc_was_enabled = gc.isenabled()
-        gc.disable()
-        latencies_ms: list[float] = []
-        try:
-            for _ in range(timed_iters):
-                start = time.perf_counter()
-                out = jitted_fn(*jax_args)
-                _block_until_ready(out, jax_mod)
-                latencies_ms.append((time.perf_counter() - start) * 1000.0)
-        finally:
-            if gc_was_enabled:
-                gc.enable()
-            if trace_active and profiler is not None and hasattr(profiler, "stop_trace"):
-                profiler.stop_trace()
-            if temp_trace_dir is not None:
-                temp_trace_dir.cleanup()
+            gc_was_enabled = gc.isenabled()
+            gc.disable()
+            latencies_ms: list[float] = []
+            try:
+                for _ in range(timed_iters):
+                    start = time.perf_counter()
+                    out = jitted_fn(*jax_args)
+                    _block_until_ready(out, jax_mod)
+                    latencies_ms.append((time.perf_counter() - start) * 1000.0)
+            finally:
+                if gc_was_enabled:
+                    gc.enable()
+                if trace_active and profiler is not None and hasattr(profiler, "stop_trace"):
+                    profiler.stop_trace()
+                if temp_trace_dir is not None:
+                    temp_trace_dir.cleanup()
 
         profile_trace_opt: Any | None = None
         if enable_profiling:
