@@ -2024,68 +2024,75 @@ def _cmd_local(args: argparse.Namespace) -> int:
                         force_path=(backend == "tpu"),
                     )
                 timing_base_src = base_path_src if backend == "tpu" and base_path_src is not None else base_src
-                if backend == "tpu":
-                    import jax  # type: ignore[import-not-found]
+                ov_cleanup: list[Path] = []
+                win_sess: Any = None
+                try:
+                    if backend == "tpu":
+                        import jax  # type: ignore[import-not-found]
 
-                    devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
-                    if not devices:
-                        raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
-                    eps_active = [f"TPU:{devices[0].id}"]
-                    got_outputs = oracle.run_outputs(win_src, feed)
-                else:
-                    primary_provider = oracle.providers[0]
-                    expected_ep = EXACT_NATIVE_EPS[backend]
-                    if expected_ep == "OpenVINOExecutionProvider":
-                        from markat.backends.probe import maybe_add_openvino_win_libs
-                        from markat.benchmark.oracle import _inline_external_data_for_openvino
+                        devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
+                        if not devices:
+                            raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
+                        eps_active = [f"TPU:{devices[0].id}"]
+                        got_outputs = oracle.run_outputs(win_src, feed)
+                    else:
+                        primary_provider = oracle.providers[0]
+                        expected_ep = EXACT_NATIVE_EPS[backend]
+                        if expected_ep == "OpenVINOExecutionProvider":
+                            from markat.backends.probe import maybe_add_openvino_win_libs
+                            from markat.benchmark.oracle import _inline_external_data_for_openvino
 
-                        maybe_add_openvino_win_libs([expected_ep])
-                        win_src = _inline_external_data_for_openvino(
-                            win_src, "OpenVINOExecutionProvider"
+                            maybe_add_openvino_win_libs([expected_ep])
+                            win_src = _inline_external_data_for_openvino(
+                                win_src, "OpenVINOExecutionProvider", cleanup_paths=ov_cleanup
+                            )
+                        sess_opts = ort.SessionOptions()
+                        sess_opts.enable_profiling = True
+                        sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")
+                        if backend != "cpu" and hasattr(sess_opts, "add_session_config_entry"):
+                            sess_opts.add_session_config_entry(
+                                "session.disable_cpu_ep_fallback", "1"
+                            )
+                        win_sess = ort.InferenceSession(
+                            win_src,
+                            sess_options=sess_opts,
+                            providers=[primary_provider],
                         )
-                    sess_opts = ort.SessionOptions()
-                    sess_opts.enable_profiling = True
-                    sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")
-                    if backend != "cpu" and hasattr(sess_opts, "add_session_config_entry"):
-                        sess_opts.add_session_config_entry(
-                            "session.disable_cpu_ep_fallback", "1"
-                        )
-                    win_sess = ort.InferenceSession(
-                        win_src,
-                        sess_options=sess_opts,
-                        providers=[primary_provider],
+                        eps_active = [str(p) for p in win_sess.get_providers()]
+                        if not _ep_matches_backend(backend, eps_active):
+                            raise RuntimeError(
+                                f"{key}@{backend}: requested native EP not active first; "
+                                f"got providers={eps_active}"
+                            )
+                        got_outputs = win_sess.run(None, feed)
+                        profile_path = win_sess.end_profiling()
+                        del win_sess
+                        events = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+                        node_events = [
+                            ev
+                            for ev in events
+                            if isinstance(ev, dict) and ev.get("cat") == "Node"
+                        ]
+                        if not node_events:
+                            raise RuntimeError(
+                                f"{key}@{backend}: no node execution events recorded for {expected_ep!r}"
+                            )
+                        executed_providers = {
+                            str(ev.get("args", {}).get("provider", "")) for ev in node_events
+                        }
+                        if executed_providers != {expected_ep}:
+                            raise RuntimeError(
+                                f"{key}@{backend}: EP fallback or mismatch on {expected_ep!r}: "
+                                f"executed on {sorted(executed_providers)!r}"
+                            )
+                    sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
+                    base_p50_ms, win_p50_ms = _paired_interleaved_p50(
+                        oracle, timing_base_src, win_src, feed
                     )
-                    eps_active = [str(p) for p in win_sess.get_providers()]
-                    if not _ep_matches_backend(backend, eps_active):
-                        raise RuntimeError(
-                            f"{key}@{backend}: requested native EP not active first; "
-                            f"got providers={eps_active}"
-                        )
-                    got_outputs = win_sess.run(None, feed)
-                    profile_path = win_sess.end_profiling()
-                    del win_sess
-                    events = json.loads(Path(profile_path).read_text(encoding="utf-8"))
-                    node_events = [
-                        ev
-                        for ev in events
-                        if isinstance(ev, dict) and ev.get("cat") == "Node"
-                    ]
-                    if not node_events:
-                        raise RuntimeError(
-                            f"{key}@{backend}: no node execution events recorded for {expected_ep!r}"
-                        )
-                    executed_providers = {
-                        str(ev.get("args", {}).get("provider", "")) for ev in node_events
-                    }
-                    if executed_providers != {expected_ep}:
-                        raise RuntimeError(
-                            f"{key}@{backend}: EP fallback or mismatch on {expected_ep!r}: "
-                            f"executed on {sorted(executed_providers)!r}"
-                        )
-                sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
-                base_p50_ms, win_p50_ms = _paired_interleaved_p50(
-                    oracle, timing_base_src, win_src, feed
-                )
+                finally:
+                    win_sess = None
+                    for tmp_ov in ov_cleanup:
+                        tmp_ov.unlink(missing_ok=True)
                 speedup = float(base_p50_ms) / max(float(win_p50_ms), 1e-12)
                 ok = (
                     finite

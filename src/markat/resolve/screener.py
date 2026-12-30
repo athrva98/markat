@@ -780,6 +780,7 @@ def screen_choice_groups(
                 prev_stats = dict(stats_map)
                 prev_reached = dict(round_reached)
                 prev_stopped = dict(stopped_at)
+                prev_dropped = dict(dropped_candidates.get(group_id, {}))
                 eval_order = list(active)
                 if len(eval_order) > 1:
                     round_rng = np.random.default_rng(seed + num_rounds * 1009)
@@ -796,7 +797,7 @@ def screen_choice_groups(
                     except Exception as exc:
                         if cand_idx == 0 and allow_unscreened_groups and _is_ep_execution_error(exc):
                             reason = f"{type(exc).__name__}: {exc}"
-                            dropped_candidates.setdefault(group_id, {})[cand_idx] = reason
+                            dropped_candidates[group_id] = {**prev_dropped, 0: reason}
                             warnings.warn(
                                 f"Stage-1 baseline candidate 0 failed for group {group_id!r} "
                                 f"on round {num_rounds} ({reason})",

@@ -3251,52 +3251,65 @@ def test_phase5_f003_f010_ep_error_narrowing_and_screener_round_state() -> None:
     assert any("kernel unsupported" in r for r in s2_drop.dropped_trial_reasons)
     assert s2_drop.winning_choices == {"g0": 0}
 
-    # F-010: round-1 shuffled order where non-baseline (1) fails BEFORE baseline (0) fails.
+    # F-010 / Round-2 F-002: seed=1 forces eval_order == [1, 0] in round 1 AND round 2.
     class _BothFailRound1:
         ep_name = "CPUExecutionProvider"
 
+        def __init__(self) -> None:
+            self.call_order: list[int] = []
+
         def benchmark(self, target: Any, *_a: Any, **_kw: Any) -> Any:
             ops = {n.op_type for n in target.graph.node}
+            self.call_order.append(1 if "Relu" in ops else 0)
             raise EpCandidateExecutionError("relu fail" if "Relu" in ops else "base fail")
 
+    r1_oracle = _BothFailRound1()
     with pytest.warns(RuntimeWarning, match="Stage-1"):
         s1_r1 = screen_choice_groups(
-            m_cs, _BothFailRound1(), feed, allow_unscreened_groups=True, seed=0
+            m_cs, r1_oracle, feed, allow_unscreened_groups=True, seed=1
         )
+    assert r1_oracle.call_order == [1, 0]
     assert s1_r1.early_stopped["g0"] == {}
     assert s1_r1.rankings["g0"] == [0, 1]
     assert s1_r1.rounds_run["g0"] == 0
-    assert 0 in s1_r1.dropped_candidates["g0"]
+    assert list(s1_r1.dropped_candidates["g0"].keys()) == [0]
 
-    # F-010: round-2 baseline failure preserves completed round-1 stats and rounds_run == 1.
-    class _FailBaseRound2:
+    # Round 2: cand 1 fails BEFORE cand 0 fails; dropped_candidates rolls back 1, keeping 0 only.
+    class _BothFailRound2:
         ep_name = "CPUExecutionProvider"
 
         def __init__(self) -> None:
-            self.base_calls = 0
+            self.calls: dict[int, int] = {0: 0, 1: 0}
+            self.r2_order: list[int] = []
 
         def benchmark(self, target: Any, *_a: Any, **_kw: Any) -> Any:
             ops = {n.op_type for n in target.graph.node}
-            if "Relu" not in ops:
-                self.base_calls += 1
-                if self.base_calls >= 2:
-                    raise EpCandidateExecutionError("base round 2 fail")
-            return compute_latency_stats([1.0, 2.0] if "Relu" in ops else [0.9, 1.9])
+            cid = 1 if "Relu" in ops else 0
+            self.calls[cid] += 1
+            if self.calls[cid] >= 2:
+                self.r2_order.append(cid)
+                raise EpCandidateExecutionError(f"c{cid} round 2 fail")
+            return compute_latency_stats([1.0, 2.0] if cid == 1 else [0.9, 1.9])
 
+    r2_oracle = _BothFailRound2()
     with pytest.warns(RuntimeWarning, match="on round 2"):
         s1_r2 = screen_choice_groups(
             m_cs,
-            _FailBaseRound2(),
+            r2_oracle,
             feed,
             allow_unscreened_groups=True,
             initial_iters=2,
             max_iters=4,
-            seed=0,
+            seed=1,
         )
+    assert r2_oracle.r2_order == [1, 0]
     assert s1_r2.rounds_run["g0"] == 1
     assert 0 in s1_r2.candidate_stats["g0"]
     assert 1 in s1_r2.candidate_stats["g0"]
+    assert 1 not in s1_r2.dropped_candidates["g0"]
+    assert 0 in s1_r2.dropped_candidates["g0"]
     assert s1_r2.winner_choices["g0"] == 0
+    assert 1 in s1_r2.rankings["g0"]
 
 
 def test_phase5_f004_f007_f011_f002_regressions(tmp_path: Path) -> None:
@@ -3609,3 +3622,37 @@ def test_phase5_870ae98_branch_closure(
     p_ref = tmp_path / "ref_out.onnx"
     ed_mod.write_model_external_streaming(m_ref, p_ref)
     assert onnx.load(str(p_ref), load_external_data=False).graph.node[0].attribute[0].ref_attr_name == "parent_alpha"
+
+    # 6. Round-2 F-001: >= EXTERNAL_DATA_THRESHOLD_BYTES external-data model with Mish lowers
+    # Mish on skeleton for OpenVINO without inlining weights and registers cleanup_paths.
+    m_ext_mish = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Add", ["x", "w_m"], ["t_m"]),
+                helper.make_node("Mish", ["t_m"], ["y"]),
+            ],
+            "ext_mish_ov",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 2])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 2])],
+            initializer=[numpy_helper.from_array(np.ones((2, 2), dtype=np.float32), "w_m")],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    p_ext_mish = tmp_path / "ext_mish.onnx"
+    ed_mod.write_model_external_streaming(m_ext_mish, p_ext_mish)
+    monkeypatch.setattr(mat_mod, "EXTERNAL_DATA_THRESHOLD_BYTES", 1)
+    ov_cleanup: list[Path] = []
+    ov_tmp_src = oracle_mod._inline_external_data_for_openvino(
+        str(p_ext_mish), "OpenVINOExecutionProvider", cleanup_paths=ov_cleanup
+    )
+    monkeypatch.undo()
+    assert isinstance(ov_tmp_src, str) and ov_tmp_src != str(p_ext_mish)
+    assert len(ov_cleanup) == 1 and ov_cleanup[0] == Path(ov_tmp_src)
+    assert ov_cleanup[0].parent == tmp_path and ov_cleanup[0].exists()
+    ov_skel = onnx.load(ov_tmp_src, load_external_data=False)
+    assert [n.op_type for n in ov_skel.graph.node] == ["Add", "Softplus", "Tanh", "Mul"]
+    assert ov_skel.graph.initializer[0].data_location == TensorProto.EXTERNAL
+    for tmp_f in ov_cleanup:
+        tmp_f.unlink(missing_ok=True)
+    assert not ov_cleanup[0].exists()

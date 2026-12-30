@@ -499,6 +499,8 @@ def _is_ep_execution_error(exc: BaseException) -> bool:
 def _inline_external_data_for_openvino(
     session_source: bytes | str,
     primary_ep: str,
+    *,
+    cleanup_paths: list[Path] | None = None,
 ) -> bytes | str:
     """Prepare ONNX sessions strictly for OpenVINO EP (inline <1.8 GiB external data and lower Mish)."""
     if primary_ep != "OpenVINOExecutionProvider":
@@ -527,7 +529,20 @@ def _inline_external_data_for_openvino(
     if has_ext:
         base_dir = Path(session_source).parent
         if model_total_weight_bytes(skeleton, base_dir=base_dir) >= EXTERNAL_DATA_THRESHOLD_BYTES:
-            return session_source
+            if not has_mish:
+                return session_source
+            _lower_mish_to_softplus_tanh(skeleton)
+            with tempfile.NamedTemporaryFile(
+                dir=base_dir,
+                prefix=".markat_ov_mish_",
+                suffix=".onnx",
+                delete=False,
+            ) as tmp_f:
+                tmp_f.write(skeleton.SerializeToString())
+                tmp_path = Path(tmp_f.name)
+            if cleanup_paths is not None:
+                cleanup_paths.append(tmp_path)
+            return str(tmp_path)
         inlined = onnx.load(session_source, load_external_data=True)
     else:
         inlined = skeleton
@@ -709,8 +724,11 @@ class OrtEpOracle:
                 )
 
         session: ort.InferenceSession | None = None
+        ov_cleanup: list[Path] = []
         try:
-            session_source = _inline_external_data_for_openvino(session_source, primary_ep)
+            session_source = _inline_external_data_for_openvino(
+                session_source, primary_ep, cleanup_paths=ov_cleanup
+            )
             session_providers = (
                 [self.providers[0]]
                 if self.require_provider and is_non_cpu
@@ -763,6 +781,8 @@ class OrtEpOracle:
             )
         finally:
             session = None
+            for tmp_ov in ov_cleanup:
+                tmp_ov.unlink(missing_ok=True)
             if temp_profile_dir is not None:
                 gc.collect()
                 temp_profile_dir.cleanup()

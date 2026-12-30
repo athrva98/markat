@@ -441,42 +441,54 @@ def _run_ort_outputs(
                 so.add_session_config_entry(str(cfg_key), str(cfg_val))
         if primary_ep != "CPUExecutionProvider" and hasattr(so, "add_session_config_entry"):
             so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        ov_cleanup: list[Path] = []
+        sess: Any = None
         try:
-            source = _inline_external_data_for_openvino(source, primary_ep)
+            source = _inline_external_data_for_openvino(
+                source, primary_ep, cleanup_paths=ov_cleanup
+            )
             sess = ort.InferenceSession(source, sess_options=so, providers=strict_eps)
         except Exception as exc:
+            sess = None
+            for tmp_ov in ov_cleanup:
+                tmp_ov.unlink(missing_ok=True)
             if primary_ep != "CPUExecutionProvider" or is_baseline:
                 raise RuntimeError(
                     f"Failed to create InferenceSession on EP {primary_ep!r}: {exc}"
                 ) from exc
             return None
-        active = [str(p) for p in sess.get_providers()]
-        if not active or active[0] != primary_ep:
-            if primary_ep != "CPUExecutionProvider" or is_baseline:
-                raise RuntimeError(
-                    f"Requested target EP {primary_ep!r} is not active first (active: {active})"
-                )
-            return None
-        feed = {
-            vi.name: np.asarray(input_feed[vi.name])
-            for vi in sess.get_inputs()
-            if vi.name in input_feed
-        }
-        if len(feed) != len(sess.get_inputs()):
-            if is_baseline:
-                raise RuntimeError(
-                    f"Baseline parity input mismatch: got {sorted(feed)}, "
-                    f"expected {[vi.name for vi in sess.get_inputs()]}"
-                )
-            return None
         try:
-            return [np.asarray(out) for out in sess.run(None, feed)]
-        except Exception as exc:
-            if is_baseline:
-                raise RuntimeError(
-                    f"Baseline model failed to execute on EP {primary_ep!r}: {exc}"
-                ) from exc
-            return None
+            active = [str(p) for p in sess.get_providers()]
+            if not active or active[0] != primary_ep:
+                if primary_ep != "CPUExecutionProvider" or is_baseline:
+                    raise RuntimeError(
+                        f"Requested target EP {primary_ep!r} is not active first (active: {active})"
+                    )
+                return None
+            feed = {
+                vi.name: np.asarray(input_feed[vi.name])
+                for vi in sess.get_inputs()
+                if vi.name in input_feed
+            }
+            if len(feed) != len(sess.get_inputs()):
+                if is_baseline:
+                    raise RuntimeError(
+                        f"Baseline parity input mismatch: got {sorted(feed)}, "
+                        f"expected {[vi.name for vi in sess.get_inputs()]}"
+                    )
+                return None
+            try:
+                return [np.asarray(out) for out in sess.run(None, feed)]
+            except Exception as exc:
+                if is_baseline:
+                    raise RuntimeError(
+                        f"Baseline model failed to execute on EP {primary_ep!r}: {exc}"
+                    ) from exc
+                return None
+        finally:
+            sess = None
+            for tmp_ov in ov_cleanup:
+                tmp_ov.unlink(missing_ok=True)
 
     if isinstance(model, (Path, str)):
         return _exec_session(str(model))
