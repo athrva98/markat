@@ -1134,7 +1134,7 @@ def dispatch_colab(
                 load_manifest(DEFAULT_MANIFEST_PATH), models=models, shard=shard
             )
             if any(entry.get("loader") == "lerobot" for entry in selected_entries):
-                extra_pip_packages.append("lerobot")
+                extra_pip_packages.extend(["lerobot", "num2words"])
         runner_script.write_text(
             _render_colab_runner_script(
                 target_kind,

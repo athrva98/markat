@@ -611,9 +611,10 @@ def test_colab_runner_imports_rust_ext_from_rs_bridge_and_installs_lerobot_when_
     lerobot_script = gate._render_colab_runner_script(
         "gpu",
         ["python", "scripts/release_registry_gate.py", "--mode", "local"],
-        extra_pip_packages=("lerobot",),
+        extra_pip_packages=("lerobot", "num2words"),
     )
     assert "'lerobot'" in lerobot_script
+    assert "'num2words'" in lerobot_script
 
 
 def test_cmd_local_records_error_row_and_flushes_incrementally(tmp_path: Path) -> None:
