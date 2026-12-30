@@ -14864,15 +14864,26 @@ mod tests {
         let Some(new_cid) = flat_mul_const_assoc(&mut eg, cid, om) else {
             panic!("expected flat_mul_const_assoc rewrite");
         };
+        assert_ne!(new_cid, cid);
         let Some(new_cls) = eg.class(new_cid) else {
             panic!("expected class for flat_mul_const_assoc result");
         };
-        assert!(new_cls
-            .nodes
-            .iter()
-            .any(|n| n.op == "mul" && n.args.len() == 2));
         assert_eq!(new_cls.meta.shape, Some(vec![Dim::Int(2)]));
         assert_eq!(new_cls.meta.dtype.as_deref(), Some("float32"));
+        assert!(new_cls.nodes.iter().any(|n| {
+            n.op == "mul"
+                && n.args.len() == 2
+                && eg.class(n.args[0]).is_some_and(|lhs| {
+                    !lhs.meta.is_const && lhs.nodes.iter().any(|ln| ln.op == "x0")
+                })
+                && eg.class(n.args[1]).is_some_and(|rhs| {
+                    rhs.meta.is_const
+                        && rhs
+                            .nodes
+                            .iter()
+                            .any(|rn| rn.op == "mul" && rn.args.len() == 2)
+                })
+        }));
 
         // 2. NaN / infinite interval rejected
         let mut eg = EGraph::new();
@@ -15994,7 +16005,7 @@ mod tests {
                 "float16",
                 false,
                 None,
-                Some((40000.0, 40000.0)),
+                Some((80000.0, 80000.0)),
                 None,
                 vec![Dim::Int(2)],
             )),
@@ -16041,7 +16052,7 @@ mod tests {
                 "float16",
                 false,
                 None,
-                Some((1e-3, 1e-3)),
+                Some((1e-5, 1e-5)),
                 None,
                 vec![Dim::Int(2)],
             )),
@@ -16052,7 +16063,7 @@ mod tests {
                 "float16",
                 false,
                 None,
-                Some((1e-3, 1e-3)),
+                Some((1e-5, 1e-5)),
                 None,
                 vec![Dim::Int(2)],
             )),
@@ -16063,7 +16074,7 @@ mod tests {
                 "float16",
                 false,
                 None,
-                Some((2e-3, 2e-3)),
+                Some((2e-5, 2e-5)),
                 None,
                 vec![Dim::Int(2)],
             )),
