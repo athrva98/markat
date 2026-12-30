@@ -674,5 +674,57 @@ def test_cmd_local_records_error_row_and_flushes_incrementally(tmp_path: Path) -
     assert "simulated runtime failure" in rows[0]["error"]
 
 
+def test_cmd_export_moves_nn_module_to_cpu_before_export_ponnx(tmp_path: Path) -> None:
+    """_cmd_export must move PyTorch modules to CPU so Colab-loaded CUDA policies match CPU inputs."""
+    import torch
+    import torch.nn as nn
+
+    manifest_path, ponnx_dir, _ = _write_single_model_fixture(tmp_path, key="tiny_mod")
+
+    class _TrackingMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.moved_to_cpu = False
+
+        def cpu(self) -> "_TrackingMod":
+            self.moved_to_cpu = True
+            return super().cpu()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    mod = _TrackingMod()
+    saw_cpu: list[bool] = []
+    sample_ponnx = onnx.load(str(ponnx_dir / "tiny_mod.ponnx"), load_external_data=False)
+
+    def _fake_export(m: Any, inputs: Any, **_kwargs: Any) -> Any:
+        saw_cpu.append(bool(m.moved_to_cpu))
+        return sample_ponnx, {}
+
+    with (
+        patch.object(gate, "_load_real_model_and_inputs", return_value=(mod, (torch.randn(1, 4),))),
+        patch("markat.ponnx.export_ponnx", side_effect=_fake_export),
+        patch(
+            "markat.ponnx.validate_ponnx",
+            return_value=types.SimpleNamespace(valid=True, issues=[]),
+        ),
+    ):
+        rc = gate._cmd_export(
+            gate._parse_args(
+                [
+                    "--mode",
+                    "export",
+                    "--manifest",
+                    str(manifest_path),
+                    "--out-dir",
+                    str(tmp_path / "out"),
+                ]
+            )
+        )
+    assert rc == 0
+    assert saw_cpu == [True]
+
+
+
 
 

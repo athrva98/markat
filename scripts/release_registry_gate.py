@@ -1970,6 +1970,10 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 max_chunk_nodes=64,
             )
         else:
+            import torch.nn as nn
+
+            if isinstance(model, nn.Module):
+                model = model.cpu().eval()
             ponnx_model, _ = export_ponnx(
                 model,
                 inputs,
