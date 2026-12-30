@@ -672,6 +672,25 @@ def test_u1_f020_rs_bridge_and_stratified_budgets() -> None:
     assert recorded["tier1_node_limit"] < recorded["tier2_node_limit"]
     assert recorded["tier2_node_limit"] == 100
 
+    class _PropEG:
+        def __init__(self, n: int) -> None:
+            self._n = n
+
+        @property
+        def num_nodes(self) -> int:
+            return self._n
+
+        def saturate_stratified(self, rules, **kwargs):
+            recorded.update(kwargs)
+            return []
+
+    _saturate_egraph_island(_PropEG(80), [], cfg)
+    assert recorded["tier1_node_limit"] == 90
+    assert recorded["tier2_node_limit"] == 100
+    _saturate_egraph_island(_PropEG(100), [], cfg)
+    assert recorded["tier1_node_limit"] == 100
+    assert recorded["tier2_node_limit"] == 100
+
 
 def test_u1_f021_coalesce_narrows_populates_split_meta() -> None:
     g = fx.Graph()
