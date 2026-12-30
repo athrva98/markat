@@ -543,7 +543,7 @@ def test_u2_f009_f010_and_u4_release_registry_gate_fixes(tmp_path: Path) -> None
     )
     assert "rustup.rs" in script
     assert "maturin" in script
-    assert "rust_extension_available" in script
+    assert "from markat.egraph._rs_bridge import rust_extension_available" in script
     assert "timm" in script and "transformers" in script
     assert script.index("'export'") < script.index("'local'")
 

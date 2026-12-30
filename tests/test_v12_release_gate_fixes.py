@@ -592,4 +592,85 @@ def test_cmd_local_skips_backends_not_in_required_backends(tmp_path: Path) -> No
     assert [r["backend"] for r in rows] == ["cpu"]
 
 
+def test_colab_runner_imports_rust_ext_from_rs_bridge_and_installs_lerobot_when_needed() -> None:
+    """Colab runner must import rust_extension_available from _rs_bridge and install lerobot conditionally."""
+    from markat.egraph import _rs_bridge
+
+    assert callable(_rs_bridge.rust_extension_available)
+    gpu_script = gate._render_colab_runner_script(
+        "gpu",
+        ["python", "scripts/release_registry_gate.py", "--mode", "local"],
+        export_cmd=["python", "scripts/release_registry_gate.py", "--mode", "export"],
+    )
+    assert "from markat.egraph._rs_bridge import rust_extension_available" in gpu_script
+    assert "'safetensors'" in gpu_script
+    assert "'lerobot'" not in gpu_script
+
+    lerobot_script = gate._render_colab_runner_script(
+        "gpu",
+        ["python", "scripts/release_registry_gate.py", "--mode", "local"],
+        extra_pip_packages=("lerobot",),
+    )
+    assert "'lerobot'" in lerobot_script
+
+
+def test_cmd_local_records_error_row_and_flushes_incrementally(tmp_path: Path) -> None:
+    """A per-model exception in _cmd_local records an error row and does not abort later models."""
+    m1_dir = tmp_path / "m1"
+    m1_dir.mkdir()
+    manifest_path, ponnx_dir, _ = _write_single_model_fixture(m1_dir, key="boom_model")
+    # Duplicate the fixture under a second model key in the same manifest and ponnx_dir.
+    import shutil
+    import yaml
+
+    shutil.copy2(ponnx_dir / "boom_model.ponnx", ponnx_dir / "ok_model.ponnx")
+    shutil.copy2(ponnx_dir / "boom_model_feed.npz", ponnx_dir / "ok_model_feed.npz")
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    ok_entry = dict(manifest["models"][0])
+    ok_entry["key"] = "ok_model"
+    manifest["models"].append(ok_entry)
+    manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    def _spy_resolve(path: Path, **_kwargs: Any) -> Any:
+        if "boom_model" in str(path):
+            raise RuntimeError("simulated runtime failure")
+        pm = onnx.load(str(path), load_external_data=False)
+        bc = gate._collect_base_choices(pm)
+        from markat.ponnx import materialize_onnx
+
+        base_m, _ = materialize_onnx(pm, bc, base_dir=ponnx_dir)
+        return types.SimpleNamespace(
+            winning_model=base_m,
+            stage2_result=types.SimpleNamespace(
+                winning_choices=dict(bc),
+                winning_site_overrides={},
+                fell_back_to_baseline=True,
+            ),
+        )
+
+    out_json = tmp_path / "out.json"
+    with patch("markat.resolve.resolve_ponnx", side_effect=_spy_resolve):
+        rc = gate._cmd_local(
+            gate._parse_args(
+                [
+                    "--mode",
+                    "local",
+                    "--manifest",
+                    str(manifest_path),
+                    "--ponnx-dir",
+                    str(ponnx_dir),
+                    "--backends",
+                    "cpu",
+                    "--out",
+                    str(out_json),
+                ]
+            )
+        )
+    assert rc == 1
+    rows = json.loads(out_json.read_text(encoding="utf-8"))["results"]
+    assert [(r["model"], r["status"]) for r in rows] == [("boom_model", "error"), ("ok_model", "ok")]
+    assert "simulated runtime failure" in rows[0]["error"]
+
+
+
 
