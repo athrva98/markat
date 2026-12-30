@@ -14861,7 +14861,18 @@ mod tests {
             ],
             "float32",
         );
-        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_some());
+        let Some(new_cid) = flat_mul_const_assoc(&mut eg, cid, om) else {
+            panic!("expected flat_mul_const_assoc rewrite");
+        };
+        let Some(new_cls) = eg.class(new_cid) else {
+            panic!("expected class for flat_mul_const_assoc result");
+        };
+        assert!(new_cls
+            .nodes
+            .iter()
+            .any(|n| n.op == "mul" && n.args.len() == 2));
+        assert_eq!(new_cls.meta.shape, Some(vec![Dim::Int(2)]));
+        assert_eq!(new_cls.meta.dtype.as_deref(), Some("float32"));
 
         // 2. NaN / infinite interval rejected
         let mut eg = EGraph::new();
@@ -14948,15 +14959,26 @@ mod tests {
         );
         assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
 
-        // 7. Odd trailing chunk subnormal product rejected (float16)
+        // 7. Odd trailing chunk subnormal product rejected (float16):
+        // Pair 0 stays normal (1e-1 * (1e-1 * 1e-1) = 1e-3 >= 6.1035e-5);
+        // trailing chunk underflows to subnormal (1e-3 * 1e-2 = 1e-5 < 6.1035e-5).
         let mut eg = EGraph::new();
         let (cid, om) = mk_chain(
             &mut eg,
-            vec![tm("float16", false, Some((1e-2, 1e-2)), vec![Dim::Int(2)])],
+            vec![tm("float16", false, Some((1e-1, 1e-1)), vec![Dim::Int(2)])],
             vec![
-                tm("float16", true, Some((1e-2, 1e-2)), vec![Dim::Int(2)]),
-                tm("float16", true, Some((1e-2, 1e-2)), vec![Dim::Int(2)]),
-                tm("float16", true, Some((1e-1, 1e-1)), vec![Dim::Int(2)]),
+                ClassMeta {
+                    const_bounds: Some((0.1, 0.1, false)),
+                    ..tm("float16", true, Some((1e-1, 1e-1)), vec![Dim::Int(2)])
+                },
+                ClassMeta {
+                    const_bounds: Some((0.1, 0.1, false)),
+                    ..tm("float16", true, Some((1e-1, 1e-1)), vec![Dim::Int(2)])
+                },
+                ClassMeta {
+                    const_bounds: Some((0.01, 0.01, false)),
+                    ..tm("float16", true, Some((1e-2, 1e-2)), vec![Dim::Int(2)])
+                },
             ],
             "float16",
         );
@@ -15061,7 +15083,15 @@ mod tests {
             ("cos".to_string(), cos),
             ("sin".to_string(), sin),
         ];
-        assert!(apply_idiom_rope_swap(&mut eg, rope_cid, &subst, "rope_a", "rope_b").is_some());
+        let Some(rope_b_cid) = apply_idiom_rope_swap(&mut eg, rope_cid, &subst, "rope_a", "rope_b")
+        else {
+            panic!("expected rope_b rewrite");
+        };
+        assert!(eg
+            .class(rope_b_cid)
+            .is_some_and(|c| c.nodes.iter().any(|n| {
+                n.op == "rope_b" && n.args == vec![x, cos, sin] && n.attrs == vec![Attr::Int(1)]
+            })));
 
         let bad_sin = eg.add(
             ENode::new("bs", vec![], vec![]),
@@ -15107,7 +15137,14 @@ mod tests {
             Some(mk_meta(vec![4, 8], "float32", None)),
         );
         let sin_subst = vec![("pos".to_string(), pos), ("inv".to_string(), inv)];
-        assert!(apply_idiom_sin_swap(&mut eg, sin_cid, &sin_subst, "sin_a", "sin_b").is_some());
+        let Some(sin_b_cid) = apply_idiom_sin_swap(&mut eg, sin_cid, &sin_subst, "sin_a", "sin_b")
+        else {
+            panic!("expected sin_b rewrite");
+        };
+        assert!(eg.class(sin_b_cid).is_some_and(|c| c
+            .nodes
+            .iter()
+            .any(|n| { n.op == "sin_b" && n.args == vec![pos, inv] && n.attrs.is_empty() })));
 
         let empty_p = eg.add(
             ENode::new("ep", vec![], vec![]),
@@ -15174,7 +15211,31 @@ mod tests {
         let Some(bs_cid) = apply_sdpa_to_block_sparse_attn(&mut eg, sdpa_ok, &s_subst) else {
             panic!("expected block_sparse_attn rewrite");
         };
-        assert!(apply_block_sparse_attn_to_sdpa(&mut eg, bs_cid, &s_subst).is_some());
+        assert!(eg.class(bs_cid).is_some_and(|c| {
+            c.meta.error_bound == Some(0.01)
+                && c.nodes.iter().any(|n| {
+                    n.op == "block_sparse_attn"
+                        && n.args == vec![q, k, v, bm]
+                        && n.attrs
+                            == vec![
+                                Attr::Int(4),
+                                Attr::Int(4),
+                                Attr::float(0.5),
+                                Attr::float(0.01),
+                                Attr::float(0.25),
+                            ]
+                })
+        }));
+        let Some(back_cid) = apply_block_sparse_attn_to_sdpa(&mut eg, bs_cid, &s_subst) else {
+            panic!("expected sdpa rewrite from block_sparse_attn");
+        };
+        assert!(eg.class(back_cid).is_some_and(|c| {
+            c.nodes.iter().any(|n| {
+                n.op == "sdpa"
+                    && n.args == vec![q, k, v, bm]
+                    && n.attrs == vec![Attr::float(0.0), Attr::Int(0), Attr::float(0.25)]
+            })
+        }));
 
         // Fallback via sdpa.attrs[3..7] without block_mask node + mask error_bound + cid error_bound
         let raw_m = eg.add(
@@ -15202,7 +15263,25 @@ mod tests {
             ("v".to_string(), v),
             ("m".to_string(), raw_m),
         ];
-        assert!(apply_sdpa_to_block_sparse_attn(&mut eg, sdpa_attr, &sa_subst).is_some());
+        let Some(bs_attr_cid) = apply_sdpa_to_block_sparse_attn(&mut eg, sdpa_attr, &sa_subst)
+        else {
+            panic!("expected block_sparse_attn rewrite via sdpa.attrs");
+        };
+        assert!(eg.class(bs_attr_cid).is_some_and(|c| {
+            c.meta.error_bound == Some(0.03)
+                && c.nodes.iter().any(|n| {
+                    n.op == "block_sparse_attn"
+                        && n.args == vec![q, k, v, raw_m]
+                        && n.attrs
+                            == vec![
+                                Attr::Int(4),
+                                Attr::Int(4),
+                                Attr::float(0.75),
+                                Attr::float(0.03),
+                                Attr::float(0.125),
+                            ]
+                })
+        }));
 
         // Rejections: non-zero dropout, is_causal, bad bq/sparsity/err, seq < bq, missing meta
         let bad_drop = eg.add(
@@ -15332,7 +15411,15 @@ mod tests {
             ),
             Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
         );
-        assert!(apply_block_sparse_attn_to_sdpa(&mut eg, bs_noscale, &s_subst).is_some());
+        let Some(back_ns_cid) = apply_block_sparse_attn_to_sdpa(&mut eg, bs_noscale, &s_subst)
+        else {
+            panic!("expected sdpa rewrite without scale");
+        };
+        assert!(eg.class(back_ns_cid).is_some_and(|c| {
+            c.nodes
+                .iter()
+                .any(|n| n.op == "sdpa" && n.args == vec![q, k, v, bm] && n.attrs.is_empty())
+        }));
 
         let q_c = eg.add(
             ENode::new("q_c", vec![], vec![]),
@@ -15593,8 +15680,9 @@ mod tests {
             apply_add_sub_cancel(&mut eg, out_sa, s_zero, c_mid, CancelForm::SubAddRight).is_none()
         );
 
-        // apply_add_mul_factor guards: negative zero c, non-const c, int mismatch,
-        // float16 overflow/subnormal stage, const_bounds > max_finite
+        // apply_add_mul_factor guards: negative zero c, non-const c, non-integer int32 c,
+        // subnormal float16 c (scalar_operand_refused), const_bounds > max_finite,
+        // and stage-loop float16 overflow/subnormal rejections (with valid normal operands).
         let form_l = FactorForm {
             lhs_c_left: true,
             rhs_c_left: true,
@@ -15796,5 +15884,198 @@ mod tests {
             )),
         );
         assert!(apply_add_mul_factor(&mut eg, ab_sum, c_f16_big, x_huge, y16, form_l).is_none());
+
+        // Non-const scalar c rejected (is_const: false)
+        let c_nonconst = eg.add(
+            ENode::new("cnc", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                Some(2.0),
+                Some((2.0, 2.0)),
+                None,
+                vec![],
+            )),
+        );
+        let mn_a = eg.add(
+            ENode::new("mul", vec![c_nonconst, x16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((2.0, 4.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let mn_b = eg.add(
+            ENode::new("mul", vec![c_nonconst, y16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((2.0, 4.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let an_sum = eg.add(
+            ENode::new("add", vec![mn_a, mn_b], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((4.0, 8.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(apply_add_mul_factor(&mut eg, an_sum, c_nonconst, x16, y16, form_l).is_none());
+
+        // Stage-loop overflow in float16 (normal c=100, normal x=y=400, out_iv=80000 > 65504)
+        let c_ovf = eg.add(
+            ENode::new("covf", vec![], vec![]),
+            Some(tm(
+                "float16",
+                true,
+                Some(100.0),
+                Some((100.0, 100.0)),
+                None,
+                vec![],
+            )),
+        );
+        let x_ovf = eg.add(
+            ENode::new("xovf", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((400.0, 400.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let y_ovf = eg.add(
+            ENode::new("yovf", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((400.0, 400.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let mo_a = eg.add(
+            ENode::new("mul", vec![c_ovf, x_ovf], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((40000.0, 40000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let mo_b = eg.add(
+            ENode::new("mul", vec![c_ovf, y_ovf], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((40000.0, 40000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let ao_sum = eg.add(
+            ENode::new("add", vec![mo_a, mo_b], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((40000.0, 40000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(apply_add_mul_factor(&mut eg, ao_sum, c_ovf, x_ovf, y_ovf, form_l).is_none());
+
+        // Stage-loop subnormal in float16 (normal c=1e-2, normal x=y=1e-3, cx_iv=1e-5 < 6.1035e-5)
+        let c_sub_stage = eg.add(
+            ENode::new("csubs", vec![], vec![]),
+            Some(tm(
+                "float16",
+                true,
+                Some(1e-2),
+                Some((1e-2, 1e-2)),
+                None,
+                vec![],
+            )),
+        );
+        let x_sub_stage = eg.add(
+            ENode::new("xsubs", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1e-3, 1e-3)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let y_sub_stage = eg.add(
+            ENode::new("ysubs", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1e-3, 1e-3)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let msub_a = eg.add(
+            ENode::new("mul", vec![c_sub_stage, x_sub_stage], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1e-3, 1e-3)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let msub_b = eg.add(
+            ENode::new("mul", vec![c_sub_stage, y_sub_stage], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1e-3, 1e-3)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let asub_sum = eg.add(
+            ENode::new("add", vec![msub_a, msub_b], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((2e-3, 2e-3)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(apply_add_mul_factor(
+            &mut eg,
+            asub_sum,
+            c_sub_stage,
+            x_sub_stage,
+            y_sub_stage,
+            form_l
+        )
+        .is_none());
     }
 }
