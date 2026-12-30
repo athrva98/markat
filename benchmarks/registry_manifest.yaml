@@ -71,28 +71,6 @@ models:
     colab_gpu: T4
     notes: "HiVT TemporalEncoder stack, T=20, N=256, C=128, L=4"
 
-  - key: qcnet_mlp_layer_n4096
-    repo: ZikangZhou/QCNet
-    domain: av_prediction
-    loader: av_qcnet_mlp
-    input_shape: [4096, 256]
-    min_sqnr_db: 35.0
-    min_cosine: 0.999
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: T4
-    notes: "QCNet MLPLayer, N=4096, 256->1024->256"
-
-  - key: diffusion_planner_encoder
-    repo: AutowareFoundation/diffusion_planner
-    domain: av_planning
-    loader: av_onnx
-    input_shape: [1]
-    min_sqnr_db: 35.0
-    min_cosine: 0.999
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: T4
-    notes: "diffusion_planner_encoder.onnx (1,530 nodes, 28.8 MB); multi-input ONNX (input_shape [1] is a schema placeholder, real feeds are derived from ONNX graph inputs)"
-
   - key: bevformer_tiny
     repo: AXERA-TECH/bevformer
     domain: av_perception
@@ -114,17 +92,6 @@ models:
     required_backends: [cuda, trt, openvino, cpu]
     colab_gpu: T4
     notes: "stage6.onnx (366 nodes, 12.9 MB); multi-input ONNX (input_shape [1] is a schema placeholder, real feeds are derived from ONNX graph inputs)"
-
-  - key: qcnet_mlp_layer_n2048
-    repo: ZikangZhou/QCNet
-    domain: av_prediction
-    loader: av_qcnet_mlp
-    input_shape: [2048, 128]
-    min_sqnr_db: 35.0
-    min_cosine: 0.999
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: T4
-    notes: "QCNet MLPLayer, N=2048, 128->512->128"
 
   - key: hivt_mlp_decoder_n128
     repo: ZikangZhou/HiVT
@@ -813,17 +780,6 @@ models:
     colab_gpu: T4
     notes: "UPerNet ConvNeXt-Tiny semantic segmentation 512x512"
 
-  - key: deformable_detr
-    repo: SenseTime/deformable-detr
-    domain: object_detection
-    loader: hf_det
-    input_shape: [1, 3, 800, 800]
-    min_sqnr_db: 35.0
-    min_cosine: 0.999
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: T4
-    notes: "Deformable-DETR 800x800"
-
   - key: whisper_small_encoder
     repo: openai/whisper-small
     domain: audio_speech
@@ -962,3 +918,27 @@ excluded_known_blockers:
     domain: timeseries_slm
     blocker_type: runtime_bug
     reason: "Tracked #779 (trt backend excluded while cuda/openvino/cpu remain gated at 35.0 dB / 0.999): global TRT10 trt_fp16_enable=True overrides FP32 RMSNorm reduction fence (0.19 dB)"
+
+  - key: diffusion_planner_encoder
+    repo: AutowareFoundation/diffusion_planner
+    domain: av_planning
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (immutable upstream ONNX): live RTX 5060 ORT 1.23.2 CUDA EP profiling shows 248 CPU-placed ops (Concat 61, Unsqueeze 50, ConstantOfShape 38, Gather 35, Equal 18, Mul 13, OneHot 10, Cast 10, Slice 6, Atan 4, Shape 2, Where 1) and 74 Memcpy nodes; cannot pass session.disable_cpu_ep_fallback=1 on CUDA EP"
+
+  - key: qcnet_mlp_layer_n4096
+    repo: ZikangZhou/QCNet
+    domain: av_prediction
+    blocker_type: external_checkpoint
+    reason: "Tracked #779: upstream checkpoint is hosted only on Google Drive (1OKBytt6N6BdRa9FWmS7F1-YvF0YectBv); direct HTTP HEAD returns text/html interstitial (2461 bytes), blocking unattended download without CAPTCHA/manual download"
+
+  - key: qcnet_mlp_layer_n2048
+    repo: ZikangZhou/QCNet
+    domain: av_prediction
+    blocker_type: external_checkpoint
+    reason: "Tracked #779: upstream checkpoint is hosted only on Google Drive (1OKBytt6N6BdRa9FWmS7F1-YvF0YectBv); direct HTTP HEAD returns text/html interstitial (2461 bytes), blocking unattended download without CAPTCHA/manual download"
+
+  - key: deformable_detr
+    repo: SenseTime/deformable-detr
+    domain: object_detection
+    blocker_type: export_fail
+    reason: "Tracked #765, #779: symbolic tracing fails (TypeError: cond must be a bool, got Proxy), torch.export emits 2852 nodes in 2.8s, and export_ponnx stalls >120s in onnxscript translation / torch.jit._trace IndexError on multi-scale deformable attention"

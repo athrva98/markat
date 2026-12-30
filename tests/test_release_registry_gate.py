@@ -961,3 +961,68 @@ def test_cmd_local_passes_output_path_and_reuses_external_data_winning_model(
     row = doc["results"][0]
     assert row["status"] == "ok"
     assert row["artifact_bytes"] > 0
+
+
+def test_build_colab_commands_forwards_time_budget_s() -> None:
+    plan = gate.build_colab_commands(
+        gpu="T4",
+        tpu=None,
+        backends=["cuda", "trt"],
+        models=["deit_tiny_patch16_224"],
+        shard=None,
+        time_budget_s=240.0,
+    )
+    assert "--time-budget-s" in plan["gate_cmd"]
+    idx = plan["gate_cmd"].index("--time-budget-s")
+    assert plan["gate_cmd"][idx + 1] == "240.0"
+
+
+def test_hivt_loaders_validate_state_dict_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import urllib.request
+    import torch
+
+    def _fake_download_bad(_url: str, dst: Any) -> Any:
+        torch.save({"state_dict": {"unrelated": torch.zeros(1)}}, str(dst))
+        return (str(dst), None)
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(urllib.request, "urlretrieve", _fake_download_bad)
+
+    with pytest.raises(RuntimeError, match="checkpoint mismatch"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_mlp_decoder_n512",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_decoder",
+                "input_shape": [4, 256],
+            }
+        )
+    with pytest.raises(RuntimeError, match="checkpoint mismatch"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_temporal_encoder",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_temporal",
+                "input_shape": [20, 4, 128],
+            }
+        )
+    with pytest.raises(RuntimeError, match="Unsupported HiVT dim"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_bad_dim",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_decoder",
+                "input_shape": [4, 32],
+            }
+        )
+    with pytest.raises(RuntimeError, match="Google Drive checkpoint"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "qcnet_mlp_layer_n4096",
+                "repo": "ZikangZhou/QCNet",
+                "loader": "av_qcnet_mlp",
+                "input_shape": [4, 256],
+            }
+        )

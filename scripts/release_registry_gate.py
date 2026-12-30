@@ -864,6 +864,7 @@ def build_colab_commands(
     archive_path: Path = Path("markat_src.tar.gz"),
     runner_script: Path = Path("_colab_registry_runner.py"),
     timeout_seconds: int = 1800,
+    time_budget_s: float | None = None,
 ) -> dict[str, Any]:
     """Construct the exact ``google-colab-cli`` command sequence."""
     target_kind, target_value = validate_colab_target(gpu, tpu)
@@ -882,6 +883,8 @@ def build_colab_commands(
         gate_cmd.extend(["--models", *models])
     if shard is not None:
         gate_cmd.extend(["--shard", shard])
+    if time_budget_s is not None:
+        gate_cmd.extend(["--time-budget-s", str(time_budget_s)])
 
     return {
         "preflight": ["colab", "usage"],
@@ -1054,6 +1057,7 @@ def dispatch_colab(
     shard: str | None = None,
     local_json: Path = Path("registry_shard.json"),
     timeout_seconds: int = 1800,
+    time_budget_s: float | None = None,
     runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Run a shard remotely on Google Colab with guaranteed ``colab stop`` cleanup."""
@@ -1083,6 +1087,7 @@ def dispatch_colab(
             archive_path=archive_path,
             runner_script=runner_script,
             timeout_seconds=timeout_seconds,
+            time_budget_s=time_budget_s,
         )
         export_cmd = [
             "python",
@@ -1712,10 +1717,174 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
             return _SmolVlaVisWrap(ve).eval(), (torch.randn(*shape, dtype=torch.float32),)
         raise RuntimeError(f"Unsupported lerobot model key {key!r} ({repo})")
 
-    if loader in ("av_hivt_decoder", "av_hivt_temporal", "av_qcnet_mlp"):
+    if loader in ("av_hivt_decoder", "av_hivt_temporal"):
+        import pickle
+        import types
+        import urllib.request
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        dim = int(shape[-1])
+        if dim not in (64, 128, 256):
+            raise RuntimeError(f"Unsupported HiVT dim={dim} for {key!r}")
+        ckpt_dim = 128 if (loader == "av_hivt_temporal" or dim == 256) else 64
+        ckpt_urls = {
+            128: "https://raw.githubusercontent.com/ZikangZhou/HiVT/main/checkpoints/HiVT-128/checkpoints/epoch%3D63-step%3D411903.ckpt",
+            64: "https://raw.githubusercontent.com/ZikangZhou/HiVT/main/checkpoints/HiVT-64/checkpoints/epoch%3D63-step%3D411903.ckpt",
+        }
+        cache_dir = Path.home() / ".cache" / "markat" / "hivt"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_path = cache_dir / f"HiVT-{ckpt_dim}-epoch63.ckpt"
+        if not ckpt_path.is_file():
+            tmp_ckpt = ckpt_path.with_suffix(".ckpt.tmp")
+            urllib.request.urlretrieve(ckpt_urls[ckpt_dim], tmp_ckpt)
+            tmp_ckpt.replace(ckpt_path)
+
+        class _SafeUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str) -> Any:
+                if module.startswith(("pytorch_lightning", "lightning")):
+                    return lambda *_a, **_k: None
+                return super().find_class(module, name)
+
+        safe_pickle = types.SimpleNamespace(
+            __name__="safe_hivt_pickle",
+            Unpickler=_SafeUnpickler,
+            load=lambda f: _SafeUnpickler(f).load(),
+            PersistentLoad=None,
+        )
+        ckpt = torch.load(
+            str(ckpt_path), map_location="cpu", weights_only=False, pickle_module=safe_pickle
+        )
+        sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else {}
+        if not isinstance(sd, Mapping) or not sd:
+            raise RuntimeError(f"HiVT checkpoint {ckpt_path} contains no state_dict")
+
+        if loader == "av_hivt_decoder":
+            future_steps = 30
+            num_modes = 6
+            hidden = ckpt_dim
+
+            class _HiVTMLPDecoderWrap(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.hidden_size = hidden
+                    self.num_modes = num_modes
+                    self.future_steps = future_steps
+                    self.aggr_embed = nn.Sequential(
+                        nn.Linear(hidden * 2, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                    )
+                    self.loc = nn.Sequential(
+                        nn.Linear(hidden, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                        nn.Linear(hidden, future_steps * 2),
+                    )
+                    self.scale = nn.Sequential(
+                        nn.Linear(hidden, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                        nn.Linear(hidden, future_steps * 2),
+                    )
+                    self.pi = nn.Sequential(
+                        nn.Linear(hidden * 2, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                        nn.Linear(hidden, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                        nn.Linear(hidden, 1),
+                    )
+
+                def forward(self, concat_embed: Any) -> Any:
+                    local_e, global_single = torch.split(concat_embed, self.hidden_size, dim=-1)
+                    local_exp = local_e.unsqueeze(0).expand(self.num_modes, -1, -1)
+                    global_exp = global_single.unsqueeze(0).expand(self.num_modes, -1, -1)
+                    pi = self.pi(torch.cat((local_exp, global_exp), dim=-1)).squeeze(-1).t()
+                    out = self.aggr_embed(torch.cat((global_exp, local_exp), dim=-1))
+                    loc = self.loc(out).view(self.num_modes, -1, self.future_steps, 2)
+                    scale = (
+                        F.elu(self.scale(out), alpha=1.0).view(self.num_modes, -1, self.future_steps, 2)
+                        + 1.001
+                    )
+                    return torch.cat((loc, scale), dim=-1), pi
+
+            dec_mod = _HiVTMLPDecoderWrap().eval()
+            dec_sd = {k[len("decoder."):]: v for k, v in sd.items() if k.startswith("decoder.")}
+            missing, unexpected = dec_mod.load_state_dict(dec_sd, strict=False)
+            if missing or unexpected:
+                raise RuntimeError(
+                    f"HiVT MLPDecoder checkpoint mismatch for {key!r}: "
+                    f"missing={missing}, unexpected={unexpected}"
+                )
+            return dec_mod, (torch.randn(*shape, dtype=torch.float32),)
+
+        # av_hivt_temporal: HiVT-128 4-layer TemporalEncoder stack
+        hist_steps = int(shape[0])
+        num_layers = 4
+        prefix = "local_encoder.temporal_encoder."
+
+        class _HiVTTemporalLayer(nn.Module):
+            def __init__(self, embed_dim: int = 128, num_heads: int = 8) -> None:
+                super().__init__()
+                self.self_attn = nn.MultiheadAttention(embed_dim=embed_dim, num_heads=num_heads)
+                self.linear1 = nn.Linear(embed_dim, embed_dim * 4)
+                self.linear2 = nn.Linear(embed_dim * 4, embed_dim)
+                self.norm1 = nn.LayerNorm(embed_dim)
+                self.norm2 = nn.LayerNorm(embed_dim)
+
+            def forward(self, x: Any, attn_mask: Any) -> Any:
+                h = self.norm1(x)
+                sa = self.self_attn(h, h, h, attn_mask=attn_mask, need_weights=False)[0]
+                x = x + sa
+                x = x + self.linear2(F.relu(self.linear1(self.norm2(x))))
+                return x
+
+        class _HiVTTemporalEncoderWrap(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.cls_token = nn.Parameter(torch.zeros(1, 1, ckpt_dim))
+                self.pos_embed = nn.Parameter(torch.zeros(hist_steps + 1, 1, ckpt_dim))
+                self.register_buffer("attn_mask", torch.zeros(hist_steps + 1, hist_steps + 1))
+                self.layers = nn.ModuleList(
+                    [_HiVTTemporalLayer(embed_dim=ckpt_dim, num_heads=8) for _ in range(num_layers)]
+                )
+                self.norm = nn.LayerNorm(ckpt_dim)
+
+            def forward(self, x: Any) -> Any:
+                cls_exp = self.cls_token.expand(-1, x.shape[1], -1)
+                h = torch.cat((x, cls_exp), dim=0) + self.pos_embed
+                for layer in self.layers:
+                    h = layer(h, self.attn_mask)
+                return self.norm(h)[-1]
+
+        temp_mod = _HiVTTemporalEncoderWrap().eval()
+        mapped_sd: dict[str, Any] = {}
+        for k, v in sd.items():
+            if not k.startswith(prefix):
+                continue
+            rel = k[len(prefix):]
+            if rel in ("padding_token",):
+                continue
+            if rel.startswith("transformer_encoder.layers."):
+                mapped_sd[rel[len("transformer_encoder."):]] = v
+            elif rel.startswith("transformer_encoder.norm."):
+                mapped_sd[rel[len("transformer_encoder."):]] = v
+            else:
+                mapped_sd[rel] = v
+        missing, unexpected = temp_mod.load_state_dict(mapped_sd, strict=False)
+        if missing or unexpected:
+            raise RuntimeError(
+                f"HiVT TemporalEncoder checkpoint mismatch for {key!r}: "
+                f"missing={missing}, unexpected={unexpected}"
+            )
+        return temp_mod, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "av_qcnet_mlp":
         raise RuntimeError(
             f"External AV checkpoint adapter {loader!r} for {key!r} ({repo}) requires "
-            "upstream repository checkout in sys.path."
+            "upstream Google Drive checkpoint."
         )
 
     if loader == "slam_matcher":
@@ -2270,6 +2439,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shard=args.shard,
             local_json=args.out if args.out is not None else Path("registry_shard.json"),
             timeout_seconds=args.timeout,
+            time_budget_s=args.time_budget_s,
         )
         return 0
     if args.mode == "merge":
