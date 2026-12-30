@@ -14811,4 +14811,990 @@ mod tests {
             "expected float64 zero-underflow rejection, got {res_zf:?}"
         );
     }
+
+    #[test]
+    fn flat_mul_const_assoc_odd_chunk_and_shape_guards() {
+        let mk_chain = |eg: &mut EGraph,
+                        nc_ms: Vec<ClassMeta>,
+                        c_ms: Vec<ClassMeta>,
+                        out_dt: &str|
+         -> (usize, ClassMeta) {
+            let mut ids = Vec::new();
+            for (i, m) in nc_ms.into_iter().enumerate() {
+                ids.push(eg.add(ENode::new(format!("x{i}"), vec![], vec![]), Some(m)));
+            }
+            for (i, m) in c_ms.into_iter().enumerate() {
+                ids.push(eg.add(ENode::new(format!("c{i}"), vec![], vec![]), Some(m)));
+            }
+            let out_m = ClassMeta {
+                dtype: Some(out_dt.to_string()),
+                shape: Some(vec![Dim::Int(2)]),
+                ..ClassMeta::default()
+            };
+            let mut acc = ids[0];
+            for id in ids.into_iter().skip(1) {
+                acc = eg.add(
+                    ENode::new("mul", vec![acc, id], vec![]),
+                    Some(out_m.clone()),
+                );
+            }
+            (acc, out_m)
+        };
+        let tm = |dt: &str, is_const: bool, iv: Option<(f64, f64)>, sh: Vec<Dim>| ClassMeta {
+            dtype: Some(dt.to_string()),
+            is_const,
+            interval: iv,
+            const_bounds: is_const.then_some((1.0, 2.0, false)),
+            shape: Some(sh),
+            ..ClassMeta::default()
+        };
+
+        // 1. Happy path with 4 terms (1 non-const + 3 consts => odd trailing chunk)
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm("float32", false, Some((1.0, 2.0)), vec![Dim::Int(2)])],
+            vec![
+                tm("float32", true, Some((1.0, 2.0)), vec![Dim::Int(2)]),
+                tm("float32", true, Some((1.0, 2.0)), vec![Dim::Int(2)]),
+                tm("float32", true, Some((1.0, 2.0)), vec![Dim::Int(2)]),
+            ],
+            "float32",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_some());
+
+        // 2. NaN / infinite interval rejected
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm(
+                "float32",
+                false,
+                Some((f64::NAN, 1.0)),
+                vec![Dim::Int(2)],
+            )],
+            vec![
+                tm("float32", true, Some((1.0, 1.0)), vec![Dim::Int(2)]),
+                tm("float32", true, Some((1.0, 1.0)), vec![Dim::Int(2)]),
+                tm("float32", true, Some((1.0, 1.0)), vec![Dim::Int(2)]),
+            ],
+            "float32",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+
+        // 3. Odd trailing chunk operand > max_finite rejected (float16)
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm("float16", false, Some((1.0, 1.0)), vec![Dim::Int(2)])],
+            vec![
+                tm("float16", true, Some((1.0, 1.0)), vec![Dim::Int(2)]),
+                tm("float16", true, Some((1.0, 1.0)), vec![Dim::Int(2)]),
+                tm("float16", true, Some((1e5, 1e5)), vec![Dim::Int(2)]),
+            ],
+            "float16",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+
+        // 4. Odd trailing chunk subnormal operand rejected (float16)
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm("float16", false, Some((1.0, 1.0)), vec![Dim::Int(2)])],
+            vec![
+                tm("float16", true, Some((1.0, 1.0)), vec![Dim::Int(2)]),
+                tm("float16", true, Some((1.0, 1.0)), vec![Dim::Int(2)]),
+                tm("float16", true, Some((1e-6, 1e-6)), vec![Dim::Int(2)]),
+            ],
+            "float16",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+
+        // 5. Odd trailing chunk product overflow rejected (float16)
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm(
+                "float16",
+                false,
+                Some((100.0, 100.0)),
+                vec![Dim::Int(2)],
+            )],
+            vec![
+                tm("float16", true, Some((10.0, 10.0)), vec![Dim::Int(2)]),
+                tm("float16", true, Some((10.0, 10.0)), vec![Dim::Int(2)]),
+                tm("float16", true, Some((100.0, 100.0)), vec![Dim::Int(2)]),
+            ],
+            "float16",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+
+        // 6. Odd trailing chunk product underflow to zero rejected (float64)
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm(
+                "float64",
+                false,
+                Some((1e-100, 1e-100)),
+                vec![Dim::Int(2)],
+            )],
+            vec![
+                tm("float64", true, Some((1e-100, 1e-100)), vec![Dim::Int(2)]),
+                tm("float64", true, Some((1e-100, 1e-100)), vec![Dim::Int(2)]),
+                tm("float64", true, Some((1e-100, 1e-100)), vec![Dim::Int(2)]),
+            ],
+            "float64",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+
+        // 7. Odd trailing chunk subnormal product rejected (float16)
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm("float16", false, Some((1e-2, 1e-2)), vec![Dim::Int(2)])],
+            vec![
+                tm("float16", true, Some((1e-2, 1e-2)), vec![Dim::Int(2)]),
+                tm("float16", true, Some((1e-2, 1e-2)), vec![Dim::Int(2)]),
+                tm("float16", true, Some((1e-1, 1e-1)), vec![Dim::Int(2)]),
+            ],
+            "float16",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+
+        // 8. Non-broadcastable const shapes rejected
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm("float32", false, None, vec![Dim::Int(2)])],
+            vec![
+                tm("float32", true, None, vec![Dim::Int(2), Dim::Int(3)]),
+                tm("float32", true, None, vec![Dim::Int(4), Dim::Int(5)]),
+                tm("float32", true, None, vec![Dim::Int(2)]),
+            ],
+            "float32",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+
+        // 9. Refused tensor-const product (float16 overflow bounds) rejected
+        let huge_c = ClassMeta {
+            dtype: Some("float16".to_string()),
+            is_const: true,
+            shape: Some(vec![Dim::Int(2)]),
+            const_bounds: Some((1000.0, 1000.0, false)),
+            ..ClassMeta::default()
+        };
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![tm("float16", false, None, vec![Dim::Int(2)])],
+            vec![huge_c.clone(), huge_c.clone(), huge_c],
+            "float16",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+
+        // 10. Non-broadcastable non-const shapes rejected
+        let ok_c = ClassMeta {
+            dtype: Some("float32".to_string()),
+            is_const: true,
+            shape: Some(vec![Dim::Int(2)]),
+            const_bounds: Some((1.0, 2.0, false)),
+            ..ClassMeta::default()
+        };
+        let mut eg = EGraph::new();
+        let (cid, om) = mk_chain(
+            &mut eg,
+            vec![
+                tm("float32", false, None, vec![Dim::Int(2), Dim::Int(3)]),
+                tm("float32", false, None, vec![Dim::Int(4), Dim::Int(5)]),
+            ],
+            vec![ok_c.clone(), ok_c.clone(), ok_c],
+            "float32",
+        );
+        assert!(flat_mul_const_assoc(&mut eg, cid, om).is_none());
+    }
+
+    #[test]
+    fn block_sparse_attn_idioms_and_error_bound_branches() {
+        // join_error_bound all arms including NaN propagation
+        assert!(join_error_bound(Some(f64::NAN), Some(0.1)).is_some_and(f64::is_nan));
+        assert!(join_error_bound(Some(0.1), Some(f64::NAN)).is_some_and(f64::is_nan));
+        assert_eq!(join_error_bound(Some(0.2), Some(0.5)), Some(0.5));
+        assert_eq!(join_error_bound(Some(0.3), None), Some(0.3));
+        assert_eq!(join_error_bound(None, Some(0.4)), Some(0.4));
+        assert_eq!(join_error_bound(None, None), None);
+
+        // attr_is_zero_or_false all arms
+        assert!(attr_is_zero_or_false(&Attr::Int(0)));
+        assert!(!attr_is_zero_or_false(&Attr::Int(1)));
+        assert!(attr_is_zero_or_false(&Attr::float(0.0)));
+        assert!(!attr_is_zero_or_false(&Attr::float(0.1)));
+        assert!(!attr_is_zero_or_false(&Attr::Str("x".to_string())));
+
+        let mk_meta = |sh: Vec<i64>, dt: &str, err: Option<f64>| ClassMeta {
+            shape: Some(sh.into_iter().map(Dim::Int).collect()),
+            dtype: Some(dt.to_string()),
+            error_bound: err,
+            ..ClassMeta::default()
+        };
+
+        // apply_idiom_rope_swap happy path + mismatched cos/sin + complex decline
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("x", vec![], vec![]),
+            Some(mk_meta(vec![1, 4, 8], "float32", None)),
+        );
+        let cos = eg.add(
+            ENode::new("c", vec![], vec![]),
+            Some(mk_meta(vec![1, 4, 8], "float32", None)),
+        );
+        let sin = eg.add(
+            ENode::new("s", vec![], vec![]),
+            Some(mk_meta(vec![1, 4, 8], "float32", None)),
+        );
+        let rope_cid = eg.add(
+            ENode::new("rope_a", vec![x, cos, sin], vec![Attr::Int(1)]),
+            Some(mk_meta(vec![1, 4, 8], "float32", None)),
+        );
+        let subst = vec![
+            ("x".to_string(), x),
+            ("cos".to_string(), cos),
+            ("sin".to_string(), sin),
+        ];
+        assert!(apply_idiom_rope_swap(&mut eg, rope_cid, &subst, "rope_a", "rope_b").is_some());
+
+        let bad_sin = eg.add(
+            ENode::new("bs", vec![], vec![]),
+            Some(mk_meta(vec![1, 4, 4], "float32", None)),
+        );
+        let bad_rope = eg.add(
+            ENode::new("rope_a", vec![x, cos, bad_sin], vec![]),
+            Some(mk_meta(vec![1, 4, 8], "float32", None)),
+        );
+        let bad_subst = vec![
+            ("x".to_string(), x),
+            ("cos".to_string(), cos),
+            ("sin".to_string(), bad_sin),
+        ];
+        assert!(apply_idiom_rope_swap(&mut eg, bad_rope, &bad_subst, "rope_a", "rope_b").is_none());
+
+        let cx = eg.add(
+            ENode::new("cx", vec![], vec![]),
+            Some(mk_meta(vec![1, 4, 8], "complex64", None)),
+        );
+        let c_rope = eg.add(
+            ENode::new("rope_a", vec![cx, cos, sin], vec![]),
+            Some(mk_meta(vec![1, 4, 8], "complex64", None)),
+        );
+        let c_subst = vec![
+            ("x".to_string(), cx),
+            ("cos".to_string(), cos),
+            ("sin".to_string(), sin),
+        ];
+        assert!(apply_idiom_rope_swap(&mut eg, c_rope, &c_subst, "rope_a", "rope_b").is_none());
+
+        // apply_idiom_sin_swap happy path + empty shape decline + complex decline
+        let pos = eg.add(
+            ENode::new("p", vec![], vec![]),
+            Some(mk_meta(vec![4], "float32", None)),
+        );
+        let inv = eg.add(
+            ENode::new("i", vec![], vec![]),
+            Some(mk_meta(vec![8], "float32", None)),
+        );
+        let sin_cid = eg.add(
+            ENode::new("sin_a", vec![pos, inv], vec![]),
+            Some(mk_meta(vec![4, 8], "float32", None)),
+        );
+        let sin_subst = vec![("pos".to_string(), pos), ("inv".to_string(), inv)];
+        assert!(apply_idiom_sin_swap(&mut eg, sin_cid, &sin_subst, "sin_a", "sin_b").is_some());
+
+        let empty_p = eg.add(
+            ENode::new("ep", vec![], vec![]),
+            Some(mk_meta(vec![], "float32", None)),
+        );
+        let es_cid = eg.add(
+            ENode::new("sin_a", vec![empty_p, inv], vec![]),
+            Some(mk_meta(vec![8], "float32", None)),
+        );
+        let es_subst = vec![("pos".to_string(), empty_p), ("inv".to_string(), inv)];
+        assert!(apply_idiom_sin_swap(&mut eg, es_cid, &es_subst, "sin_a", "sin_b").is_none());
+
+        let c_pos = eg.add(
+            ENode::new("cp", vec![], vec![]),
+            Some(mk_meta(vec![4], "complex64", None)),
+        );
+        let cs_cid = eg.add(
+            ENode::new("sin_a", vec![c_pos, inv], vec![]),
+            Some(mk_meta(vec![4, 8], "complex64", None)),
+        );
+        let cs_subst = vec![("pos".to_string(), c_pos), ("inv".to_string(), inv)];
+        assert!(apply_idiom_sin_swap(&mut eg, cs_cid, &cs_subst, "sin_a", "sin_b").is_none());
+
+        // apply_sdpa_to_block_sparse_attn & apply_block_sparse_attn_to_sdpa
+        let q = eg.add(
+            ENode::new("q", vec![], vec![]),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        let k = eg.add(
+            ENode::new("k", vec![], vec![]),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        let v = eg.add(
+            ENode::new("v", vec![], vec![]),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        let bm = eg.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![
+                    Attr::Int(4),
+                    Attr::Int(4),
+                    Attr::float(0.5),
+                    Attr::float(0.01),
+                ],
+            ),
+            Some(mk_meta(vec![1, 1, 16, 16], "float32", Some(0.02))),
+        );
+        let sdpa_ok = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, bm],
+                vec![Attr::float(0.0), Attr::Int(0), Attr::float(0.25)],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", Some(0.005))),
+        );
+        let s_subst = vec![
+            ("q".to_string(), q),
+            ("k".to_string(), k),
+            ("v".to_string(), v),
+            ("m".to_string(), bm),
+        ];
+        let Some(bs_cid) = apply_sdpa_to_block_sparse_attn(&mut eg, sdpa_ok, &s_subst) else {
+            panic!("expected block_sparse_attn rewrite");
+        };
+        assert!(apply_block_sparse_attn_to_sdpa(&mut eg, bs_cid, &s_subst).is_some());
+
+        // Fallback via sdpa.attrs[3..7] without block_mask node + mask error_bound + cid error_bound
+        let raw_m = eg.add(
+            ENode::new("mask", vec![], vec![]),
+            Some(mk_meta(vec![1, 1, 16, 16], "float32", Some(0.03))),
+        );
+        let sdpa_attr = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, raw_m],
+                vec![
+                    Attr::Int(0),
+                    Attr::Bool(false),
+                    Attr::float(0.125),
+                    Attr::Int(4),
+                    Attr::Int(4),
+                    Attr::float(0.75),
+                ],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        let sa_subst = vec![
+            ("q".to_string(), q),
+            ("k".to_string(), k),
+            ("v".to_string(), v),
+            ("m".to_string(), raw_m),
+        ];
+        assert!(apply_sdpa_to_block_sparse_attn(&mut eg, sdpa_attr, &sa_subst).is_some());
+
+        // Rejections: non-zero dropout, is_causal, bad bq/sparsity/err, seq < bq, missing meta
+        let bad_drop = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, bm],
+                vec![Attr::float(0.1), Attr::Int(0)],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        assert!(apply_sdpa_to_block_sparse_attn(&mut eg, bad_drop, &s_subst).is_none());
+
+        let bad_causal = eg.add(
+            ENode::new("sdpa", vec![q, k, v, bm], vec![Attr::Int(0), Attr::Int(1)]),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        assert!(apply_sdpa_to_block_sparse_attn(&mut eg, bad_causal, &s_subst).is_none());
+
+        let bm_bad_sp = eg.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![Attr::Int(4), Attr::Int(4), Attr::float(1.5)],
+            ),
+            Some(mk_meta(vec![1, 1, 16, 16], "float32", None)),
+        );
+        let s_bad_sp = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, bm_bad_sp],
+                vec![Attr::Int(0), Attr::Int(0)],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        let sp_subst = vec![
+            ("q".to_string(), q),
+            ("k".to_string(), k),
+            ("v".to_string(), v),
+            ("m".to_string(), bm_bad_sp),
+        ];
+        assert!(apply_sdpa_to_block_sparse_attn(&mut eg, s_bad_sp, &sp_subst).is_none());
+
+        let bm_bad_err = eg.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![
+                    Attr::Int(4),
+                    Attr::Int(4),
+                    Attr::float(0.5),
+                    Attr::float(-0.1),
+                ],
+            ),
+            Some(mk_meta(vec![1, 1, 16, 16], "float32", None)),
+        );
+        let s_bad_err = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, bm_bad_err],
+                vec![Attr::Int(0), Attr::Int(0)],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        let er_subst = vec![
+            ("q".to_string(), q),
+            ("k".to_string(), k),
+            ("v".to_string(), v),
+            ("m".to_string(), bm_bad_err),
+        ];
+        assert!(apply_sdpa_to_block_sparse_attn(&mut eg, s_bad_err, &er_subst).is_none());
+
+        let bm_big = eg.add(
+            ENode::new(
+                "block_mask",
+                vec![],
+                vec![Attr::Int(32), Attr::Int(32), Attr::float(0.5)],
+            ),
+            Some(mk_meta(vec![1, 1, 16, 16], "float32", None)),
+        );
+        let s_big = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, bm_big],
+                vec![Attr::Int(0), Attr::Int(0)],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        let bg_subst = vec![
+            ("q".to_string(), q),
+            ("k".to_string(), k),
+            ("v".to_string(), v),
+            ("m".to_string(), bm_big),
+        ];
+        assert!(apply_sdpa_to_block_sparse_attn(&mut eg, s_big, &bg_subst).is_none());
+
+        let no_meta_m = eg.add(
+            ENode::new("plain_m", vec![], vec![]),
+            Some(mk_meta(vec![1, 1, 16, 16], "float32", None)),
+        );
+        let s_nometa = eg.add(
+            ENode::new(
+                "sdpa",
+                vec![q, k, v, no_meta_m],
+                vec![Attr::Int(0), Attr::Int(0)],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        let nm_subst = vec![
+            ("q".to_string(), q),
+            ("k".to_string(), k),
+            ("v".to_string(), v),
+            ("m".to_string(), no_meta_m),
+        ];
+        assert!(apply_sdpa_to_block_sparse_attn(&mut eg, s_nometa, &nm_subst).is_none());
+
+        // block_sparse_attn_to_sdpa without optional scale attr + complex decline
+        let bs_noscale = eg.add(
+            ENode::new(
+                "block_sparse_attn",
+                vec![q, k, v, bm],
+                vec![
+                    Attr::Int(4),
+                    Attr::Int(4),
+                    Attr::float(0.5),
+                    Attr::float(0.0),
+                ],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "float32", None)),
+        );
+        assert!(apply_block_sparse_attn_to_sdpa(&mut eg, bs_noscale, &s_subst).is_some());
+
+        let q_c = eg.add(
+            ENode::new("q_c", vec![], vec![]),
+            Some(mk_meta(vec![1, 2, 16, 8], "complex64", None)),
+        );
+        let bs_cplx = eg.add(
+            ENode::new(
+                "block_sparse_attn",
+                vec![q_c, k, v, bm],
+                vec![
+                    Attr::Int(4),
+                    Attr::Int(4),
+                    Attr::float(0.5),
+                    Attr::float(0.0),
+                ],
+            ),
+            Some(mk_meta(vec![1, 2, 16, 8], "complex64", None)),
+        );
+        let c_bs_subst = vec![
+            ("q".to_string(), q_c),
+            ("k".to_string(), k),
+            ("v".to_string(), v),
+            ("m".to_string(), bm),
+        ];
+        assert!(apply_block_sparse_attn_to_sdpa(&mut eg, bs_cplx, &c_bs_subst).is_none());
+
+        // extract_svd_spec branches via linear attrs and w_ref attrs
+        let w_svd = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Int(4), Attr::float(0.05)]),
+            Some(ClassMeta {
+                shape: Some(vec![Dim::Int(8), Dim::Int(8)]),
+                dtype: Some("float32".to_string()),
+                is_const: true,
+                ..ClassMeta::default()
+            }),
+        );
+        let lin_no_attr = ENode::new("linear", vec![q, w_svd], vec![]);
+        assert_eq!(extract_svd_spec(&eg, &lin_no_attr, w_svd), Some((4, 0.05)));
+        let lin_int_err = ENode::new("linear", vec![q, w_svd], vec![Attr::Int(2), Attr::Int(0)]);
+        assert_eq!(extract_svd_spec(&eg, &lin_int_err, w_svd), Some((2, 0.0)));
+        assert_eq!(
+            extract_svd_spec(&eg, &ENode::new("linear", vec![q, bm], vec![]), bm),
+            None
+        );
+    }
+
+    #[test]
+    fn cancel_and_add_mul_factor_guard_branches() {
+        let tm = |dt: &str,
+                  is_const: bool,
+                  sv: Option<f64>,
+                  iv: Option<(f64, f64)>,
+                  cb: Option<(f64, f64, bool)>,
+                  sh: Vec<Dim>| ClassMeta {
+            dtype: Some(dt.to_string()),
+            is_const,
+            scalar_val: sv,
+            interval: iv,
+            const_bounds: cb,
+            shape: Some(sh),
+            ..ClassMeta::default()
+        };
+
+        // apply_cancel float guards: const_bounds > max_finite, non-finite interval,
+        // inner_iv overflow, and excessive relative roundoff (> 0.05)
+        let mut eg = EGraph::new();
+        let s_huge = eg.add(
+            ENode::new("sh", vec![], vec![]),
+            Some(tm(
+                "float16",
+                true,
+                None,
+                Some((1.0, 1.0)),
+                Some((1e5, 1e5, false)),
+                vec![Dim::Int(2)],
+            )),
+        );
+        let c_ok = eg.add(
+            ENode::new("co", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1.0, 1.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let in_h = eg.add(
+            ENode::new("add", vec![s_huge, c_ok], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1.0, 1.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let out_h = eg.add(
+            ENode::new("sub", vec![in_h, c_ok], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1.0, 1.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(
+            apply_add_sub_cancel(&mut eg, out_h, s_huge, c_ok, CancelForm::AddSubRight).is_none()
+        );
+
+        let s_nan = eg.add(
+            ENode::new("sn", vec![], vec![]),
+            Some(tm(
+                "float32",
+                false,
+                None,
+                Some((f64::NAN, 1.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let c_f32 = eg.add(
+            ENode::new("cf", vec![], vec![]),
+            Some(tm(
+                "float32",
+                false,
+                None,
+                Some((1.0, 1.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let in_n = eg.add(
+            ENode::new("add", vec![s_nan, c_f32], vec![]),
+            Some(tm(
+                "float32",
+                false,
+                None,
+                Some((1.0, 1.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let out_n = eg.add(
+            ENode::new("sub", vec![in_n, c_f32], vec![]),
+            Some(tm(
+                "float32",
+                false,
+                None,
+                Some((1.0, 1.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(
+            apply_add_sub_cancel(&mut eg, out_n, s_nan, c_f32, CancelForm::AddSubRight).is_none()
+        );
+
+        let s_big16 = eg.add(
+            ENode::new("sb16", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((50000.0, 50000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let c_big16 = eg.add(
+            ENode::new("cb16", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((50000.0, 50000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let in_b16 = eg.add(
+            ENode::new("add", vec![s_big16, c_big16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((50000.0, 50000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let out_b16 = eg.add(
+            ENode::new("sub", vec![in_b16, c_big16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((50000.0, 50000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(
+            apply_add_sub_cancel(&mut eg, out_b16, s_big16, c_big16, CancelForm::AddSubRight)
+                .is_none()
+        );
+
+        // apply_cancel SubAddRight catastrophic cancellation (zero residual, large sum)
+        let s_zero = eg.add(
+            ENode::new("sz", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((0.0, 0.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let c_mid = eg.add(
+            ENode::new("cm", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1000.0, 1000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let in_sa = eg.add(
+            ENode::new("sub", vec![s_zero, c_mid], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((-1000.0, 1000.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let out_sa = eg.add(
+            ENode::new("add", vec![in_sa, c_mid], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((0.0, 0.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(
+            apply_add_sub_cancel(&mut eg, out_sa, s_zero, c_mid, CancelForm::SubAddRight).is_none()
+        );
+
+        // apply_add_mul_factor guards: negative zero c, non-const c, int mismatch,
+        // float16 overflow/subnormal stage, const_bounds > max_finite
+        let form_l = FactorForm {
+            lhs_c_left: true,
+            rhs_c_left: true,
+            emit_c_left: true,
+        };
+        let x16 = eg.add(
+            ENode::new("x16", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1.0, 2.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let y16 = eg.add(
+            ENode::new("y16", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1.0, 2.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let c_neg0 = eg.add(
+            ENode::new("cn0", vec![], vec![]),
+            Some(tm(
+                "float16",
+                true,
+                Some(-0.0),
+                Some((0.0, 0.0)),
+                None,
+                vec![],
+            )),
+        );
+        let m_n0a = eg.add(
+            ENode::new("mul", vec![c_neg0, x16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((0.0, 0.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let m_n0b = eg.add(
+            ENode::new("mul", vec![c_neg0, y16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((0.0, 0.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let add_n0 = eg.add(
+            ENode::new("add", vec![m_n0a, m_n0b], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((0.0, 0.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(apply_add_mul_factor(&mut eg, add_n0, c_neg0, x16, y16, form_l).is_none());
+
+        let c_i32 = eg.add(
+            ENode::new("ci32", vec![], vec![]),
+            Some(tm("int32", true, Some(2.5), None, None, vec![])),
+        );
+        let xi32 = eg.add(
+            ENode::new("xi32", vec![], vec![]),
+            Some(tm("int32", false, None, None, None, vec![Dim::Int(2)])),
+        );
+        let yi32 = eg.add(
+            ENode::new("yi32", vec![], vec![]),
+            Some(tm("int32", false, None, None, None, vec![Dim::Int(2)])),
+        );
+        let mi_a = eg.add(
+            ENode::new("mul", vec![c_i32, xi32], vec![]),
+            Some(tm("int32", false, None, None, None, vec![Dim::Int(2)])),
+        );
+        let mi_b = eg.add(
+            ENode::new("mul", vec![c_i32, yi32], vec![]),
+            Some(tm("int32", false, None, None, None, vec![Dim::Int(2)])),
+        );
+        let ai_sum = eg.add(
+            ENode::new("add", vec![mi_a, mi_b], vec![]),
+            Some(tm("int32", false, None, None, None, vec![Dim::Int(2)])),
+        );
+        assert!(apply_add_mul_factor(&mut eg, ai_sum, c_i32, xi32, yi32, form_l).is_none());
+
+        let c_f16_sub = eg.add(
+            ENode::new("cfsub", vec![], vec![]),
+            Some(tm(
+                "float16",
+                true,
+                Some(1e-6),
+                Some((1e-6, 1e-6)),
+                None,
+                vec![],
+            )),
+        );
+        let ms_a = eg.add(
+            ENode::new("mul", vec![c_f16_sub, x16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1e-6, 2e-6)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let ms_b = eg.add(
+            ENode::new("mul", vec![c_f16_sub, y16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((1e-6, 2e-6)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let as_sum = eg.add(
+            ENode::new("add", vec![ms_a, ms_b], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((2e-6, 4e-6)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(apply_add_mul_factor(&mut eg, as_sum, c_f16_sub, x16, y16, form_l).is_none());
+
+        let c_f16_big = eg.add(
+            ENode::new("cfbig", vec![], vec![]),
+            Some(tm(
+                "float16",
+                true,
+                Some(500.0),
+                Some((500.0, 500.0)),
+                None,
+                vec![],
+            )),
+        );
+        let x_huge = eg.add(
+            ENode::new("xhuge", vec![], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((100.0, 200.0)),
+                Some((1e5, 1e5, false)),
+                vec![Dim::Int(2)],
+            )),
+        );
+        let mb_a = eg.add(
+            ENode::new("mul", vec![c_f16_big, x_huge], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((100.0, 200.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let mb_b = eg.add(
+            ENode::new("mul", vec![c_f16_big, y16], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((100.0, 200.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        let ab_sum = eg.add(
+            ENode::new("add", vec![mb_a, mb_b], vec![]),
+            Some(tm(
+                "float16",
+                false,
+                None,
+                Some((200.0, 400.0)),
+                None,
+                vec![Dim::Int(2)],
+            )),
+        );
+        assert!(apply_add_mul_factor(&mut eg, ab_sum, c_f16_big, x_huge, y16, form_l).is_none());
+    }
 }

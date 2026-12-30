@@ -342,3 +342,27 @@ fn match_in_class_delta(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::ENode;
+
+    #[test]
+    fn ematch_delta_ro_matches_compressed_snapshot() {
+        let mut eg = EGraph::new();
+        let x = eg.add(ENode::new("x", vec![], vec![]), None);
+        let y = eg.add(ENode::new("y", vec![], vec![]), None);
+        let _add = eg.add(ENode::new("add", vec![x, y], vec![]), None);
+        eg.compress_uf();
+        let pat = Pattern::Op(
+            "add".to_string(),
+            vec![Pattern::Var("a".to_string()), Pattern::Var("b".to_string())],
+        );
+        let (matches, inspected) = ematch_delta_ro(&eg, &pat, 0);
+        assert_eq!(matches.len(), 1);
+        assert!(inspected >= 1);
+        let (empty_matches, _) = ematch_delta_ro(&eg, &pat, u64::MAX);
+        assert!(empty_matches.is_empty());
+    }
+}

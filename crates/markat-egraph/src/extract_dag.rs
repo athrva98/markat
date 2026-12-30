@@ -3263,4 +3263,24 @@ mod tests {
         assert_eq!(k1.len(), 1);
         assert_eq!(k1[0].selection, baseline);
     }
+
+    #[test]
+    fn mode_names_and_empty_solve_single_core() {
+        assert_eq!(Mode::Tree.name(), "tree");
+        assert_eq!(Mode::Exact.name(), "exact");
+        assert_eq!(Mode::Greedy.name(), "greedy");
+
+        let empty = Island {
+            num_classes: 1,
+            nodes: vec![],
+            roots: vec![],
+            class_bytes: vec![0.0],
+        };
+        let sol = solve_single_core(&empty, 16, 100, None);
+        assert_eq!(sol.mode, Mode::Tree);
+        assert!(sol.exact);
+        assert!(sol.feasible);
+        assert_eq!(sol.total, 0.0);
+        assert_eq!(sol.selection, vec![None]);
+    }
 }

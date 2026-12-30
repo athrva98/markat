@@ -1561,4 +1561,152 @@ mod tests {
             .class(neg_min)
             .is_some_and(|cls| cls.nodes.iter().any(|n| n.op == "neg")));
     }
+
+    #[test]
+    fn eager_scalar_folding_uint64_signed_and_float_ops() {
+        let mut eg = EGraph::new();
+        eg.set_eager_simplify(true);
+        let meta_dt = |dt: &str, sv: Option<f64>| ClassMeta {
+            shape: Some(vec![]),
+            dtype: Some(dt.to_string()),
+            is_const: true,
+            scalar_val: sv,
+            ..ClassMeta::default()
+        };
+
+        // uint64 add, sub, mul, underflow, overflow, and non-folded div
+        let u5 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(5)]),
+            Some(meta_dt("torch.uint64", Some(5.0))),
+        );
+        let u3 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(3)]),
+            Some(meta_dt("torch.uint64", Some(3.0))),
+        );
+        let u_add = eg.add(
+            ENode::new("add", vec![u5, u3], vec![]),
+            Some(meta_dt("torch.uint64", None)),
+        );
+        assert!(eg.class(u_add).is_some_and(|c| c
+            .nodes
+            .iter()
+            .any(|n| n.op == "scalar" && n.attrs == vec![Attr::Int(8)])));
+        let u_sub = eg.add(
+            ENode::new("sub", vec![u5, u3], vec![]),
+            Some(meta_dt("torch.uint64", None)),
+        );
+        assert!(eg.class(u_sub).is_some_and(|c| c
+            .nodes
+            .iter()
+            .any(|n| n.op == "scalar" && n.attrs == vec![Attr::Int(2)])));
+        let u_mul = eg.add(
+            ENode::new("mul", vec![u5, u3], vec![]),
+            Some(meta_dt("torch.uint64", None)),
+        );
+        assert!(eg.class(u_mul).is_some_and(|c| c
+            .nodes
+            .iter()
+            .any(|n| n.op == "scalar" && n.attrs == vec![Attr::Int(15)])));
+        let u_und = eg.add(
+            ENode::new("sub", vec![u3, u5], vec![]),
+            Some(meta_dt("torch.uint64", None)),
+        );
+        assert!(eg
+            .class(u_und)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "sub")));
+        let u_div = eg.add(
+            ENode::new("div", vec![u5, u3], vec![]),
+            Some(meta_dt("torch.uint64", None)),
+        );
+        assert!(eg
+            .class(u_div)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "div")));
+
+        // Signed int64 sub, mul; int8 overflow declined
+        let s7 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(7)]),
+            Some(meta_dt("torch.int64", Some(7.0))),
+        );
+        let s4 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(4)]),
+            Some(meta_dt("torch.int64", Some(4.0))),
+        );
+        let s_sub = eg.add(
+            ENode::new("sub", vec![s7, s4], vec![]),
+            Some(meta_dt("torch.int64", None)),
+        );
+        assert!(eg.class(s_sub).is_some_and(|c| c
+            .nodes
+            .iter()
+            .any(|n| n.op == "scalar" && n.attrs == vec![Attr::Int(3)])));
+        let s_mul = eg.add(
+            ENode::new("mul", vec![s7, s4], vec![]),
+            Some(meta_dt("torch.int64", None)),
+        );
+        assert!(eg.class(s_mul).is_some_and(|c| c
+            .nodes
+            .iter()
+            .any(|n| n.op == "scalar" && n.attrs == vec![Attr::Int(28)])));
+
+        let i8_100 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Int(100)]),
+            Some(meta_dt("torch.int8", Some(100.0))),
+        );
+        let i8_ovf = eg.add(
+            ENode::new("add", vec![i8_100, i8_100], vec![]),
+            Some(meta_dt("torch.int8", None)),
+        );
+        assert!(eg
+            .class(i8_ovf)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "add")));
+
+        // float32 add, sub, mul, div, and div by zero
+        let f6 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Float(6.0_f64.to_bits())]),
+            Some(meta_dt("torch.float32", Some(6.0))),
+        );
+        let f2 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Float(2.0_f64.to_bits())]),
+            Some(meta_dt("torch.float32", Some(2.0))),
+        );
+        let f0 = eg.add(
+            ENode::new("scalar", vec![], vec![Attr::Float(0.0_f64.to_bits())]),
+            Some(meta_dt("torch.float32", Some(0.0))),
+        );
+        let f_add = eg.add(
+            ENode::new("add", vec![f6, f2], vec![]),
+            Some(meta_dt("torch.float32", None)),
+        );
+        assert!(eg
+            .class(f_add)
+            .is_some_and(|c| c.meta.scalar_val == Some(8.0)));
+        let f_sub = eg.add(
+            ENode::new("sub", vec![f6, f2], vec![]),
+            Some(meta_dt("torch.float32", None)),
+        );
+        assert!(eg
+            .class(f_sub)
+            .is_some_and(|c| c.meta.scalar_val == Some(4.0)));
+        let f_mul = eg.add(
+            ENode::new("mul", vec![f6, f2], vec![]),
+            Some(meta_dt("torch.float32", None)),
+        );
+        assert!(eg
+            .class(f_mul)
+            .is_some_and(|c| c.meta.scalar_val == Some(12.0)));
+        let f_div = eg.add(
+            ENode::new("div", vec![f6, f2], vec![]),
+            Some(meta_dt("torch.float32", None)),
+        );
+        assert!(eg
+            .class(f_div)
+            .is_some_and(|c| c.meta.scalar_val == Some(3.0)));
+        let f_div0 = eg.add(
+            ENode::new("div", vec![f6, f0], vec![]),
+            Some(meta_dt("torch.float32", None)),
+        );
+        assert!(eg
+            .class(f_div0)
+            .is_some_and(|c| c.nodes.iter().any(|n| n.op == "div")));
+    }
 }

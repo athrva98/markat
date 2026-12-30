@@ -1844,4 +1844,293 @@ mod tests {
             Some(vec![Dim::Int(8)])
         );
     }
+
+    #[test]
+    fn symbolic_weight_propagator_error_and_broadcast_branches() {
+        // broadcast_shape & propagate_w_binary
+        assert_eq!(
+            broadcast_shape(
+                &[Dim::Int(1), Dim::Int(3)],
+                &[Dim::Int(2), Dim::Int(1), Dim::Int(3)]
+            ),
+            Some(vec![Dim::Int(2), Dim::Int(1), Dim::Int(3)])
+        );
+        assert_eq!(
+            broadcast_shape(
+                &[Dim::Int(2), Dim::Int(1), Dim::Int(3)],
+                &[Dim::Int(4), Dim::Int(3)]
+            ),
+            Some(vec![Dim::Int(2), Dim::Int(4), Dim::Int(3)])
+        );
+        assert_eq!(
+            broadcast_shape(&[Dim::Int(2), Dim::Int(3)], &[Dim::Int(4), Dim::Int(5)]),
+            None
+        );
+
+        let a = weight_meta(vec![1, 3], "torch.float32");
+        let b = weight_meta(vec![2, 1, 3], "torch.float32");
+        let c = weight_meta(vec![4, 5], "torch.float32");
+        for op in ["w_add", "w_sub", "w_mul", "w_div"] {
+            assert!(
+                propagate_weight_meta(&ENode::new(op, vec![0], vec![]), &[Some(&a)], None)
+                    .conflict
+                    .as_deref()
+                    .is_some_and(|m| m.contains("requires 2 operands"))
+            );
+            assert_eq!(
+                propagate_weight_meta(
+                    &ENode::new(op, vec![0, 1], vec![]),
+                    &[Some(&a), Some(&b)],
+                    None,
+                )
+                .shape,
+                Some(vec![Dim::Int(2), Dim::Int(1), Dim::Int(3)])
+            );
+            assert!(propagate_weight_meta(
+                &ENode::new(op, vec![0, 1], vec![]),
+                &[Some(&a), Some(&c)],
+                None,
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("not broadcastable")));
+        }
+
+        // w_neg and w_cast arity guards
+        assert!(
+            propagate_weight_meta(&ENode::new("w_neg", vec![], vec![]), &[], None)
+                .conflict
+                .as_deref()
+                .is_some_and(|m| m.contains("requires 1 operand"))
+        );
+        assert_eq!(
+            propagate_weight_meta(&ENode::new("w_neg", vec![0], vec![]), &[Some(&a)], None).shape,
+            Some(vec![Dim::Int(1), Dim::Int(3)])
+        );
+        for op in ["w_cast_fp16", "w_cast_bf16"] {
+            assert!(propagate_weight_meta(
+                &ENode::new(op, vec![0, 1], vec![]),
+                &[Some(&a), Some(&b)],
+                None
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("requires 1 operand")));
+        }
+
+        // w_transpose guards and negative axes
+        let w2d = weight_meta(vec![2, 5], "torch.float32");
+        let w1d = weight_meta(vec![5], "torch.float32");
+        let w_noshape = ClassMeta {
+            dtype: Some("torch.float32".to_string()),
+            ..ClassMeta::default()
+        };
+        assert!(
+            propagate_weight_meta(&ENode::new("w_transpose", vec![], vec![]), &[], None)
+                .conflict
+                .as_deref()
+                .is_some_and(|m| m.contains("requires 1 operand"))
+        );
+        assert_eq!(
+            propagate_weight_meta(&ENode::new("w_transpose", vec![0], vec![]), &[None], None).shape,
+            None
+        );
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_transpose", vec![0], vec![]),
+                &[Some(&w_noshape)],
+                None,
+            )
+            .dtype
+            .as_deref(),
+            Some("torch.float32")
+        );
+        assert!(propagate_weight_meta(
+            &ENode::new("w_transpose", vec![0], vec![Attr::Int(0)]),
+            &[Some(&w2d)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("must be a tuple")));
+        assert!(propagate_weight_meta(
+            &ENode::new(
+                "w_transpose",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Int(0)])],
+            ),
+            &[Some(&w2d)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("does not match rank")));
+        assert!(propagate_weight_meta(
+            &ENode::new(
+                "w_transpose",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Bool(true), Attr::Int(0)])],
+            ),
+            &[Some(&w2d)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("must be ints")));
+        assert!(propagate_weight_meta(
+            &ENode::new(
+                "w_transpose",
+                vec![0],
+                vec![Attr::Tuple(vec![Attr::Int(-3), Attr::Int(0)])],
+            ),
+            &[Some(&w2d)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("out of range")));
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new(
+                    "w_transpose",
+                    vec![0],
+                    vec![Attr::Tuple(vec![Attr::Int(-1), Attr::Int(-2)])],
+                ),
+                &[Some(&w2d)],
+                None,
+            )
+            .shape,
+            Some(vec![Dim::Int(5), Dim::Int(2)])
+        );
+        assert!(propagate_weight_meta(
+            &ENode::new("w_transpose", vec![0], vec![]),
+            &[Some(&w1d)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("at least 2D")));
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_transpose", vec![0], vec![]),
+                &[Some(&w2d)],
+                None
+            )
+            .shape,
+            Some(vec![Dim::Int(5), Dim::Int(2)])
+        );
+
+        // w_matmul guards
+        let w0d = weight_meta(vec![], "torch.float32");
+        let w3a = weight_meta(vec![2, 4, 8], "torch.float32");
+        let w3b = weight_meta(vec![3, 8, 6], "torch.float32");
+        assert!(propagate_weight_meta(
+            &ENode::new("w_matmul", vec![0], vec![]),
+            &[Some(&w2d)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("requires 2 operands")));
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_matmul", vec![0, 1], vec![]),
+                &[None, Some(&w2d)],
+                None
+            )
+            .shape,
+            None
+        );
+        assert!(propagate_weight_meta(
+            &ENode::new("w_matmul", vec![0, 1], vec![]),
+            &[Some(&w0d), Some(&w2d)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("at least 1D")));
+        let v3 = weight_meta(vec![3], "torch.float32");
+        let v5 = weight_meta(vec![5], "torch.float32");
+        assert!(propagate_weight_meta(
+            &ENode::new("w_matmul", vec![0, 1], vec![]),
+            &[Some(&v3), Some(&v5)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("inner dimension mismatch")));
+        assert!(propagate_weight_meta(
+            &ENode::new("w_matmul", vec![0, 1], vec![]),
+            &[Some(&v3), Some(&w2d)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("inner dimension mismatch")));
+        assert!(propagate_weight_meta(
+            &ENode::new("w_matmul", vec![0, 1], vec![]),
+            &[Some(&w2d), Some(&v3)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("inner dimension mismatch")));
+        assert!(propagate_weight_meta(
+            &ENode::new("w_matmul", vec![0, 1], vec![]),
+            &[Some(&w3a), Some(&w3b)],
+            None,
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|m| m.contains("batch dimensions are not broadcastable")));
+
+        // w_quant_int8 / w_quant_int8_scale guards
+        for op in ["w_quant_int8", "w_quant_int8_scale"] {
+            assert!(
+                propagate_weight_meta(&ENode::new(op, vec![], vec![]), &[], None)
+                    .conflict
+                    .as_deref()
+                    .is_some_and(|m| m.contains("requires 1 operand"))
+            );
+            assert!(propagate_weight_meta(
+                &ENode::new(op, vec![0], vec![Attr::Bool(true)]),
+                &[Some(&w2d)],
+                None,
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("must be an integer")));
+            assert_eq!(
+                propagate_weight_meta(&ENode::new(op, vec![0], vec![]), &[None], None).shape,
+                None
+            );
+            assert!(
+                propagate_weight_meta(&ENode::new(op, vec![0], vec![]), &[Some(&w0d)], None,)
+                    .conflict
+                    .as_deref()
+                    .is_some_and(|m| m.contains("at least 1D"))
+            );
+            assert!(propagate_weight_meta(
+                &ENode::new(op, vec![0], vec![Attr::Int(-3)]),
+                &[Some(&w2d)],
+                None,
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|m| m.contains("out of range")));
+            let ok_q = propagate_weight_meta(
+                &ENode::new(op, vec![0], vec![Attr::Int(-1)]),
+                &[Some(&w2d)],
+                None,
+            );
+            assert_eq!(
+                ok_q.shape,
+                Some(if op == "w_quant_int8_scale" {
+                    vec![Dim::Int(5)]
+                } else {
+                    vec![Dim::Int(2), Dim::Int(5)]
+                })
+            );
+        }
+    }
 }
