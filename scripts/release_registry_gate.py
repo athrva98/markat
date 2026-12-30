@@ -1991,161 +1991,167 @@ def _cmd_local(args: argparse.Namespace) -> int:
 
             for backend in backends:
                 preset_name = BACKEND_TO_ORACLE_PRESET[backend]
-                trt_dir = trt_cache_root if backend == "trt" else None
-                oracle = create_oracle(
-                    preset_name,
-                    fallback_to_cpu=False,
-                    trt_cache_dir=trt_dir,
-                )
-                win_out_path = tmp_path / f"{key}_{backend}_resolved.onnx"
-                resolve_kwargs: dict[str, Any] = {
-                    "backend": preset_name,
-                    "input_feed": feed,
-                    "oracle": oracle,
-                    "base_dir": args.ponnx_dir,
-                    "output_path": win_out_path,
-                    "min_sqnr_db": entry["min_sqnr_db"],
-                    "min_cosine": entry["min_cosine"],
-                    "trt_cache_dir": trt_dir,
-                    "probe_ep": True,
-                    "fallback_to_cpu": False,
-                    "budget": effective_budget,
-                    "paired_confirm_pairs": 5,
-                }
-                if time_budget_s is not None:
-                    resolve_kwargs["time_budget_s"] = time_budget_s
-                result = resolve_ponnx(ponnx_path, **resolve_kwargs)
-                from markat.ponnx.external_data import (
-                    collect_external_locations,
-                    model_has_external_tensors,
-                )
-
-                if win_out_path.is_file() and model_has_external_tensors(result.winning_model):
-                    win_src: str | bytes = str(win_out_path)
-                    win_bytes_len = win_out_path.stat().st_size
-                    for rel_loc in sorted(collect_external_locations(result.winning_model)):
-                        sidecar_path = win_out_path.parent / rel_loc
-                        if sidecar_path.is_file():
-                            win_bytes_len += sidecar_path.stat().st_size
-                else:
-                    win_src, win_bytes_len = _save_or_bytes_source(
-                        result.winning_model,
-                        tmp_path,
-                        f"{key}_{backend}_win",
-                        force_path=(backend == "tpu"),
+                trt_attempts: tuple[bool, ...] = (True, False) if backend == "trt" else (False,)
+                row_data: dict[str, Any] | None = None
+                row_ok = False
+                for trt_fp16 in trt_attempts:
+                    trt_dir: Path | None = None
+                    oracle_kwargs: dict[str, Any] = {"fallback_to_cpu": False}
+                    if backend == "trt":
+                        trt_dir = trt_cache_root if trt_fp16 else (trt_cache_root / "fp32")
+                        oracle_kwargs["trt_cache_dir"] = trt_dir
+                        oracle_kwargs["trt_fp16_enable"] = trt_fp16
+                    oracle = create_oracle(preset_name, **oracle_kwargs)
+                    win_out_path = tmp_path / f"{key}_{backend}{'_fp32' if backend == 'trt' and not trt_fp16 else ''}_resolved.onnx"
+                    resolve_kwargs: dict[str, Any] = {
+                        "backend": preset_name,
+                        "input_feed": feed,
+                        "oracle": oracle,
+                        "base_dir": args.ponnx_dir,
+                        "output_path": win_out_path,
+                        "min_sqnr_db": entry["min_sqnr_db"],
+                        "min_cosine": entry["min_cosine"],
+                        "trt_cache_dir": trt_dir,
+                        "probe_ep": True,
+                        "fallback_to_cpu": False,
+                        "budget": effective_budget,
+                        "paired_confirm_pairs": 5,
+                    }
+                    if backend == "trt":
+                        resolve_kwargs["trt_fp16_enable"] = trt_fp16
+                    if time_budget_s is not None:
+                        resolve_kwargs["time_budget_s"] = time_budget_s
+                    result = resolve_ponnx(ponnx_path, **resolve_kwargs)
+                    from markat.ponnx.external_data import (
+                        collect_external_locations,
+                        model_has_external_tensors,
                     )
-                timing_base_src = base_path_src if backend == "tpu" and base_path_src is not None else base_src
-                ov_cleanup: list[Path] = []
-                win_sess: Any = None
-                try:
-                    if backend == "tpu":
-                        import jax  # type: ignore[import-not-found]
 
-                        devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
-                        if not devices:
-                            raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
-                        eps_active = [f"TPU:{devices[0].id}"]
-                        got_outputs = oracle.run_outputs(win_src, feed)
+                    if win_out_path.is_file() and model_has_external_tensors(result.winning_model):
+                        win_src: str | bytes = str(win_out_path)
+                        win_bytes_len = win_out_path.stat().st_size
+                        for rel_loc in sorted(collect_external_locations(result.winning_model)):
+                            sidecar_path = win_out_path.parent / rel_loc
+                            if sidecar_path.is_file():
+                                win_bytes_len += sidecar_path.stat().st_size
                     else:
-                        primary_provider = oracle.providers[0]
-                        expected_ep = EXACT_NATIVE_EPS[backend]
-                        if expected_ep == "OpenVINOExecutionProvider":
-                            from markat.backends.probe import maybe_add_openvino_win_libs
-                            from markat.benchmark.oracle import _inline_external_data_for_openvino
+                        win_src, win_bytes_len = _save_or_bytes_source(
+                            result.winning_model,
+                            tmp_path,
+                            f"{key}_{backend}{'_fp32' if backend == 'trt' and not trt_fp16 else ''}_win",
+                            force_path=(backend == "tpu"),
+                        )
+                    timing_base_src = base_path_src if backend == "tpu" and base_path_src is not None else base_src
+                    ov_cleanup: list[Path] = []
+                    win_sess: Any = None
+                    try:
+                        if backend == "tpu":
+                            import jax  # type: ignore[import-not-found]
 
-                            maybe_add_openvino_win_libs([expected_ep])
-                            win_src = _inline_external_data_for_openvino(
-                                win_src, "OpenVINOExecutionProvider", cleanup_paths=ov_cleanup
+                            devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
+                            if not devices:
+                                raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
+                            eps_active = [f"TPU:{devices[0].id}"]
+                            got_outputs = oracle.run_outputs(win_src, feed)
+                        else:
+                            primary_provider = oracle.providers[0]
+                            expected_ep = EXACT_NATIVE_EPS[backend]
+                            if expected_ep == "OpenVINOExecutionProvider":
+                                from markat.backends.probe import maybe_add_openvino_win_libs
+                                from markat.benchmark.oracle import _inline_external_data_for_openvino
+
+                                maybe_add_openvino_win_libs([expected_ep])
+                                win_src = _inline_external_data_for_openvino(
+                                    win_src, "OpenVINOExecutionProvider", cleanup_paths=ov_cleanup
+                                )
+                            sess_opts = ort.SessionOptions()
+                            sess_opts.enable_profiling = True
+                            sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")
+                            if backend != "cpu" and hasattr(sess_opts, "add_session_config_entry"):
+                                sess_opts.add_session_config_entry(
+                                    "session.disable_cpu_ep_fallback", "1"
+                                )
+                            win_sess = ort.InferenceSession(
+                                win_src,
+                                sess_options=sess_opts,
+                                providers=[primary_provider],
                             )
-                        sess_opts = ort.SessionOptions()
-                        sess_opts.enable_profiling = True
-                        sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")
-                        if backend != "cpu" and hasattr(sess_opts, "add_session_config_entry"):
-                            sess_opts.add_session_config_entry(
-                                "session.disable_cpu_ep_fallback", "1"
-                            )
-                        win_sess = ort.InferenceSession(
-                            win_src,
-                            sess_options=sess_opts,
-                            providers=[primary_provider],
+                            eps_active = [str(p) for p in win_sess.get_providers()]
+                            if not _ep_matches_backend(backend, eps_active):
+                                raise RuntimeError(
+                                    f"{key}@{backend}: requested native EP not active first; "
+                                    f"got providers={eps_active}"
+                                )
+                            got_outputs = win_sess.run(None, feed)
+                            profile_path = win_sess.end_profiling()
+                            del win_sess
+                            events = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+                            node_events = [
+                                ev
+                                for ev in events
+                                if isinstance(ev, dict) and ev.get("cat") == "Node"
+                            ]
+                            if not node_events:
+                                raise RuntimeError(
+                                    f"{key}@{backend}: no node execution events recorded for {expected_ep!r}"
+                                )
+                            executed_providers = {
+                                str(ev.get("args", {}).get("provider", "")) for ev in node_events
+                            }
+                            if executed_providers != {expected_ep}:
+                                raise RuntimeError(
+                                    f"{key}@{backend}: EP fallback or mismatch on {expected_ep!r}: "
+                                    f"executed on {sorted(executed_providers)!r}"
+                                )
+                        sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
+                        parity_ok = (
+                            finite
+                            and sqnr_db >= float(entry["min_sqnr_db"])
+                            and cos >= float(entry["min_cosine"])
                         )
-                        eps_active = [str(p) for p in win_sess.get_providers()]
-                        if not _ep_matches_backend(backend, eps_active):
-                            raise RuntimeError(
-                                f"{key}@{backend}: requested native EP not active first; "
-                                f"got providers={eps_active}"
-                            )
-                        got_outputs = win_sess.run(None, feed)
-                        profile_path = win_sess.end_profiling()
-                        del win_sess
-                        events = json.loads(Path(profile_path).read_text(encoding="utf-8"))
-                        node_events = [
-                            ev
-                            for ev in events
-                            if isinstance(ev, dict) and ev.get("cat") == "Node"
-                        ]
-                        if not node_events:
-                            raise RuntimeError(
-                                f"{key}@{backend}: no node execution events recorded for {expected_ep!r}"
-                            )
-                        executed_providers = {
-                            str(ev.get("args", {}).get("provider", "")) for ev in node_events
-                        }
-                        if executed_providers != {expected_ep}:
-                            raise RuntimeError(
-                                f"{key}@{backend}: EP fallback or mismatch on {expected_ep!r}: "
-                                f"executed on {sorted(executed_providers)!r}"
-                            )
-                    sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
-                    winning_choices = getattr(result.stage2_result, "winning_choices", None)
-                    winning_site_overrides = (
-                        getattr(result.stage2_result, "winning_site_overrides", None) or {}
-                    )
-                    is_identical_baseline = (
-                        winning_choices is not None
-                        and dict(winning_choices) == dict(base_choices)
-                        and not winning_site_overrides
-                    )
-                    if is_identical_baseline:
-                        live_oracle = unwrap_oracle(oracle)
-                        base_samples: list[float] = []
-                        for _ in range(5):
-                            bs = live_oracle.benchmark(
-                                timing_base_src,
-                                feed,
-                                warmup_iters=2,
-                                timed_iters=5,
-                                enable_profiling=False,
-                            )
-                            base_samples.extend(
-                                bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),)
-                            )
-                        base_p50_ms = float(statistics.median(base_samples))
-                        win_p50_ms = base_p50_ms
-                    else:
-                        base_p50_ms, win_p50_ms = _paired_interleaved_p50(
-                            oracle, timing_base_src, win_src, feed
+                        if backend == "trt" and trt_fp16 and not parity_ok:
+                            # Retry strictly on native TensorrtExecutionProvider with FP16 disabled
+                            # (never CPU or CUDA fallback).
+                            continue
+                        winning_choices = getattr(result.stage2_result, "winning_choices", None)
+                        winning_site_overrides = (
+                            getattr(result.stage2_result, "winning_site_overrides", None) or {}
                         )
-                finally:
-                    win_sess = None
-                    for tmp_ov in ov_cleanup:
-                        tmp_ov.unlink(missing_ok=True)
-                speedup = float(base_p50_ms) / max(float(win_p50_ms), 1e-12)
-                ok = (
-                    finite
-                    and math.isfinite(speedup)
-                    and speedup >= 1.0
-                    and sqnr_db >= float(entry["min_sqnr_db"])
-                    and cos >= float(entry["min_cosine"])
-                )
-                status = "ok" if ok else "failed"
-                if not ok:
-                    any_failure = True
-                rows.append(
-                    {
+                        is_identical_baseline = (
+                            winning_choices is not None
+                            and dict(winning_choices) == dict(base_choices)
+                            and not winning_site_overrides
+                        )
+                        if is_identical_baseline:
+                            live_oracle = unwrap_oracle(oracle)
+                            base_samples: list[float] = []
+                            for _ in range(5):
+                                bs = live_oracle.benchmark(
+                                    timing_base_src,
+                                    feed,
+                                    warmup_iters=2,
+                                    timed_iters=5,
+                                    enable_profiling=False,
+                                )
+                                base_samples.extend(
+                                    bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),)
+                                )
+                            base_p50_ms = float(statistics.median(base_samples))
+                            win_p50_ms = base_p50_ms
+                        else:
+                            base_p50_ms, win_p50_ms = _paired_interleaved_p50(
+                                oracle, timing_base_src, win_src, feed
+                            )
+                    finally:
+                        win_sess = None
+                        for tmp_ov in ov_cleanup:
+                            tmp_ov.unlink(missing_ok=True)
+                    speedup = float(base_p50_ms) / max(float(win_p50_ms), 1e-12)
+                    row_ok = bool(parity_ok and math.isfinite(speedup) and speedup >= 1.0)
+                    row_data = {
                         "model": key,
                         "backend": backend,
-                        "status": status,
+                        "status": "ok" if row_ok else "failed",
                         "emulated": False,
                         "fallback_to_cpu": False,
                         "eps_active": eps_active,
@@ -2157,7 +2163,13 @@ def _cmd_local(args: argparse.Namespace) -> int:
                         "finite": finite,
                         "artifact_bytes": win_bytes_len,
                     }
-                )
+                    if backend == "trt":
+                        row_data["trt_fp16_enable"] = bool(trt_fp16)
+                    break
+                assert row_data is not None
+                if not row_ok:
+                    any_failure = True
+                rows.append(row_data)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps({"results": rows}, indent=2) + "\n", encoding="utf-8")

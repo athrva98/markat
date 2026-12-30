@@ -276,3 +276,272 @@ def test_stage2_and_screener_respect_deterministic_step_clock_time_budget() -> N
             resolve_whole_graph(pm, s1_fake, s2_oracle, feed, time_budget_s=bad)
         with pytest.raises(ValueError, match="time_budget_s"):
             screen_choice_groups(pm, s1_oracle, None, time_budget_s=bad)
+
+
+def test_cmd_local_trt_fp16_parity_failure_retries_native_trt_fp32(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When TRT FP16 fails parity, _cmd_local must retry strictly on TRT FP32 (never CPU/CUDA)."""
+    import onnxruntime as ort
+
+    manifest_path = tmp_path / "m_trt.yaml"
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: tiny_trt\n"
+        "    repo: dummy/trt\n"
+        "    domain: vision_backbone\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 4]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [trt]\n"
+        "    colab_gpu: T4\n"
+        "    notes: trt fp32 parity-safe native fallback test\n",
+        encoding="utf-8",
+    )
+    ponnx_dir = tmp_path / "ponnx"
+    ponnx_dir.mkdir()
+    torch.manual_seed(0)
+    mod = nn.Sequential(nn.Linear(4, 4)).eval()
+    x = torch.randn(1, 4)
+    pm, _ = export_ponnx(mod, x, portable=True, max_k=2, num_workers=1)
+    (ponnx_dir / "tiny_trt.ponnx").write_bytes(pm.SerializeToString())
+    feed = {"input_1": x.numpy()}
+    np.savez(ponnx_dir / "tiny_trt_feed.npz", **feed)
+    base_choices = gate._collect_base_choices(pm)
+    from markat.ponnx import materialize_onnx
+
+    base_onnx, _ = materialize_onnx(pm, base_choices, base_dir=ponnx_dir)
+    real_cpu_sess = ort.InferenceSession(base_onnx.SerializeToString(), providers=["CPUExecutionProvider"])
+    ref_out = real_cpu_sess.run(None, feed)[0]
+
+    def _run_case(case_name: str, fp16_mode: str, fp32_mode: str) -> tuple[int, dict[str, Any], list[dict[str, Any]]]:
+        attempts: list[dict[str, Any]] = []
+        active_fp16: list[bool] = []
+
+        def _fake_create_oracle(preset: str, **kw: Any) -> Any:
+            assert preset == "gpu_trt"
+            assert kw.get("fallback_to_cpu") is False
+            fp16 = bool(kw.get("trt_fp16_enable", True))
+            active_fp16.append(fp16)
+            attempts.append({"fp16": fp16, "cache": str(kw.get("trt_cache_dir"))})
+            return types.SimpleNamespace(
+                providers=[("TensorrtExecutionProvider", {"trt_fp16_enable": fp16})],
+                benchmark=lambda *_a, **_k: compute_latency_stats([5.0] * 5),
+            )
+
+        def _fake_resolve(*_a: Any, **kw: Any) -> Any:
+            assert kw.get("backend") == "gpu_trt"
+            assert kw.get("fallback_to_cpu") is False
+            assert bool(kw.get("trt_fp16_enable", True)) == active_fp16[-1]
+            return types.SimpleNamespace(
+                winning_model=base_onnx,
+                stage2_result=types.SimpleNamespace(
+                    winning_choices=dict(base_choices),
+                    winning_site_overrides={},
+                    fell_back_to_baseline=True,
+                ),
+            )
+
+        real_ort_session = ort.InferenceSession
+
+        class _FakeTrtSession:
+            def __init__(self, src: Any, sess_options: Any = None, providers: Any = None) -> None:
+                assert providers is not None and len(providers) == 1
+                prov = providers[0]
+                assert isinstance(prov, tuple) and prov[0] == "TensorrtExecutionProvider"
+                self._fp16 = bool(prov[1]["trt_fp16_enable"])
+                self._prof_path = tmp_path / f"prof_{case_name}_{self._fp16}.json"
+
+            def get_providers(self) -> list[str]:
+                return ["TensorrtExecutionProvider", "CPUExecutionProvider"]
+
+            def run(self, *_a: Any, **_k: Any) -> list[np.ndarray]:
+                mode = fp16_mode if self._fp16 else fp32_mode
+                if mode == "ok":
+                    return [ref_out.copy()]
+                if mode == "nan":
+                    bad = ref_out.copy()
+                    bad[0, 0] = float("inf")
+                    return [bad]
+                return [ref_out * 0.5]  # ~6 dB SQNR
+
+            def end_profiling(self) -> str:
+                self._prof_path.write_text(
+                    json.dumps([{"cat": "Node", "args": {"provider": "TensorrtExecutionProvider"}}]),
+                    encoding="utf-8",
+                )
+                return str(self._prof_path)
+
+        def _session_dispatch(src: Any, sess_options: Any = None, providers: Any = None) -> Any:
+            if providers == ["CPUExecutionProvider"]:
+                return real_ort_session(src, sess_options=sess_options, providers=providers)
+            return _FakeTrtSession(src, sess_options=sess_options, providers=providers)
+
+        out_json = tmp_path / f"trt_{case_name}.json"
+        with (
+            patch("markat.benchmark.oracle.create_oracle", side_effect=_fake_create_oracle),
+            patch("markat.resolve.resolve_ponnx", side_effect=_fake_resolve),
+            patch.object(ort, "InferenceSession", side_effect=_session_dispatch),
+        ):
+            rc = gate._cmd_local(
+                gate._parse_args(
+                    [
+                        "--mode",
+                        "local",
+                        "--manifest",
+                        str(manifest_path),
+                        "--ponnx-dir",
+                        str(ponnx_dir),
+                        "--backends",
+                        "trt",
+                        "--out",
+                        str(out_json),
+                    ]
+                )
+            )
+        row = json.loads(out_json.read_text(encoding="utf-8"))["results"][0]
+        return rc, row, attempts
+
+    # 1. Happy path: FP16 passes -> single attempt.
+    rc1, row1, att1 = _run_case("happy", "ok", "ok")
+    assert rc1 == 0
+    assert [a["fp16"] for a in att1] == [True]
+    assert row1["status"] == "ok"
+    assert row1["eps_active"][0] == "TensorrtExecutionProvider"
+    assert row1["trt_fp16_enable"] is True
+
+    # 2. FP16 collapses (-inf / low SQNR) -> retries strictly on native TRT FP32 with distinct cache dir.
+    rc2, row2, att2 = _run_case("fallback", "nan", "ok")
+    assert rc2 == 0
+    assert [a["fp16"] for a in att2] == [True, False]
+    assert att2[0]["cache"] != att2[1]["cache"]
+    assert row2["status"] == "ok"
+    assert row2["eps_active"][0] == "TensorrtExecutionProvider"
+    assert row2["trt_fp16_enable"] is False
+    assert row2["finite"] is True
+
+    # 3. Both FP16 and FP32 fail parity -> strict failure recorded (rc=1).
+    rc3, row3, att3 = _run_case("both_bad", "low_sqnr", "low_sqnr")
+    assert rc3 == 1
+    assert [a["fp16"] for a in att3] == [True, False]
+    assert row3["status"] == "failed"
+    assert row3["trt_fp16_enable"] is False
+
+
+def test_resolve_ponnx_time_budget_in_memory_and_disk_backed(tmp_path: Path) -> None:
+    """Cover resolve_ponnx time_budget_s validation, in-memory, and disk-backed paths."""
+    from markat.ponnx.external_data import DiskBackedWorkspace
+    from markat.resolve.pipeline import resolve_ponnx
+
+    pm = _two_cand_ponnx()
+    group_ids = [
+        next(a.s.decode("utf-8") for a in n.attribute if a.name == "choice_group_id")
+        for n in pm.graph.node
+        if n.op_type == "ChoiceSite"
+    ]
+    assert group_ids
+    feed = {"input_1": np.ones((1, 4), dtype=np.float32)}
+
+    class _CpuCountOracle:
+        ep_name = "CPUExecutionProvider"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def benchmark(self, _m: Any, _f: Any, warmup_iters: int = 0, timed_iters: int = 1, enable_profiling: bool = False) -> LatencyStats:
+            self.calls += 1
+            return compute_latency_stats([10.0] * max(1, timed_iters))
+
+    for bad in (0.0, -1.0, True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="time_budget_s"):
+            resolve_ponnx(pm, backend="cpu", input_feed=feed, oracle=_CpuCountOracle(), time_budget_s=bad)
+
+    # In-memory path with expired budget after start
+    mem_oracle = _CpuCountOracle()
+    res_mem = resolve_ponnx(
+        pm,
+        backend="cpu",
+        input_feed=feed,
+        oracle=mem_oracle,
+        budget=20,
+        warmup_iters=0,
+        initial_iters=1,
+        max_iters=1,
+        check_output_finite=False,
+        time_budget_s=0.5,
+        _clock=_StepClock(start=0.0, step=1.0),
+    )
+    assert res_mem.stage2_result.winning_choices == {gid: 0 for gid in group_ids}
+    assert res_mem.stage2_result.evaluations_used == 1
+
+    # Disk-backed path with expired budget
+    disk_oracle = _CpuCountOracle()
+    res_disk = resolve_ponnx(
+        pm,
+        backend="cpu",
+        input_feed=feed,
+        oracle=disk_oracle,
+        budget=20,
+        warmup_iters=0,
+        initial_iters=1,
+        max_iters=1,
+        check_output_finite=False,
+        disk_backed_threshold_bytes=1,
+        output_path=tmp_path / "disk_win.onnx",
+        time_budget_s=0.5,
+        _clock=_StepClock(start=0.0, step=1.0),
+    )
+    assert res_disk.stage2_result.winning_choices == {gid: 0 for gid in group_ids}
+    assert res_disk.stage2_result.evaluations_used == 1
+
+    # Screener mid-group budget expiry (clock expires after group entry check, before first round)
+    s1_mid_oracle = _CpuCountOracle()
+    s1_mid = screen_choice_groups(
+        pm,
+        s1_mid_oracle,
+        None,
+        initial_iters=1,
+        max_iters=2,
+        warmup_iters=0,
+        time_budget_s=1.5,
+        _clock=_StepClock(start=0.0, step=1.0),
+    )
+    assert s1_mid.winner_choices[group_ids[0]] == 0
+    assert s1_mid_oracle.calls == 0
+
+    # Screener streaming_disk budget expiry
+    with DiskBackedWorkspace(base_dir=tmp_path) as ws:
+        spilled = ws.spill_inline_model(pm)
+        s1_disk_oracle = _CpuCountOracle()
+        s1_disk = screen_choice_groups(
+            spilled,
+            s1_disk_oracle,
+            None,
+            initial_iters=1,
+            max_iters=2,
+            warmup_iters=0,
+            disk_workspace=ws,
+            time_budget_s=0.5,
+            _clock=_StepClock(start=0.0, step=1.0),
+        )
+        assert s1_disk.winner_choices[group_ids[0]] == 0
+        assert s1_disk_oracle.calls == 0
+
+    # _cmd_local rejects invalid --budget and --time-budget-s
+    manifest_path, ponnx_dir, _ = _write_single_model_fixture(tmp_path, key="bad_args")
+    with pytest.raises(ValueError, match="--budget/--max-evaluations"):
+        gate._cmd_local(
+            gate._parse_args(
+                ["--mode", "local", "--manifest", str(manifest_path), "--ponnx-dir", str(ponnx_dir), "--backends", "cpu", "--budget", "0"]
+            )
+        )
+    with pytest.raises(ValueError, match="--time-budget-s"):
+        gate._cmd_local(
+            gate._parse_args(
+                ["--mode", "local", "--manifest", str(manifest_path), "--ponnx-dir", str(ponnx_dir), "--backends", "cpu", "--time-budget-s", "0"]
+            )
+        )
+
+
