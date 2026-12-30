@@ -1120,7 +1120,12 @@ def dispatch_colab(
         exec_error: BaseException | None = None
         try:
             _run_checked(plan["upload"], "upload")
-            _run_checked(plan["exec"], "exec")
+            try:
+                _run_checked(plan["exec"], "exec")
+            except RuntimeError as exec_exc:
+                if "Colab exec failed (exit=" in str(exec_exc):
+                    exec_cmd(plan["download"])
+                raise
             _run_checked(plan["download"], "download")
         except BaseException as exc:
             exec_error = exc
@@ -2159,6 +2164,8 @@ def _cmd_local(args: argparse.Namespace) -> int:
             del cpu_sess
 
             for backend in backends:
+                if backend not in entry["required_backends"]:
+                    continue
                 preset_name = BACKEND_TO_ORACLE_PRESET[backend]
                 trt_attempts: tuple[bool, ...] = (True, False) if backend == "trt" else (False,)
                 row_data: dict[str, Any] | None = None

@@ -545,3 +545,51 @@ def test_resolve_ponnx_time_budget_in_memory_and_disk_backed(tmp_path: Path) -> 
         )
 
 
+def test_cmd_local_skips_backends_not_in_required_backends(tmp_path: Path) -> None:
+    """_cmd_local must skip backends omitted from entry['required_backends']."""
+    manifest_path, ponnx_dir, _ = _write_single_model_fixture(tmp_path, key="cpu_only")
+    called_backends: list[str] = []
+
+    def _spy_resolve(*_a: Any, **kwargs: Any) -> Any:
+        called_backends.append(str(kwargs.get("backend")))
+        pm = onnx.load(str(ponnx_dir / "cpu_only.ponnx"), load_external_data=False)
+        bc = gate._collect_base_choices(pm)
+        from markat.ponnx import materialize_onnx
+
+        base_m, _ = materialize_onnx(pm, bc, base_dir=ponnx_dir)
+        return types.SimpleNamespace(
+            winning_model=base_m,
+            stage2_result=types.SimpleNamespace(
+                winning_choices=dict(bc),
+                winning_site_overrides={},
+                fell_back_to_baseline=True,
+            ),
+        )
+
+    out_json = tmp_path / "req_filter.json"
+    with patch("markat.resolve.resolve_ponnx", side_effect=_spy_resolve):
+        rc = gate._cmd_local(
+            gate._parse_args(
+                [
+                    "--mode",
+                    "local",
+                    "--manifest",
+                    str(manifest_path),
+                    "--ponnx-dir",
+                    str(ponnx_dir),
+                    "--backends",
+                    "trt",
+                    "openvino",
+                    "cpu",
+                    "--out",
+                    str(out_json),
+                ]
+            )
+        )
+    assert rc == 0
+    assert called_backends == ["cpu_mlas"]
+    rows = json.loads(out_json.read_text(encoding="utf-8"))["results"]
+    assert [r["backend"] for r in rows] == ["cpu"]
+
+
+
