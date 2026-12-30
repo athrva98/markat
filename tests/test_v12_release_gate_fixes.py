@@ -605,6 +605,8 @@ def test_colab_runner_imports_rust_ext_from_rs_bridge_and_installs_lerobot_when_
     assert "from markat.egraph._rs_bridge import rust_extension_available" in gpu_script
     assert "'safetensors'" in gpu_script
     assert "'lerobot'" not in gpu_script
+    assert "subprocess.Popen(" in gpu_script
+    assert "flush=True" in gpu_script
 
     lerobot_script = gate._render_colab_runner_script(
         "gpu",

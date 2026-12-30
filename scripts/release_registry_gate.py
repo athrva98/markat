@@ -1030,17 +1030,32 @@ subprocess.run(
     env=env,
 )
 
+def _stream_run(cmd, **kwargs):
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        **kwargs,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    return proc.wait()
+
+
 export_spec = {export_args!r}
 if export_spec is not None:
     exp_cmd = [sys.executable if a == "__SYS_EXECUTABLE__" else a for a in export_spec]
-    exp_res = subprocess.run(exp_cmd, cwd=str(repo_dir), env=env)
-    if exp_res.returncode != 0:
-        raise SystemExit(exp_res.returncode)
+    exp_rc = _stream_run(exp_cmd, cwd=str(repo_dir), env=env)
+    if exp_rc != 0:
+        raise SystemExit(exp_rc)
 
 cmd = [sys.executable if a == "__SYS_EXECUTABLE__" else a for a in {gate_args!r}]
-res = subprocess.run(cmd, cwd=str(repo_dir), env=env)
-if res.returncode != 0:
-    raise SystemExit(res.returncode)
+gate_rc = _stream_run(cmd, cwd=str(repo_dir), env=env)
+if gate_rc != 0:
+    raise SystemExit(gate_rc)
 """
 
 
