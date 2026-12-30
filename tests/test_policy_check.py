@@ -326,7 +326,9 @@ def _valid_pr_body() -> str:
     )
 
 
-def test_pr_body_validation_and_live_issue_verification() -> None:
+def test_pr_body_validation_and_live_issue_verification(monkeypatch) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
     def ok_fetcher(repo: str, num: int, token: str) -> dict[str, object]:
         assert repo == "athrva98/markat" and num == 492 and token == "tok"
         return {"number": 492, "title": "MKT-1412: Strict policy check", "body": ""}
@@ -359,7 +361,7 @@ def test_pr_body_validation_and_live_issue_verification() -> None:
     assert any("bugfix PR cannot mark" in e for e in errs)
 
 
-def test_phase5_review_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_phase5_review_validation(monkeypatch) -> None:
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     full_sha = "abc1234def5678901234567890abcdef12345678"
     assert policy.validate_pr_body(_valid_pr_body(), head_sha=full_sha) == []
@@ -406,7 +408,7 @@ def test_phase5_review_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     assert any("All comments & nits resolved" in e for e in policy.validate_pr_body(open_nit))
 
 
-def test_phase5_adversarial_findings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_phase5_adversarial_findings_validation(monkeypatch) -> None:
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     valid_line = (
         "- **Adversarial findings checked:** Verified no unwired YAML/config fields, "
@@ -511,7 +513,7 @@ def test_phase5_adversarial_findings_validation(monkeypatch: pytest.MonkeyPatch)
     assert any("Adversarial findings checked:**" in e for e in policy.validate_pr_body(after_blank))
 
 
-def test_docs_readme_check_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_docs_readme_check_validation(monkeypatch) -> None:
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     assert policy.validate_pr_body(_valid_pr_body()) == []
 
@@ -1079,6 +1081,9 @@ def test_u4r2_f007_f010_policy_bypasses_and_false_positives(monkeypatch, tmp_pat
             return _completed(0, "+- Updated rule.\n")
         return _completed(0, "")
 
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    monkeypatch.delenv("PR_BODY", raising=False)
     monkeypatch.setattr(policy, "_git", _rust_del_only)
     assert policy.main(["--base-ref", "origin/main"]) == 1
     assert "executable Rust changes without a Rust test change" in capsys.readouterr().out

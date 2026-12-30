@@ -14,6 +14,7 @@ import pytest
 import torch
 import torch.nn as nn
 from onnx import GraphProto, TensorProto, helper, numpy_helper
+from onnx.reference import ReferenceEvaluator
 
 from markat.backends import TargetBackendProfile, resolve_profile
 from markat.ponnx import CHOICE_SITE_OP, export_ponnx, materialize_onnx, validate_ponnx
@@ -64,6 +65,25 @@ def _iter_all_trig_nodes(graph: GraphProto) -> list[tuple[onnx.NodeProto, dict[s
             for sub in attr.graphs:
                 found.extend(_iter_all_trig_nodes(sub))
     return found
+
+
+def _ort_cpu_supports_double_cos() -> bool:
+    """Probe whether the active ORT CPU EP implements DOUBLE Cos(7)."""
+    probe = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Cos", ["x"], ["y"])],
+            "probe_cos_f64",
+            [helper.make_tensor_value_info("x", TensorProto.DOUBLE, [1])],
+            [helper.make_tensor_value_info("y", TensorProto.DOUBLE, [1])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 19)],
+    )
+    try:
+        ort.InferenceSession(probe.SerializeToString(), providers=["CPUExecutionProvider"])
+    except ort.capi.onnxruntime_pybind11_state.NotImplemented:
+        return False
+    return True
 
 
 def _run_ort_cpu(model: onnx.ModelProto, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
@@ -164,13 +184,11 @@ def test_non_openvino_profiles_preserve_float64_cos_sin(profile: TargetBackendPr
         assert vmap[node.input[0]] == TensorProto.DOUBLE
         assert vmap[node.output[0]] == TensorProto.DOUBLE
 
-    from onnx.reference import ReferenceEvaluator
-
     in_name = onnx_model.graph.input[0].name
     got_ref = ReferenceEvaluator(onnx_model).run(None, {in_name: x.numpy()})[0]
     assert np.isfinite(got_ref).all()
     np.testing.assert_allclose(got_ref, ref, rtol=1e-6, atol=1e-6)
-    if tuple(int(p) for p in ort.__version__.split(".")[:2]) >= (1, 24):
+    if _ort_cpu_supports_double_cos():
         got = _run_ort_cpu(onnx_model, {in_name: x.numpy()})[0]
         assert np.isfinite(got).all()
         np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-6)
