@@ -3394,3 +3394,218 @@ def test_phase5_f004_f007_f011_f002_regressions(tmp_path: Path) -> None:
     )
     errs = pc.validate_pr_body(sample_body)
     assert not any("Review prompt SHA-256" in e for e in errs)
+
+
+# ---------------------------------------------------------------------------
+# 21. Phase 5 870ae98 branch closure (test-only, zero src/ changes)
+# ---------------------------------------------------------------------------
+
+
+def test_phase5_870ae98_branch_closure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import onnx
+    from onnx import AttributeProto
+
+    from markat.benchmark import oracle as oracle_mod
+    from markat.config import HardwareProfile, QuantScheme
+    from markat.ponnx import external_data as ed_mod
+    from markat.ponnx import materializer as mat_mod
+
+    # 1. materializer: _model_contains_op inside GRAPH, GRAPHS, and model.functions
+    g_mish_sub = helper.make_graph([helper.make_node("Mish", ["a"], ["b"])], "sub_m", [], [])
+    n_if = helper.make_node("If", ["cond"], ["y"], then_branch=g_mish_sub, else_branch=helper.make_graph([], "e", [], []))
+    m_if = helper.make_model(helper.make_graph([n_if], "m_if", [], []), ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
+    assert mat_mod._model_contains_op(m_if, "Mish") is True
+    assert mat_mod._model_contains_op(m_if, "Relu") is False
+
+    n_gs = helper.make_node("Loop", [], [])
+    ag_m = n_gs.attribute.add()
+    ag_m.name = "bodies"
+    ag_m.type = AttributeProto.GRAPHS
+    ag_m.graphs.extend([g_mish_sub])
+    m_gs = helper.make_model(helper.make_graph([n_gs], "m_gs", [], []), ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
+    assert mat_mod._model_contains_op(m_gs, "Mish") is True
+
+    fn_mish = helper.make_function("test.dom", "MyMishFn", ["x"], ["y"], [helper.make_node("Mish", ["x"], ["y"])], opset_imports=[helper.make_opsetid("", 18)])
+    m_fn_mish = helper.make_model(helper.make_graph([], "m_fn", [], []), ir_version=10, opset_imports=[helper.make_opsetid("", 18)], functions=[fn_mish])
+    assert mat_mod._model_contains_op(m_fn_mish, "Mish") is True
+
+    # 2. materializer: _upgrade_opset_for_fp16_relu all FP16 detection paths
+    def _default_opset(m: onnx.ModelProto) -> int:
+        return next(i.version for i in m.opset_import if i.domain in ("", "ai.onnx"))
+
+    # (a) FP16 in value_info
+    m_vi = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Relu", ["x"], ["y"])],
+            "vi_f16",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("custom.dom", 1)],
+    )
+    assert mat_mod._upgrade_opset_for_fp16_relu(m_vi) is True
+    assert _default_opset(m_vi) == 19
+    assert next(i.version for i in m_vi.opset_import if i.domain == "custom.dom") == 1
+
+    # (b) FP16 via Cast(to=FLOAT16) node in main graph
+    m_cast = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Cast", ["x"], ["xh"], to=TensorProto.FLOAT16),
+                helper.make_node("Relu", ["xh"], ["yh"]),
+            ],
+            "cast_f16",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+            [helper.make_tensor_value_info("yh", TensorProto.FLOAT, [1])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    assert mat_mod._upgrade_opset_for_fp16_relu(m_cast) is True
+    assert _default_opset(m_cast) == 19
+
+    # (c) FP16 via GRAPH subgraph attribute
+    g_cast_sub = helper.make_graph([helper.make_node("Cast", ["a"], ["b"], to=TensorProto.FLOAT16)], "csub", [], [])
+    n_if_fp16 = helper.make_node("If", ["c"], ["y"], then_branch=g_cast_sub, else_branch=helper.make_graph([], "esub", [], []))
+    m_sub_g = helper.make_model(
+        helper.make_graph([helper.make_node("Relu", ["x"], ["rx"]), n_if_fp16], "sub_g_f16", [], []),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    assert mat_mod._upgrade_opset_for_fp16_relu(m_sub_g) is True
+    assert _default_opset(m_sub_g) == 19
+
+    # (d) FP16 via GRAPHS subgraph attribute
+    n_gs_fp16 = helper.make_node("Loop", [], [])
+    ag_f = n_gs_fp16.attribute.add()
+    ag_f.name = "bodies"
+    ag_f.type = AttributeProto.GRAPHS
+    ag_f.graphs.extend([g_cast_sub])
+    m_sub_gs = helper.make_model(
+        helper.make_graph([helper.make_node("Relu", ["x"], ["rx"]), n_gs_fp16], "sub_gs_f16", [], []),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    assert mat_mod._upgrade_opset_for_fp16_relu(m_sub_gs) is True
+    assert _default_opset(m_sub_gs) == 19
+
+    # (e) FP16 via model.functions Cast(to=FLOAT16)
+    fn_cast = helper.make_function(
+        "test.dom",
+        "CastF16",
+        ["x"],
+        ["y"],
+        [helper.make_node("Cast", ["x"], ["y"], to=TensorProto.FLOAT16)],
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    m_fn_fp16 = helper.make_model(
+        helper.make_graph([helper.make_node("Relu", ["x"], ["rx"])], "fn_f16", [], []),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+        functions=[fn_cast],
+    )
+    assert mat_mod._upgrade_opset_for_fp16_relu(m_fn_fp16) is True
+    assert _default_opset(m_fn_fp16) == 19
+
+    # (f) No FP16 with model.functions present -> returns False, stays opset 18
+    fn_no_fp16 = helper.make_function(
+        "test.dom",
+        "IdFn",
+        ["x"],
+        ["y"],
+        [helper.make_node("Identity", ["x"], ["y"])],
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    m_fn_no = helper.make_model(
+        helper.make_graph([helper.make_node("Relu", ["x"], ["rx"])], "fn_no_f16", [], []),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+        functions=[fn_no_fp16],
+    )
+    assert mat_mod._upgrade_opset_for_fp16_relu(m_fn_no) is False
+    assert _default_opset(m_fn_no) == 18
+
+    # 3. oracle: _inline_external_data_for_openvino edge branches + _is_ep_execution_error capi=None
+    m_named_mish = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["Mish_in"], ["Mish_out"], name="Mish_node")],
+            "named_mish",
+            [helper.make_tensor_value_info("Mish_in", TensorProto.FLOAT, [1, 2])],
+            [helper.make_tensor_value_info("Mish_out", TensorProto.FLOAT, [1, 2])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    raw_named = m_named_mish.SerializeToString()
+    assert b"Mish" in raw_named
+    assert oracle_mod._inline_external_data_for_openvino(raw_named, "OpenVINOExecutionProvider") is raw_named
+
+    m_mish_file = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Mish", ["x"], ["y"])],
+            "mish_no_ext",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    p_mish = tmp_path / "mish_no_ext.onnx"
+    p_mish.write_bytes(m_mish_file.SerializeToString())
+    ov_file_bytes = oracle_mod._inline_external_data_for_openvino(str(p_mish), "OpenVINOExecutionProvider")
+    assert isinstance(ov_file_bytes, bytes)
+    assert [n.op_type for n in onnx.load_from_string(ov_file_bytes).graph.node] == ["Softplus", "Tanh", "Mul"]
+
+    import onnxruntime as _ort
+
+    monkeypatch.setattr(_ort, "capi", SimpleNamespace())
+    assert oracle_mod._is_ep_execution_error(KeyError("missing")) is False
+    monkeypatch.undo()
+
+    # 4. config: QuantScheme.bits_per_weight + HardwareProfile presets
+    assert QuantScheme.FP32.bits_per_weight == 32.0
+    assert QuantScheme.INT4_GROUPWISE.bits_per_weight == 4.5
+    cpu_hp = HardwareProfile.cpu_avx512()
+    gpu_hp = HardwareProfile.gpu_tensorcore()
+    assert cpu_hp.name == "cpu_avx512" and cpu_hp.peak_tflops_fp32 == 1.2
+    assert gpu_hp.name == "gpu_tensorcore" and gpu_hp.peak_tflops_fp32 == 35.0
+
+    # 5. external_data: missing source_dir raises ValueError + ref_attr_name preserved
+    m_ext_nosrc = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["w"], ["y"])],
+            "ext_nosrc",
+            [],
+            [helper.make_tensor_value_info("y", TensorProto.INT64, [2])],
+            initializer=[numpy_helper.from_array(np.array([1, 2], dtype=np.int64), "w")],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    p_nosrc = tmp_path / "nosrc.onnx"
+    ed_mod.write_model_external_streaming(m_ext_nosrc, p_nosrc)
+    skel_nosrc = onnx.load(str(p_nosrc), load_external_data=False)
+    for init in skel_nosrc.graph.initializer:
+        init.data_location = TensorProto.EXTERNAL
+        del init.external_data[:]
+        init.external_data.add(key="location", value="nosrc.onnx.data")
+        init.external_data.add(key="offset", value="0")
+        init.external_data.add(key="length", value="16")
+    with pytest.raises(ValueError, match="without source_dir"):
+        ed_mod.write_model_external_streaming(skel_nosrc, tmp_path / "nosrc_out.onnx")
+
+    n_ref = helper.make_node("CustomOp", ["x"], ["y"])
+    a_ref = n_ref.attribute.add()
+    a_ref.name = "alpha"
+    a_ref.ref_attr_name = "parent_alpha"
+    m_ref = helper.make_model(
+        helper.make_graph([n_ref], "ref_g", [], []),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    p_ref = tmp_path / "ref_out.onnx"
+    ed_mod.write_model_external_streaming(m_ref, p_ref)
+    assert onnx.load(str(p_ref), load_external_data=False).graph.node[0].attribute[0].ref_attr_name == "parent_alpha"
