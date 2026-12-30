@@ -1940,9 +1940,10 @@ def _cmd_local(args: argparse.Namespace) -> int:
     import numpy as np
     import onnx
     import onnxruntime as ort
-    from markat.benchmark.oracle import create_oracle
+    from markat.benchmark.oracle import create_oracle, unwrap_oracle
     from markat.ponnx import materialize_onnx
     from markat.resolve import resolve_ponnx
+    import statistics
 
     manifest = load_manifest(args.manifest)
     entries = select_models(manifest, models=args.models, shard=args.shard)
@@ -1950,6 +1951,12 @@ def _cmd_local(args: argparse.Namespace) -> int:
     for be in backends:
         if be not in VALID_BACKENDS:
             raise ValueError(f"Unsupported backend {be!r}; expected one of {sorted(VALID_BACKENDS)}")
+    effective_budget = args.max_evaluations if args.max_evaluations is not None else args.budget
+    if effective_budget < 1:
+        raise ValueError(f"--budget/--max-evaluations must be >= 1, got {effective_budget!r}")
+    time_budget_s = args.time_budget_s
+    if time_budget_s is not None and (not math.isfinite(time_budget_s) or time_budget_s <= 0.0):
+        raise ValueError(f"--time-budget-s must be finite and > 0, got {time_budget_s!r}")
 
     rows: list[dict[str, Any]] = []
     any_failure = False
@@ -1991,19 +1998,23 @@ def _cmd_local(args: argparse.Namespace) -> int:
                     trt_cache_dir=trt_dir,
                 )
                 win_out_path = tmp_path / f"{key}_{backend}_resolved.onnx"
-                result = resolve_ponnx(
-                    ponnx_path,
-                    backend=preset_name,
-                    input_feed=feed,
-                    oracle=oracle,
-                    base_dir=args.ponnx_dir,
-                    output_path=win_out_path,
-                    min_sqnr_db=entry["min_sqnr_db"],
-                    min_cosine=entry["min_cosine"],
-                    trt_cache_dir=trt_dir,
-                    probe_ep=True,
-                    fallback_to_cpu=False,
-                )
+                resolve_kwargs: dict[str, Any] = {
+                    "backend": preset_name,
+                    "input_feed": feed,
+                    "oracle": oracle,
+                    "base_dir": args.ponnx_dir,
+                    "output_path": win_out_path,
+                    "min_sqnr_db": entry["min_sqnr_db"],
+                    "min_cosine": entry["min_cosine"],
+                    "trt_cache_dir": trt_dir,
+                    "probe_ep": True,
+                    "fallback_to_cpu": False,
+                    "budget": effective_budget,
+                    "paired_confirm_pairs": 5,
+                }
+                if time_budget_s is not None:
+                    resolve_kwargs["time_budget_s"] = time_budget_s
+                result = resolve_ponnx(ponnx_path, **resolve_kwargs)
                 from markat.ponnx.external_data import (
                     collect_external_locations,
                     model_has_external_tensors,
@@ -2086,9 +2097,35 @@ def _cmd_local(args: argparse.Namespace) -> int:
                                 f"executed on {sorted(executed_providers)!r}"
                             )
                     sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
-                    base_p50_ms, win_p50_ms = _paired_interleaved_p50(
-                        oracle, timing_base_src, win_src, feed
+                    winning_choices = getattr(result.stage2_result, "winning_choices", None)
+                    winning_site_overrides = (
+                        getattr(result.stage2_result, "winning_site_overrides", None) or {}
                     )
+                    is_identical_baseline = (
+                        winning_choices is not None
+                        and dict(winning_choices) == dict(base_choices)
+                        and not winning_site_overrides
+                    )
+                    if is_identical_baseline:
+                        live_oracle = unwrap_oracle(oracle)
+                        base_samples: list[float] = []
+                        for _ in range(5):
+                            bs = live_oracle.benchmark(
+                                timing_base_src,
+                                feed,
+                                warmup_iters=2,
+                                timed_iters=5,
+                                enable_profiling=False,
+                            )
+                            base_samples.extend(
+                                bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),)
+                            )
+                        base_p50_ms = float(statistics.median(base_samples))
+                        win_p50_ms = base_p50_ms
+                    else:
+                        base_p50_ms, win_p50_ms = _paired_interleaved_p50(
+                            oracle, timing_base_src, win_src, feed
+                        )
                 finally:
                     win_sess = None
                     for tmp_ov in ov_cleanup:
@@ -2161,6 +2198,19 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--gpu", default=None, help=f"Colab GPU ({', '.join(VALID_COLAB_GPUS)}).")
     parser.add_argument("--tpu", default=None, help=f"Colab TPU ({', '.join(VALID_COLAB_TPUS)}).")
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--budget", type=int, default=20, help="Stage-2 evaluation budget.")
+    parser.add_argument(
+        "--max-evaluations",
+        type=int,
+        default=None,
+        help="Alias overriding --budget for Stage-2 max evaluations.",
+    )
+    parser.add_argument(
+        "--time-budget-s",
+        type=float,
+        default=None,
+        help="Optional per-(model, backend) wall-clock budget in seconds for resolve_ponnx.",
+    )
     parser.add_argument(
         "--verify-proof",
         type=Path,
