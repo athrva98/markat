@@ -153,9 +153,16 @@ def test_int4_is_opt_in_not_a_default_candidate() -> None:
 
 def test_profile_without_int4_still_excludes_it() -> None:
     """Boundary: hardware profiles that do not declare INT4 are unaffected."""
+    with pytest.raises(ValueError, match="No requested candidate_schemes"):
+        SimplificationConfig(
+            target_backend=TargetBackendProfile.tensorrt_thor(),
+            quantization=QuantizationConfig(candidate_schemes=[QuantScheme.INT4_GROUPWISE]),
+        )
     thor = SimplificationConfig(
         target_backend=TargetBackendProfile.tensorrt_thor(),
-        quantization=QuantizationConfig(candidate_schemes=[QuantScheme.INT4_GROUPWISE]),
+        quantization=QuantizationConfig(
+            candidate_schemes=[QuantScheme.FP32, QuantScheme.INT4_GROUPWISE]
+        ),
     )
     assert QuantScheme.INT4_GROUPWISE not in thor.quantization.candidate_schemes
 

@@ -56,9 +56,9 @@ WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
 _MIN_RECIPE_INPUTS: dict[str, int] = {
     "w_ref": 1,
     "w_cat": 1,
-    "w_scale": 1,
-    "w_bias_shift": 1,
-    "w_fold_bn": 2,
+    "w_scale": 2,
+    "w_bias_shift": 2,
+    "w_fold_bn": 3,
     "w_svd_u": 1,
     "w_svd_v": 1,
     "w_block_diag": 1,
@@ -78,6 +78,9 @@ _MIN_RECIPE_INPUTS: dict[str, int] = {
 
 _EXACT_RECIPE_INPUTS: dict[str, int] = {
     "w_ref": 1,
+    "w_scale": 2,
+    "w_bias_shift": 2,
+    "w_fold_bn": 3,
     "w_reshape": 1,
     "w_transpose": 1,
     "w_matmul": 2,
@@ -197,10 +200,10 @@ def _validate_recipe_fields(op: str, inputs: tuple[str, ...], params: dict[str, 
     elif op == "w_cat" and "axis" in params:
         if not _is_strict_int(params["axis"]):
             raise ValueError("w_cat params['axis'] must be an integer")
-    elif op in ("w_svd_u", "w_svd_v") and "rank" in params:
-        rank = params["rank"]
+    elif op in ("w_svd_u", "w_svd_v"):
+        rank = params.get("rank")
         if not _is_strict_int(rank) or rank <= 0:
-            raise ValueError(f"{op} params['rank'] must be a positive integer")
+            raise ValueError(f"{op} requires params['rank'] as a positive integer")
     elif op in ("w_quant_int8", "w_quant_int8_scale"):
         if "axis" in params and not _is_strict_int(params["axis"]):
             raise ValueError(f"{op} params['axis'] must be an integer")
@@ -452,48 +455,31 @@ def _validate_external_tensor(
 ) -> None:
     if tensor.data_location != TensorProto.EXTERNAL:
         return
+    from markat.ponnx.external_data import (
+        UnsafeExternalDataPathError,
+        _resolve_external_path,
+        parse_external_data_info,
+    )
+
     state.external_tensor_count += 1
-    kv: dict[str, str] = {}
-    for entry in tensor.external_data:
-        kv[entry.key] = entry.value
-
-    rel_loc = kv.get("location", "")
-    if not rel_loc:
-        state.add("INVALID_EXTERNAL_DATA", f"external tensor {tensor.name!r} is missing 'location'", location)
+    try:
+        info = parse_external_data_info(tensor)
+    except UnsafeExternalDataPathError as exc:
+        state.add("INVALID_EXTERNAL_DATA_PATH", str(exc), location)
         return
-
-    rel_path = Path(rel_loc)
-    if rel_path.is_absolute() or ".." in rel_path.parts:
-        state.add(
-            "INVALID_EXTERNAL_DATA_PATH",
-            f"external tensor {tensor.name!r} has unsafe location {rel_loc!r}",
-            location,
-        )
+    except ValueError as exc:
+        state.add("INVALID_EXTERNAL_DATA", str(exc), location)
         return
-
-    offset = 0
-    length: int | None = None
-    if "offset" in kv:
-        try:
-            offset = int(kv["offset"])
-        except ValueError:
-            state.add("INVALID_EXTERNAL_DATA", f"external tensor {tensor.name!r} has non-integer offset", location)
-            return
-        if offset < 0:
-            state.add("INVALID_EXTERNAL_DATA", f"external tensor {tensor.name!r} has negative offset", location)
-            return
-    if "length" in kv:
-        try:
-            length = int(kv["length"])
-        except ValueError:
-            state.add("INVALID_EXTERNAL_DATA", f"external tensor {tensor.name!r} has non-integer length", location)
-            return
-        if length < 0:
-            state.add("INVALID_EXTERNAL_DATA", f"external tensor {tensor.name!r} has negative length", location)
-            return
+    if info is None:
+        return
+    rel_loc, offset, length = info
 
     if base_dir is not None:
-        full_path = base_dir / rel_path
+        try:
+            full_path = _resolve_external_path(base_dir, rel_loc)
+        except ValueError as exc:
+            state.add("INVALID_EXTERNAL_DATA_PATH", str(exc), location)
+            return
         if not full_path.is_file():
             state.add(
                 "MISSING_EXTERNAL_DATA_FILE",
@@ -746,6 +732,49 @@ def _validate_choice_site(
         _validate_graph(cand, f"{node_loc}.candidates[{cand_idx}]", base_dir, state)
 
 
+def _validate_sparse_tensor(
+    sp: Any,
+    base_dir: Path | None,
+    location: str,
+    state: _ValidationState,
+) -> None:
+    _validate_external_tensor(sp.values, base_dir, f"{location}.values", state)
+    _validate_external_tensor(sp.indices, base_dir, f"{location}.indices", state)
+
+
+def _validate_attribute(
+    attr: AttributeProto,
+    attr_loc: str,
+    base_dir: Path | None,
+    state: _ValidationState,
+) -> None:
+    if attr.type == AttributeProto.TENSOR:
+        _validate_external_tensor(attr.t, base_dir, attr_loc, state)
+    elif attr.type == AttributeProto.TENSORS:
+        for t_idx, t in enumerate(attr.tensors):
+            _validate_external_tensor(t, base_dir, f"{attr_loc}[{t_idx}]", state)
+    elif attr.type == AttributeProto.SPARSE_TENSOR:
+        _validate_sparse_tensor(attr.sparse_tensor, base_dir, attr_loc, state)
+    elif attr.type == AttributeProto.SPARSE_TENSORS:
+        for s_idx, sp in enumerate(attr.sparse_tensors):
+            _validate_sparse_tensor(sp, base_dir, f"{attr_loc}[{s_idx}]", state)
+    elif attr.type == AttributeProto.GRAPH:
+        _validate_graph(attr.g, attr_loc, base_dir, state)
+    elif attr.type == AttributeProto.GRAPHS:
+        for g_idx, sub_g in enumerate(attr.graphs):
+            _validate_graph(sub_g, f"{attr_loc}[{g_idx}]", base_dir, state)
+
+
+def _validate_node_attributes(
+    node: NodeProto,
+    node_loc: str,
+    base_dir: Path | None,
+    state: _ValidationState,
+) -> None:
+    for attr in node.attribute:
+        _validate_attribute(attr, f"{node_loc}.{attr.name}", base_dir, state)
+
+
 def _validate_graph(
     graph: GraphProto,
     graph_loc: str,
@@ -756,6 +785,9 @@ def _validate_graph(
 
     for init in graph.initializer:
         _validate_external_tensor(init, base_dir, f"{graph_loc}.initializer[{init.name!r}]", state)
+    for si_idx, si in enumerate(graph.sparse_initializer):
+        si_label = si.values.name or f"#{si_idx}"
+        _validate_sparse_tensor(si, base_dir, f"{graph_loc}.sparse_initializer[{si_label!r}]", state)
 
     for idx, node in enumerate(graph.node):
         node_label = node.name or f"#{idx}"
@@ -767,17 +799,7 @@ def _validate_graph(
             _validate_choice_site(node, node_loc, base_dir, state)
             continue
 
-        for attr in node.attribute:
-            if attr.type == AttributeProto.TENSOR:
-                _validate_external_tensor(attr.t, base_dir, f"{node_loc}.{attr.name}", state)
-            elif attr.type == AttributeProto.TENSORS:
-                for t_idx, t in enumerate(attr.tensors):
-                    _validate_external_tensor(t, base_dir, f"{node_loc}.{attr.name}[{t_idx}]", state)
-            elif attr.type == AttributeProto.GRAPH:
-                _validate_graph(attr.g, f"{node_loc}.{attr.name}", base_dir, state)
-            elif attr.type == AttributeProto.GRAPHS:
-                for g_idx, sub_g in enumerate(attr.graphs):
-                    _validate_graph(sub_g, f"{node_loc}.{attr.name}[{g_idx}]", base_dir, state)
+        _validate_node_attributes(node, node_loc, base_dir, state)
 
 
 def _validate_opset_imports(model: ModelProto, state: _ValidationState) -> None:
@@ -824,6 +846,25 @@ def validate_ponnx(
         props = _parse_metadata_props(model, state)
         _validate_weight_recipes(model, props, state)
         _validate_graph(model.graph, "graph", resolved_dir, state)
+        for fn_idx, fn in enumerate(model.functions):
+            fn_label = fn.name or f"#{fn_idx}"
+            if hasattr(fn, "attribute_proto"):
+                for a_idx, attr in enumerate(fn.attribute_proto):
+                    attr_label = attr.name or f"#{a_idx}"
+                    _validate_attribute(
+                        attr,
+                        f"functions[{fn_label}].attribute_proto[{attr_label}]",
+                        resolved_dir,
+                        state,
+                    )
+            for n_idx, node in enumerate(fn.node):
+                n_label = node.name or f"#{n_idx}"
+                _validate_node_attributes(
+                    node,
+                    f"functions[{fn_label}].node[{n_label}]",
+                    resolved_dir,
+                    state,
+                )
         _validate_opset_imports(model, state)
 
     report = ValidationReport(

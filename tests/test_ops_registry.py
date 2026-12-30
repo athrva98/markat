@@ -31,6 +31,7 @@ from markat.frontend.ingest import ingest_model
 from markat.ir import OP_REGISTRY, OpDescriptor, lookup_op
 from markat.ir import ops_registry as ops_registry_module
 from markat.ir.ops_registry import (
+    LIFT_BLOCKER_REASONS,
     _FUNCTION_TARGETS,
     _METHOD_NAMES,
     _addmm_flops,
@@ -678,6 +679,106 @@ def test_cost_only_descriptors_cover_the_cost_model_targets() -> None:
             expected_functions.add(target)
     assert registered_functions == expected_functions
     assert registered_methods == {"mean", "sum", "narrow"}
+
+
+def test_cost_only_lift_blocker_contract_is_pinned() -> None:
+    """Every cost-only descriptor declares an exact blocker code (#329)."""
+    expected_blockers = {
+        "narrow": "splicer_output_view",
+        "conv1d": "functional_twin_liftable",
+        "conv2d": "functional_twin_liftable",
+        "conv3d": "functional_twin_liftable",
+        "conv_transpose2d": "functional_twin_liftable",
+        "layer_norm": "functional_twin_liftable",
+        "batch_norm": "functional_twin_liftable",
+        "rms_norm": "unified_mode_only",
+        "group_norm": "missing_module_lifter",
+        "instance_norm": "missing_egraph_lowering",
+        "multihead_attention": "composite_module",
+        "fwht": "composite_module",
+        "mean": "missing_egraph_lowering",
+        "sum": "missing_egraph_lowering",
+    }
+    cost_only = {d.name: d.lift_blocker for d in OP_REGISTRY.values() if not d.liftable}
+    assert cost_only == expected_blockers
+    assert set(cost_only.values()) == set(LIFT_BLOCKER_REASONS)
+    for descriptor in OP_REGISTRY.values():
+        if descriptor.liftable:
+            assert descriptor.lift_blocker is None
+        else:
+            assert descriptor.lift_blocker in LIFT_BLOCKER_REASONS
+    # Every functional_twin_liftable module descriptor pairs with a liftable
+    # <name>_functional descriptor already in the registry.
+    for name, blocker in expected_blockers.items():
+        if blocker == "functional_twin_liftable":
+            twin = OP_REGISTRY[f"{name}_functional"]
+            assert twin.liftable is True
+            assert twin.lift_blocker is None
+
+
+def test_group_norm_cost_model_readiness() -> None:
+    """GroupNorm is priced identically to LayerNorm in Roofline and Rust cost.rs."""
+    from markat.egraph import _rs_bridge
+    from markat.egraph.core import ClassMeta, ENode
+    from markat.frontend.metadata import propagate_metadata
+
+    class _NormPair(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gn = nn.GroupNorm(2, 4)
+            self.ln = nn.LayerNorm([4, 8, 16])
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return self.gn(x), self.ln(x)
+
+    x = torch.randn(2, 4, 8, 16)
+    gm = _traced(_NormPair().eval())
+    propagate_metadata(gm, (x,))
+    modules = dict(gm.named_modules())
+    mod_nodes = {n.target: n for n in gm.graph.nodes if n.op == "call_module"}
+    gn_node = mod_nodes["gn"]
+    ln_node = mod_nodes["ln"]
+
+    assert lookup_op(gn_node, modules) is OP_REGISTRY["group_norm"]
+    assert OP_REGISTRY["group_norm"].liftable is False
+    assert OP_REGISTRY["group_norm"].lift_blocker == "missing_module_lifter"
+    assert gn_node.meta["markat_shape"] == (2, 4, 8, 16)
+
+    cost_model = RooflineCostModel()
+    gn_flops, _ = cost_model.estimate_node_cost(gn_node, modules)
+    ln_flops, _ = cost_model.estimate_node_cost(ln_node, modules)
+    assert gn_flops == 5.0 * (2 * 4 * 8 * 16)
+    assert gn_flops == ln_flops
+
+    eg = _rs_bridge.make_egraph()
+    x_cid = eg.add(
+        ENode("leaf", (), ("x",)),
+        ClassMeta(shape=(2, 4, 8, 16), dtype=torch.float32),
+    )
+    w_cid = eg.add(
+        ENode("leaf", (), ("w",)),
+        ClassMeta(shape=(4,), dtype=torch.float32, is_const=True),
+    )
+    b_cid = eg.add(
+        ENode("leaf", (), ("b",)),
+        ClassMeta(shape=(4,), dtype=torch.float32, is_const=True),
+    )
+    params = {
+        "bindings": {},
+        "work_scale": 1e-9,
+        "op_tiebreak": 1e-12,
+        "const_op_cost": 0.0,
+    }
+    gn_price = eg._price_standard_batch([ENode("group_norm", (x_cid, w_cid, b_cid), (2,))], params)
+    ln_price = eg._price_standard_batch(
+        [ENode("layer_norm", (x_cid, w_cid, b_cid), ((4,), 1e-5, True))], params
+    )
+    assert gn_price is not None
+    assert ln_price is not None
+    expected_mem = (1024 + 4 + 4 + 1024) * 4
+    expected_price = (5.0 * 1024 + expected_mem) * 1e-9 + 1e-12
+    assert gn_price == [expected_price]
+    assert gn_price == ln_price
 
 
 def test_call_targets_are_unique_across_descriptors() -> None:
@@ -1481,7 +1582,30 @@ def test_descriptor_validation_rejects_invalid_definitions() -> None:
         OpDescriptor(name="zero_min", method_names=("f",), arity=(0, 2))
     with pytest.raises(ValueError, match="arity"):
         OpDescriptor(name="inverted", method_names=("f",), arity=(3, 2))
+    with pytest.raises(ValueError, match="liftable=True"):
+        OpDescriptor(
+            name="bad_liftable_blocker",
+            method_names=("f",),
+            liftable=True,
+            lift_blocker="missing_module_lifter",
+        )
+    with pytest.raises(ValueError, match="liftable=False"):
+        OpDescriptor(name="missing_blocker", method_names=("f",), liftable=False)
+    with pytest.raises(ValueError, match="liftable=False"):
+        OpDescriptor(
+            name="unknown_blocker",
+            method_names=("f",),
+            liftable=False,
+            lift_blocker="not_a_real_reason",
+        )
     # Valid boundaries.
+    cost_only_valid = OpDescriptor(
+        name="cost_only_valid",
+        method_names=("f",),
+        liftable=False,
+        lift_blocker="missing_egraph_lowering",
+    )
+    assert cost_only_valid.lift_blocker == "missing_egraph_lowering"
     variadic = OpDescriptor(name="variadic", method_names=("f",), arity=(2, None))
     assert variadic.arity == (2, None)
     exact = OpDescriptor(name="exact", function_targets=(operator.add,), arity=(2, 2))

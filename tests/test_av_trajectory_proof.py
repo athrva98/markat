@@ -52,6 +52,8 @@ from markat.resolve import RegimeSpec, resolve_regimes
 class _AotRegressionMockOracle:
     """Deterministic oracle where legacy AOT's choice regresses while Option 0 is fast."""
 
+    ep_name = "CPUExecutionProvider"
+
     def __init__(self, baseline_ms: float = 4.0, regressed_ms: float = 9.5) -> None:
         self.baseline_ms = baseline_ms
         self.regressed_ms = regressed_ms

@@ -2771,9 +2771,11 @@ def test_hoist_without_promotion_candidates_schedule_is_byte_identical(
     )
     schedule_text = bundle.schedule_json_path.read_text(encoding="utf-8")
     assert "promoted_constant_tensors" not in schedule_text
+    import markat
+
     expected = (
         '{\n'
-        '  "markat_version": "0.2.0",\n'
+        f'  "markat_version": "{markat.__version__}",\n'
         '  "target_backend": "generic_onnx",\n'
         '  "num_steps": 3,\n'
         '  "dt": 0.3333333333333333,\n'

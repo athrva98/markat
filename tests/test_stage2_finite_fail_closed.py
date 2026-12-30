@@ -11,6 +11,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper
 import onnxruntime as ort
+import pytest
 
 from markat.benchmark.oracle import LatencyStats
 from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN, PONNX_VERSION
@@ -110,12 +111,12 @@ def test_stage2_rejects_nan_candidate_even_when_baseline_ref_is_none(tmp_path) -
     real_run = stage2_mod._run_ort_outputs
     call_count = 0
 
-    def _fail_first_call(model, inp, providers=None):
+    def _fail_first_call(model, inp, providers=None, is_baseline=False):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
             return None
-        return real_run(model, inp, providers=providers)
+        return real_run(model, inp, providers=providers, is_baseline=is_baseline)
 
     cache = TimingCache(cache_dir=tmp_path)
     fp = HardwareFingerprint(
@@ -128,26 +129,15 @@ def test_stage2_rejects_nan_candidate_even_when_baseline_ref_is_none(tmp_path) -
     wrapped = CachedRuntimeOracle(_FakeOracle(), cache, fingerprint=fp)
 
     with patch.object(stage2_mod, "_run_ort_outputs", side_effect=_fail_first_call):
-        result = resolve_whole_graph(
-            ponnx,
-            _make_stage1(),
-            wrapped,
-            feed,
-            max_evaluations=5,
-            check_output_finite=True,
-        )
-
-    assert result.winning_choices == {"g0": 0}
-    assert result.fell_back_to_baseline is True
-    assert result.rejected_for_parity >= 1
-    assert call_count >= 2
-
-    sess = ort.InferenceSession(
-        result.winning_model.SerializeToString(), providers=["CPUExecutionProvider"]
-    )
-    out = sess.run(None, feed)[0]
-    assert np.isfinite(out).all()
-    np.testing.assert_allclose(out, feed["x"])
+        with pytest.raises(RuntimeError, match="Baseline model failed to execute"):
+            resolve_whole_graph(
+                ponnx,
+                _make_stage1(),
+                wrapped,
+                feed,
+                max_evaluations=5,
+                check_output_finite=True,
+            )
 
 
 def test_stage2_rejects_candidate_when_baseline_ref_none_and_sqnr_required() -> None:
@@ -156,27 +146,24 @@ def test_stage2_rejects_candidate_when_baseline_ref_none_and_sqnr_required() -> 
     real_run = stage2_mod._run_ort_outputs
     call_count = 0
 
-    def _fail_first_call(model, inp, providers=None):
+    def _fail_first_call(model, inp, providers=None, is_baseline=False):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
             return None
-        return real_run(model, inp, providers=providers)
+        return real_run(model, inp, providers=providers, is_baseline=is_baseline)
 
     with patch.object(stage2_mod, "_run_ort_outputs", side_effect=_fail_first_call):
-        result = resolve_whole_graph(
-            ponnx,
-            _make_stage1(),
-            _FakeOracle(),
-            feed,
-            max_evaluations=5,
-            check_output_finite=False,
-            min_sqnr_db=20.0,
-        )
-
-    assert result.winning_choices == {"g0": 0}
-    assert result.fell_back_to_baseline is True
-    assert result.rejected_for_parity >= 1
+        with pytest.raises(RuntimeError, match="Baseline model failed to execute"):
+            resolve_whole_graph(
+                ponnx,
+                _make_stage1(),
+                _FakeOracle(),
+                feed,
+                max_evaluations=5,
+                check_output_finite=False,
+                min_sqnr_db=20.0,
+            )
 
 
 def test_stage2_unwraps_cached_runtime_oracle_providers(tmp_path) -> None:
@@ -185,9 +172,9 @@ def test_stage2_unwraps_cached_runtime_oracle_providers(tmp_path) -> None:
     seen_providers: list[object] = []
     real_run = stage2_mod._run_ort_outputs
 
-    def _record_providers(model, inp, providers=None):
+    def _record_providers(model, inp, providers=None, is_baseline=False):
         seen_providers.append(providers)
-        return real_run(model, inp, providers=providers)
+        return real_run(model, inp, providers=providers, is_baseline=is_baseline)
 
     cache = TimingCache(cache_dir=tmp_path)
     fp = HardwareFingerprint(
@@ -259,23 +246,20 @@ def test_stage2_allows_finite_candidate_when_baseline_ref_none_and_no_sqnr() -> 
     real_run = stage2_mod._run_ort_outputs
     call_count = 0
 
-    def _fail_first_call(model, inp, providers=None):
+    def _fail_first_call(model, inp, providers=None, is_baseline=False):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
             return None
-        return real_run(model, inp, providers=providers)
+        return real_run(model, inp, providers=providers, is_baseline=is_baseline)
 
     with patch.object(stage2_mod, "_run_ort_outputs", side_effect=_fail_first_call):
-        result = resolve_whole_graph(
-            ponnx,
-            _make_stage1(),
-            _FakeOracle(),
-            feed,
-            max_evaluations=5,
-            check_output_finite=True,
-        )
-
-    assert result.winning_choices == {"g0": 1}
-    assert result.rejected_for_parity == 0
-    assert result.fell_back_to_baseline is False
+        with pytest.raises(RuntimeError, match="Baseline model failed to execute"):
+            resolve_whole_graph(
+                ponnx,
+                _make_stage1(),
+                _FakeOracle(),
+                feed,
+                max_evaluations=5,
+                check_output_finite=True,
+            )

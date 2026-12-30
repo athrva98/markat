@@ -32,7 +32,8 @@ class _MultiStageNet(nn.Module):
 
 
 def test_default_egraph_threads_and_fallback() -> None:
-    assert _rs_bridge.default_egraph_threads(backend=object()) == 1
+    with pytest.raises(RuntimeError, match="default_num_threads"):
+        _rs_bridge.default_egraph_threads(backend=object())
 
     class _FakeRs:
         @staticmethod

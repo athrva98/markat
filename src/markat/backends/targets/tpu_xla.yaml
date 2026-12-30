@@ -1,18 +1,33 @@
 # Declarative legality and candidate-menu descriptor for TPU / XLA.
-# No latency priors: live probing and Stage-1/Stage-2 ChoiceGraph resolution pick winners.
+# No measured latency priors: live probing and Stage-1/Stage-2 ChoiceGraph resolution pick winners.
 name: tpu_xla
-ep_name: XlaExecutionProvider
+ep_name: JaxXlaExecutionProvider
 qdq_dialect: ort_dynamic_and_static
 tile_alignment: 128
 fmha_min_block_sparsity: 0.65
 allow_dynamic_quant: false
 prefer_custom_sparse_plugin: false
 unroll_fixed_scan: true
-opset_version: 19
+enable_nvdla_stem_checks: false
+opset_version: 18
 quant_format: qdq
 qdq_symmetry: symmetric_per_channel
 int8_kernels: false
 conv_dtypes: [float32]
 matmul_dtypes: [float32, bfloat16]
+supports_fp64_trig: true
 ponnx_precision_candidates: [bf16]
 allowed_schemes: [fp32, bf16]
+# Uncalibrated AOT roofline HardwareProfile parameters (not measured latency priors).
+hardware:
+  name: tpu_xla
+  peak_tflops_fp32: 20.0
+  memory_bandwidth_gbps: 600.0
+  kernel_launch_overhead_us: 3.5
+epilogue_producers: [matmul, conv2d]
+epilogue_consumers: [add, sub, relu, gelu, silu, sigmoid]
+epilogue_rebate_copies: 2.0
+reformat_producers: [layout, permute, transpose, contiguous, clone]
+reformat_consumers: [matmul, conv2d, sdpa]
+reformat_edge_copies: 0.0
+max_peak_memory_bytes: null

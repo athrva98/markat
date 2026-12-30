@@ -54,7 +54,7 @@ using `google-colab-cli`:
    ```shell
    colab usage
    ```
-2. **GPU sweep (T4, L4, or A100):**
+2. **GPU sweep (T4, L4, G4, A100, or H100):**
    ```shell
    python scripts/hw_speedup_gate.py \
      --dispatch colab \
@@ -65,7 +65,7 @@ using `google-colab-cli`:
      --md-out hw_speedup_proof_gpu.md \
      --strict
    ```
-3. **TPU sweep (`v5e1` with `JaxXlaOracle`):**
+3. **TPU sweep (`v5e1` or `v6e1` with `JaxXlaOracle`):**
    ```shell
    python scripts/hw_speedup_gate.py \
      --dispatch colab \
@@ -91,8 +91,8 @@ For interactive kernel-level investigation (for example inspecting why a Legacy
 AOT choice regresses or tuning Stage-2 budgets on a new accelerator) before
 running a full headless sweep:
 
-1. **Attach a Colab runtime via `colab-mcp`** (selecting the target GPU `T4`/`L4`/`A100`
-   or TPU `v5e1` runtime) and sync/install the branch in the notebook cell.
+1. **Attach a Colab runtime via `colab-mcp`** (selecting the target GPU `T4`/`L4`/`G4`/`A100`/`H100`
+   or TPU `v5e1`/`v6e1` runtime) and sync/install the branch in the notebook cell.
 2. **Run a targeted single-model comparison with profiling enabled:**
    ```python
    from markat.benchmark.oracle import compare_latencies, create_oracle

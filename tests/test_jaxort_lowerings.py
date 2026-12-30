@@ -314,3 +314,171 @@ def test_constant_propagation_ignores_invalid_shapes_and_missing_outputs() -> No
     model.ir_version = 10
     lowered = _lower_unsupported_ops_for_jaxort(model)
     assert any(n.op_type == "Concat" for n in lowered.graph.node)
+
+
+def test_lower_unsupported_ops_for_jaxort_hardsigmoid_exact_parity() -> None:
+    """HardSigmoid must lower to XLA-native ops with exact FP32/FP16 parity."""
+    x_vals = np.array([-10.0, -3.0, -0.5, 0.0, 0.5, 3.0, 10.0], dtype=np.float32)
+    cases = [
+        (TensorProto.FLOAT, np.float32, {}, 1e-5),
+        (TensorProto.FLOAT, np.float32, {"alpha": 0.16666667, "beta": 0.5}, 1e-5),
+        (TensorProto.FLOAT16, np.float16, {}, 1e-2),
+        (TensorProto.FLOAT16, np.float16, {"alpha": 0.16666667, "beta": 0.5}, 1e-2),
+    ]
+    for onnx_dt, np_dt, attrs, tol in cases:
+        model = _make_model(
+            [helper.make_node("HardSigmoid", ["x"], ["y"], name="hs0", **attrs)],
+            [helper.make_tensor_value_info("x", onnx_dt, [7])],
+            [helper.make_tensor_value_info("y", onnx_dt, [7])],
+        )
+        lowered = _lower_unsupported_ops_for_jaxort(model)
+        assert all(n.op_type != "HardSigmoid" for n in lowered.graph.node)
+        x_in = x_vals.astype(np_dt)
+        ref_sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+        got_sess = ort.InferenceSession(lowered.SerializeToString(), providers=["CPUExecutionProvider"])
+        ref = ref_sess.run(None, {"x": x_in})[0]
+        got = got_sess.run(None, {"x": x_in})[0]
+        np.testing.assert_allclose(got, ref, rtol=tol, atol=tol)
+
+
+def test_lower_unsupported_ops_for_jaxort_slice_clamps_int64_max_for_x32() -> None:
+    """Slice bounds exceeding int32 range must clamp cleanly without mutating shared inits."""
+    x = np.arange(1 * 1370 * 768, dtype=np.float32).reshape(1, 1370, 768)
+    int64_max = np.int64(9223372036854775807)
+    int64_min = np.int64(-9223372036854775808)
+
+    # Initializer variant matching dinov2_base: (1, 1370, 768) -> Slice[1:] -> Reshape [1, 37, 37, 768]
+    model_init = _make_model(
+        [
+            helper.make_node("Slice", ["x", "starts", "ends", "axes", "steps"], ["sliced"], name="sl0"),
+            helper.make_node("Reshape", ["sliced", "shape"], ["y"], name="rs0"),
+        ],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1370, 768])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 37, 37, 768])],
+        inits=[
+            numpy_helper.from_array(np.array([1], dtype=np.int64), "starts"),
+            numpy_helper.from_array(np.array([int64_max], dtype=np.int64), "ends"),
+            numpy_helper.from_array(np.array([1], dtype=np.int64), "axes"),
+            numpy_helper.from_array(np.array([1], dtype=np.int64), "steps"),
+            numpy_helper.from_array(np.array([1, 37, 37, 768], dtype=np.int64), "shape"),
+        ],
+    )
+    lowered_init = _lower_unsupported_ops_for_jaxort(model_init)
+    sl_node = next(n for n in lowered_init.graph.node if n.op_type == "Slice")
+    inits_map = {i.name: numpy_helper.to_array(i) for i in lowered_init.graph.initializer}
+    assert sl_node.input[2] != "ends"
+    clamped_end = inits_map[sl_node.input[2]]
+    assert clamped_end.dtype == np.int64
+    assert int(clamped_end[0]) == 2147483647
+    assert int(np.int32(clamped_end[0])) == 2147483647
+    assert int(inits_map["ends"][0]) == int(int64_max)
+    ref_init = ort.InferenceSession(model_init.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    got_init = ort.InferenceSession(lowered_init.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    np.testing.assert_array_equal(got_init, ref_init)
+
+    # Constant-node variant with both < INT32_MIN start and > INT32_MAX end
+    model_const = _make_model(
+        [
+            helper.make_node("Constant", [], ["c_starts"], value=numpy_helper.from_array(np.array([int64_min], dtype=np.int64), "c_starts_t")),
+            helper.make_node("Constant", [], ["c_ends"], value=numpy_helper.from_array(np.array([int64_max], dtype=np.int64), "c_ends_t")),
+            helper.make_node("Constant", [], ["c_axes"], value=numpy_helper.from_array(np.array([1], dtype=np.int64), "c_axes_t")),
+            helper.make_node("Slice", ["x", "c_starts", "c_ends", "c_axes"], ["y"], name="sl_c"),
+        ],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1370, 768])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1370, 768])],
+    )
+    lowered_const = _lower_unsupported_ops_for_jaxort(model_const)
+    sl_c = next(n for n in lowered_const.graph.node if n.op_type == "Slice")
+    inits_c = {i.name: numpy_helper.to_array(i) for i in lowered_const.graph.initializer}
+    assert int(inits_c[sl_c.input[1]][0]) == -2147483648
+    assert int(inits_c[sl_c.input[2]][0]) == 2147483647
+    ref_c = ort.InferenceSession(model_const.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    got_c = ort.InferenceSession(lowered_const.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    np.testing.assert_array_equal(got_c, ref_c)
+
+
+def test_jax_xla_oracle_tpu_defaults_to_high_matmul_precision() -> None:
+    """JaxXlaOracle defaults TPU FP32 matmul precision to 'high', while preserving overrides."""
+    from contextlib import contextmanager
+    from markat.benchmark.oracle import JaxXlaOracle
+
+    events: list[tuple[str, str | None]] = []
+    active_prec: list[str | None] = [None]
+
+    class _FakeJax:
+        @contextmanager
+        def default_matmul_precision(self, prec: str):
+            prev = active_prec[0]
+            active_prec[0] = prec
+            try:
+                yield
+            finally:
+                active_prec[0] = prev
+
+        def devices(self, backend: str):
+            return [f"{backend}:0"]
+
+        def device_put(self, arr, device=None):
+            return arr
+
+        def jit(self, fn):
+            events.append(("jit", active_prec[0]))
+
+            def _wrapped(*args):
+                events.append(("call", active_prec[0]))
+                return fn(*args)
+
+            return _wrapped
+
+    class _FakeConverter:
+        def convert(self, model_proto):
+            events.append(("convert", active_prec[0]))
+            return lambda x: x
+
+    model = _make_model(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+    )
+    feed = {"x": np.array([1.0, -2.0], dtype=np.float32)}
+
+    # TPU defaults to "high" and restores prior precision on exit.
+    events.clear()
+    oracle_tpu = JaxXlaOracle(backend="tpu", jax_module=_FakeJax(), converter_module=_FakeConverter())
+    assert oracle_tpu.matmul_precision == "high"
+    oracle_tpu.run_outputs(model, feed)
+    assert events == [("convert", "high"), ("jit", "high"), ("call", "high")]
+    assert active_prec[0] is None
+
+    # CPU does NOT force "high" unless explicitly requested.
+    events.clear()
+    oracle_cpu = JaxXlaOracle(backend="cpu", jax_module=_FakeJax(), converter_module=_FakeConverter())
+    assert oracle_cpu.matmul_precision is None
+    oracle_cpu.run_outputs(model, feed)
+    assert events == [("convert", None), ("jit", None), ("call", None)]
+
+    # Explicit override on TPU is respected.
+    events.clear()
+    oracle_ovr = JaxXlaOracle(
+        backend="tpu",
+        matmul_precision="default",
+        jax_module=_FakeJax(),
+        converter_module=_FakeConverter(),
+    )
+    assert oracle_ovr.matmul_precision == "default"
+    oracle_ovr.run_outputs(model, feed)
+    assert events == [("convert", "default"), ("jit", "default"), ("call", "default")]
+    assert active_prec[0] is None
+
+    # Explicit opt-in on CPU is respected.
+    events.clear()
+    oracle_cpu_high = JaxXlaOracle(
+        backend="cpu",
+        matmul_precision="high",
+        jax_module=_FakeJax(),
+        converter_module=_FakeConverter(),
+    )
+    assert oracle_cpu_high.matmul_precision == "high"
+    oracle_cpu_high.run_outputs(model, feed)
+    assert events == [("convert", "high"), ("jit", "high"), ("call", "high")]
+    assert active_prec[0] is None

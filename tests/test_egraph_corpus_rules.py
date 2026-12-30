@@ -109,6 +109,36 @@ def test_unified_egraph_fires_conv_bn_conv_transpose_bn_and_per_channel_scale() 
     rules1 = [ev.rule_name for ev in rep1.rewrites if ev.phase == "algebraic_egraph"]
     assert any("conv_bn_fold" in r for r in rules1)
 
+    # Verify lifted nn.BatchNorm2d and nn.LayerNorm emit int (never bool) flag attrs.
+    from unittest.mock import patch
+
+    import markat.egraph.pass_runner as pr
+
+    class _BnAndLn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bn = nn.BatchNorm2d(4)
+            self.ln = nn.LayerNorm(4)
+
+        def forward(self, z: torch.Tensor) -> torch.Tensor:
+            return self.ln(self.bn(z).permute(0, 2, 3, 1))
+
+    captured_nodes: list = []
+    orig_sat = pr._saturate_egraph_island
+
+    def _capture_sat(eg_obj, rules, config) -> list[str]:
+        for cls in eg_obj.classes.values():
+            captured_nodes.extend(cls.nodes)
+        return orig_sat(eg_obj, rules, config)
+
+    with patch.object(pr, "_saturate_egraph_island", side_effect=_capture_sat):
+        MarkatSimplifier(_unified_cfg()).simplify(_BnAndLn().eval(), (torch.randn(1, 4, 2, 2),))
+    bn_nodes = [n for n in captured_nodes if n.op == "batch_norm"]
+    ln_nodes = [n for n in captured_nodes if n.op == "layer_norm"]
+    assert len(bn_nodes) >= 1 and len(ln_nodes) >= 1
+    assert all(type(a) is int for n in bn_nodes for a in n.attrs[2:7])
+    assert all(type(n.attrs[2]) is int for n in ln_nodes)
+
     m2 = _ConvTransposeBnModel().eval()
     gm2, rep2 = MarkatSimplifier(_unified_cfg()).simplify(m2, (x,))
     with torch.no_grad():
@@ -170,8 +200,8 @@ def test_unified_egraph_fires_detach_rmsnorm_and_horizontal_matmul() -> None:
         assert any("rmsnorm_affine_absorption" in r for r in rms_rules)
 
 
-def test_corpus_arch04_missed_rewrites_closed_with_ort_parity() -> None:
-    """arch04_dinov2_layerscale closes its missed_rewrites gap and passes ORT parity."""
+def test_corpus_arch04_layerscale_rewrite_passes_ort_parity() -> None:
+    """arch04_dinov2_layerscale applies its LayerScale rewrite and passes ORT parity."""
     entry = CORPUS["arch04_dinov2_layerscale"]
     torch.manual_seed(entry.seed)
     spec = AuditModelSpec(
@@ -191,7 +221,11 @@ def test_corpus_arch04_missed_rewrites_closed_with_ort_parity() -> None:
     )
     res = audit_model(spec, oracle=oracle, max_k=3, budget=3)
     assert res.passed is True
-    assert res.missed_rewrites == ()
+    assert res.unified_rewrite_count >= 1
+    assert any(
+        "layernorm_affine_absorption" in rule and "per_channel_scale_linear_fold" in rule
+        for rule in res.unified_rules
+    )
     assert res.ort_max_abs_diff is not None and res.ort_max_abs_diff < 1e-4
 
 
@@ -222,11 +256,8 @@ def test_w_fold_bn_channel_axis_and_boundary_guards() -> None:
 
 
 def test_unified_module_lifting_and_audit_token_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cover _is_unified_liftable_module guards, Conv1d/Conv3d/LayerNorm lifting, and _unified_tokens."""
+    """Cover _is_unified_liftable_module guards and Conv1d/Conv3d/LayerNorm lifting."""
     from markat.egraph.pass_runner import _is_unified_liftable_module
-    from markat.ponnx.corpus_audit import _unified_tokens
-
-    assert _unified_tokens({"algebraic_egraph:conv_bn_fold": 0, "a:b+c": 2}) == {"b", "c"}
 
     conv_train = nn.Conv2d(3, 3, 1).train()
     assert _is_unified_liftable_module(conv_train) is False
@@ -344,8 +375,8 @@ def test_unified_module_lifting_and_audit_token_boundaries(monkeypatch: pytest.M
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
     )
     id_proto = helper.make_model(id_g, opset_imports=[helper.make_opsetid("", 17)])
-    feed = _build_onnx_input_feed(id_proto, (torch.randn(1, 4), torch.randn(1, 4)))
-    assert "x" in feed
+    with pytest.raises(ValueError, match="ONNX input count mismatch"):
+        _build_onnx_input_feed(id_proto, (torch.randn(1, 4), torch.randn(1, 4)))
 
     rich_md = format_gap_report_markdown(
         CorpusGapReport(
@@ -355,12 +386,12 @@ def test_unified_module_lifting_and_audit_token_boundaries(monkeypatch: pytest.M
             passing_models=(),
             results=(),
             unsupported_ops={"custom_op": ("m1",)},
-            missed_rewrites={"affine_folding:conv_bn_fusion": ("m1",)},
+            simplify_failures={"m0": "ValueError: bad simplify"},
             export_failures={"m1": "RuntimeError: boom"},
             ort_parity_failures={"m2": "AssertionError: mismatch"},
         )
     )
-    assert "custom_op" in rich_md and "affine_folding:conv_bn_fusion" in rich_md
+    assert "custom_op" in rich_md and "ValueError: bad simplify" in rich_md
     assert "RuntimeError: boom" in rich_md and "AssertionError: mismatch" in rich_md
 
     # Cover run_corpus_audit failure aggregation for export_failures & unsupported_ops

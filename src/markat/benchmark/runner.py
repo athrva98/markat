@@ -12,6 +12,7 @@ The reported percentiles are computed from those measured samples only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import gc
@@ -106,10 +107,98 @@ def _build_feeds(
 
 
 def _has_external_data(proto: onnx.ModelProto) -> bool:
-    return any(
-        tensor.data_location == onnx.TensorProto.EXTERNAL
-        for tensor in proto.graph.initializer
-    )
+    from markat.ponnx.external_data import model_has_external_tensors
+
+    return model_has_external_tensors(proto)
+
+
+_KNOWN_SESSION_CONFIG_KEYS: tuple[str, ...] = (
+    "session.disable_cpu_ep_fallback",
+    "session.use_env_allocators",
+    "session.set_denormal_as_zero",
+    "session.intra_op.allow_spinning",
+    "session.inter_op.allow_spinning",
+)
+
+
+def _extract_session_config_entries(oracle: Any) -> dict[str, str]:
+    """Merge effective session config entries across *oracle*'s wrapper chain.
+
+    Walks from innermost to outermost layer so outer layers override inner
+    layers, and explicit ``session_config_entries`` override readable
+    ``_KNOWN_SESSION_CONFIG_KEYS`` from the same layer's ``session_options``.
+    """
+    from markat.benchmark.oracle import iter_oracle_chain
+
+    merged: dict[str, str] = {}
+    for layer in reversed(iter_oracle_chain(oracle)):
+        sess_opts = getattr(layer, "session_options", None)
+        if sess_opts is not None and hasattr(sess_opts, "get_session_config_entry"):
+            for cfg_key in _KNOWN_SESSION_CONFIG_KEYS:
+                try:
+                    val = sess_opts.get_session_config_entry(cfg_key)
+                except (RuntimeError, KeyError, AttributeError, ValueError):
+                    continue
+                if val is not None and str(val) != "":
+                    merged[cfg_key] = str(val)
+        raw_cfg = getattr(layer, "session_config_entries", None)
+        if isinstance(raw_cfg, Mapping):
+            for k, v in raw_cfg.items():
+                merged[str(k)] = str(v)
+    return merged
+
+
+def _clone_session_options(
+    src: ort.SessionOptions | None,
+    *,
+    session_config_entries: Mapping[str, str] | None = None,
+    disable_cpu_ep_fallback: bool = False,
+) -> ort.SessionOptions:
+    """Create a fresh ``ort.SessionOptions`` copying readable fields from *src*.
+
+    ONNX Runtime's Python ``SessionOptions`` does not expose a key enumerator for
+    arbitrary session config entries, so only known config keys are copied from
+    *src* via ``get_session_config_entry``. Explicit *session_config_entries*
+    are replayed on top, and ``session.disable_cpu_ep_fallback = "1"`` is set
+    when *disable_cpu_ep_fallback* is requested.
+    """
+    cloned = ort.SessionOptions()
+    if src is not None:
+        for attr in (
+            "graph_optimization_level",
+            "execution_mode",
+            "inter_op_num_threads",
+            "intra_op_num_threads",
+            "log_severity_level",
+            "log_verbosity_level",
+            "enable_mem_pattern",
+            "enable_cpu_mem_arena",
+            "enable_profiling",
+            "profile_file_prefix",
+            "optimized_model_filepath",
+            "use_deterministic_compute",
+        ):
+            try:
+                if hasattr(src, attr):
+                    setattr(cloned, attr, getattr(src, attr))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        if hasattr(src, "get_session_config_entry") and hasattr(
+            cloned, "add_session_config_entry"
+        ):
+            for cfg_key in _KNOWN_SESSION_CONFIG_KEYS:
+                try:
+                    val = src.get_session_config_entry(cfg_key)
+                except (RuntimeError, KeyError, AttributeError, ValueError):
+                    continue
+                if val is not None and str(val) != "":
+                    cloned.add_session_config_entry(cfg_key, str(val))
+    if session_config_entries and hasattr(cloned, "add_session_config_entry"):
+        for key, value in session_config_entries.items():
+            cloned.add_session_config_entry(str(key), str(value))
+    if disable_cpu_ep_fallback and hasattr(cloned, "add_session_config_entry"):
+        cloned.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    return cloned
 
 
 def _session_source(artifact: Any) -> bytes | str:
@@ -130,7 +219,7 @@ def _session_source(artifact: Any) -> bytes | str:
 
 
 def _artifact_bytes(artifact: Any, session_source: bytes | str) -> int:
-    if isinstance(artifact, onnx.ModelProto):
+    if isinstance(artifact, (onnx.ModelProto, bytes, bytearray)):
         assert isinstance(session_source, bytes)
         return len(session_source)
     path = Path(artifact)
@@ -155,6 +244,7 @@ def benchmark_onnx_artifact(
     warmup: int = 10,
     iters: int = 50,
     session_options: ort.SessionOptions | None = None,
+    session_config_entries: Mapping[str, str] | None = None,
     fusion_audit: dict[str, int] | None = None,
 ) -> BenchmarkResult:
     """Measure ``session.run`` latency for an ONNX artifact on this machine.
@@ -183,19 +273,52 @@ def benchmark_onnx_artifact(
     interpolation; ``p50 <= p95 <= p99`` holds by construction. Two runs of the
     same artifact differ only in timings and the timestamp.
     """
-    if warmup < 0:
-        raise ValueError(f"warmup must be non-negative, got {warmup}")
-    if iters < 1:
-        raise ValueError(f"iters must be at least 1, got {iters}")
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        raise ValueError(f"warmup must be a non-negative integer, got {warmup!r}")
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise ValueError(f"iters must be an integer >= 1, got {iters!r}")
     if not providers:
         raise ValueError("at least one execution provider is required")
 
+    primary_entry = providers[0]
+    expected_primary = (
+        str(primary_entry[0])
+        if isinstance(primary_entry, (tuple, list)) and primary_entry
+        else str(primary_entry)
+    )
+    if expected_primary != "CPUExecutionProvider":
+        available_providers = list(ort.get_available_providers())
+        if expected_primary not in available_providers:
+            raise RuntimeError(
+                f"Requested primary ONNX Runtime execution provider {expected_primary!r} "
+                f"is not active first in InferenceSession (available: {available_providers})."
+            )
+    effective_session_options = (
+        _clone_session_options(
+            session_options,
+            session_config_entries=session_config_entries,
+            disable_cpu_ep_fallback=(expected_primary != "CPUExecutionProvider"),
+        )
+        if (expected_primary != "CPUExecutionProvider" or session_config_entries)
+        else session_options
+    )
+    effective_providers = (
+        [providers[0]]
+        if expected_primary != "CPUExecutionProvider"
+        else list(providers)
+    )
     session_source = _session_source(artifact_or_proto)
     session = ort.InferenceSession(
         session_source,
-        sess_options=session_options,
-        providers=list(providers),
+        sess_options=effective_session_options,
+        providers=effective_providers,
     )
+    active_providers = [str(p) for p in session.get_providers()]
+    if not active_providers or active_providers[0] != expected_primary:
+        raise RuntimeError(
+            f"Requested primary ONNX Runtime execution provider {expected_primary!r} "
+            f"is not active first in InferenceSession (active: {active_providers})."
+        )
     feeds = _build_feeds(session, example_inputs)
 
     for _ in range(warmup):

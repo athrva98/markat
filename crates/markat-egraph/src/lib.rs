@@ -68,7 +68,7 @@ mod python_api {
     use pyo3::conversion::IntoPyObjectExt;
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::{PyAny, PyList, PyTuple};
+    use pyo3::types::{PyAny, PyBool, PyList, PyTuple};
 
     use crate::cost::{CostClass, CostContext, CostDim, CostNode, CostVec};
     use crate::egraph::{Attr, ClassMeta, Dim, EGraph, ENode};
@@ -147,6 +147,9 @@ mod python_api {
         if let Ok(text) = value.extract::<String>() {
             return Ok(Attr::Str(text));
         }
+        if value.is_instance_of::<PyBool>() {
+            return Ok(Attr::Bool(value.extract::<bool>()?));
+        }
         if let Ok(int) = value.extract::<i64>() {
             return Ok(Attr::Int(int));
         }
@@ -175,6 +178,7 @@ mod python_api {
     fn attr_to_python(py: Python<'_>, attr: &Attr) -> PyResult<PyObject> {
         match attr {
             Attr::Str(text) => text.clone().into_py_any(py),
+            Attr::Bool(value) => (*value).into_py_any(py),
             Attr::Int(value) => value.into_py_any(py),
             Attr::Float(bits) => f64::from_bits(*bits).into_py_any(py),
             Attr::Tuple(items) => {
@@ -1502,21 +1506,22 @@ mod python_api {
         baseline_selection: Option<&[Option<usize>]>,
         num_classes: usize,
         node_classes: &[usize],
+        arg_name: &str,
     ) -> PyResult<()> {
         let Some(base) = baseline_selection else {
             return Ok(());
         };
         if base.len() != num_classes {
-            return Err(PyValueError::new_err(
-                "baseline_selection length must match num_classes",
-            ));
+            return Err(PyValueError::new_err(format!(
+                "{arg_name} length must match num_classes"
+            )));
         }
         for (c, opt) in base.iter().enumerate() {
             if let Some(idx) = *opt {
                 if idx >= node_classes.len() || node_classes[idx] != c {
-                    return Err(PyValueError::new_err(
-                        "baseline_selection contains invalid node index",
-                    ));
+                    return Err(PyValueError::new_err(format!(
+                        "{arg_name} contains invalid node index"
+                    )));
                 }
             }
         }
@@ -1536,11 +1541,7 @@ mod python_api {
         node_ops: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<u64> {
         let count = node_classes.len();
-        if selection.len() != num_classes {
-            return Err(PyValueError::new_err(
-                "selection length must match num_classes",
-            ));
-        }
+        validate_baseline_selection(Some(&selection), num_classes, &node_classes, "selection")?;
         let zero_costs = vec![0.0_f64; count];
         let island = build_island_from_py(
             num_classes,
@@ -1584,7 +1585,12 @@ mod python_api {
                 "extract_pareto_k island arrays must have equal length",
             ));
         }
-        validate_baseline_selection(baseline_selection.as_deref(), num_classes, &node_classes)?;
+        validate_baseline_selection(
+            baseline_selection.as_deref(),
+            num_classes,
+            &node_classes,
+            "baseline_selection",
+        )?;
         let decoded_ops = decode_node_ops(node_ops, count)?;
         let zero_costs = vec![0.0_f64; count];
         let island = build_island_from_py(
@@ -1596,20 +1602,30 @@ mod python_api {
             &roots,
             class_bytes,
         )?;
-        let cost_vecs: Vec<CostVec> = node_costs
+        let mut cost_vecs: Vec<CostVec> = Vec::with_capacity(node_costs.len());
+        for (flops, mem_bytes, op_launches, layout_copies, peak_live_bytes) in node_costs {
+            if [
+                flops,
+                mem_bytes,
+                op_launches,
+                layout_copies,
+                peak_live_bytes,
+            ]
             .into_iter()
-            .map(
-                |(flops, mem_bytes, op_launches, layout_copies, peak_live_bytes)| {
-                    CostVec::new(
-                        flops,
-                        mem_bytes,
-                        op_launches,
-                        layout_copies,
-                        peak_live_bytes,
-                    )
-                },
-            )
-            .collect();
+            .any(|v| v.is_nan() || v < 0.0)
+            {
+                return Err(PyValueError::new_err(
+                    "node_costs entries must be non-NaN and non-negative",
+                ));
+            }
+            cost_vecs.push(CostVec::new(
+                flops,
+                mem_bytes,
+                op_launches,
+                layout_copies,
+                peak_live_bytes,
+            ));
+        }
         let threads = crate::parallel::resolve_num_threads(num_threads);
         let frontier = py.allow_threads(move || {
             crate::extract_dag::extract_pareto_k_with_threads(

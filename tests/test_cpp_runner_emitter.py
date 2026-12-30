@@ -84,18 +84,20 @@ def _check_balanced_delimiters(source: str) -> None:
 
 
 def test_multirate_scheduling_and_exporter_delegation() -> None:
+    float_lit_re = re.compile(r"^-?\d+(?:\.\d+|\.\d*[eE][+-]?\d+|[eE][+-]?\d+)f$")
     sched_zero = _base_schedule()
     header_zero = emit_cpp20_runner_header(sched_zero)
     assert header_zero == _generate_cpp20_runner_header(sched_zero)
     assert "static constexpr int kNumDenoiseSteps = 8;" in header_zero
-    assert "static constexpr float kStartTime = 0.00000000f;" in header_zero
-    assert "static constexpr float kEndTime = 1.00000000f;" in header_zero
-    assert "static constexpr float kStepDt = 0.12500000f;" in header_zero
+    assert "static constexpr float kStartTime = 0.0f;" in header_zero
+    assert "static constexpr float kEndTime = 1.0f;" in header_zero
+    assert "static constexpr float kStepDt = 0.125f;" in header_zero
     assert "static constexpr bool kIsNoiseAtOne = false;" in header_zero
     assert "static constexpr std::size_t kNumSceneInputs = 2;" in header_zero
     assert "static constexpr std::size_t kNumSceneCacheBuffers = 2;" in header_zero
-    assert "UpdateSceneConditioning(" in header_zero
-    assert "RolloutActionTrajectory(" in header_zero
+    assert "[[nodiscard]] RunnerStatus UpdateSceneConditioning(" in header_zero
+    assert "[[nodiscard]] RunnerStatus RolloutActionTrajectory(" in header_zero
+    assert "static_cast<void>(" not in header_zero
 
     sched_one = _base_schedule(
         convention="noise_at_one",
@@ -104,10 +106,22 @@ def test_multirate_scheduling_and_exporter_delegation() -> None:
         dt=-0.125,
     )
     header_one = emit_cpp20_runner_header(sched_one)
-    assert "static constexpr float kStartTime = 1.00000000f;" in header_one
-    assert "static constexpr float kEndTime = 0.00000000f;" in header_one
-    assert "static constexpr float kStepDt = -0.12500000f;" in header_one
+    assert "static constexpr float kStartTime = 1.0f;" in header_one
+    assert "static constexpr float kEndTime = 0.0f;" in header_one
+    assert "static constexpr float kStepDt = -0.125f;" in header_one
     assert "static constexpr bool kIsNoiseAtOne = true;" in header_one
+
+    sched_sci = _base_schedule(convention=None, t_start=-1.0, t_end=1.0, dt=1e-5)
+    header_sci = emit_cpp20_runner_header(sched_sci)
+    assert "static constexpr float kStartTime = -1.0f;" in header_sci
+    assert "static constexpr float kEndTime = 1.0f;" in header_sci
+    assert "static constexpr float kStepDt = 1e-05f;" in header_sci
+
+    for header in (header_zero, header_one, header_sci):
+        for field in ("kStartTime", "kEndTime", "kStepDt"):
+            match = re.search(rf"static constexpr float {field} = ([^;]+);", header)
+            assert match is not None
+            assert float_lit_re.fullmatch(match.group(1)), f"malformed literal {match.group(1)!r}"
 
 
 def test_buffer_sizing_and_64_byte_alignment() -> None:
@@ -176,8 +190,48 @@ def test_emitter_input_validation_and_error_handling() -> None:
     with pytest.raises(ValueError, match="shape must be a sequence"):
         emit_cpp20_runner_header(_base_schedule(scene_cache_tensors=[{"shape": "1x4"}]))
 
+    with pytest.raises(ValueError, match="non-None 'shape'"):
+        emit_cpp20_runner_header(_base_schedule(scene_cache_tensors=[{"shape": None}]))
+
+    with pytest.raises(ValueError, match="underflows|rounds to 0.0f"):
+        emit_cpp20_runner_header(_base_schedule(dt=1e-50))
+
+    with pytest.raises(ValueError, match="overflows"):
+        emit_cpp20_runner_header(_base_schedule(dt=1e50))
+
     with pytest.raises(ValueError, match="scene_inputs must be a sequence"):
         emit_cpp20_runner_header(_base_schedule(scene_inputs="cam_front"))
+
+    for bad_t in (float("nan"), float("inf"), True, 1e50):
+        with pytest.raises(ValueError, match="t_start"):
+            emit_cpp20_runner_header(_base_schedule(convention=None, t_start=bad_t))
+        with pytest.raises(ValueError, match="t_end"):
+            emit_cpp20_runner_header(_base_schedule(convention=None, t_end=bad_t))
+
+    with pytest.raises(ValueError, match="t_start.*underflows"):
+        emit_cpp20_runner_header(_base_schedule(convention=None, t_start=1e-50, t_end=1.0, dt=0.1))
+    with pytest.raises(ValueError, match="t_end.*underflows"):
+        emit_cpp20_runner_header(_base_schedule(convention=None, t_start=0.0, t_end=1e-50, dt=0.1))
+
+    with pytest.raises(ValueError, match="dt sign disagrees with t_end - t_start"):
+        emit_cpp20_runner_header(_base_schedule(convention=None, t_start=0.0, t_end=1.0, dt=-0.1))
+    with pytest.raises(ValueError, match="dt sign disagrees with t_end - t_start"):
+        emit_cpp20_runner_header(_base_schedule(convention=None, t_start=1.0, t_end=0.0, dt=0.1))
+
+    with pytest.raises(ValueError, match="exceeds uint64 max"):
+        emit_cpp20_runner_header(
+            _base_schedule(scene_cache_tensors=[{"shape": [1 << 32, 1 << 32]}])
+        )
+
+    from markat.robotics.cpp_runner import _format_cpp_float32_literal
+
+    assert _format_cpp_float32_literal(-0.0) == "-0.0f"
+    with pytest.raises(ValueError, match="must be finite"):
+        _format_cpp_float32_literal(float("inf"))
+    with pytest.raises(ValueError, match="overflows"):
+        _format_cpp_float32_literal(1e50)
+    with pytest.raises(ValueError, match="underflows"):
+        _format_cpp_float32_literal(1e-50)
 
 
 def test_cpp20_structural_invariants_and_runtime_guards() -> None:
@@ -224,9 +278,9 @@ def test_emitter_is_pure_template_substitution_against_golden() -> None:
         t_end=1.0,
         dt=0.125,
         num_steps=8,
-        t_start_f=f"{0.0:.8f}f",
-        t_end_f=f"{1.0:.8f}f",
-        dt_f=f"{0.125:.8f}f",
+        t_start_f="0.0f",
+        t_end_f="1.0f",
+        dt_f="0.125f",
         is_noise_at_one="false",
         num_scene_inputs=2,
         cache_count=2,
@@ -292,3 +346,22 @@ int main() {
             check=True,
         )
         subprocess.run([str(exe_path)], check=True)
+
+
+def test_regime_dispatch_rejects_uint64_volume_overflow() -> None:
+    from markat.robotics.cpp_runner import generate_regime_dispatch_header
+    from markat.resolve.regimes import RegimeArtifact, RegimeManifest, RegimeSpec
+
+    huge = 1 << 33
+    spec = RegimeSpec(
+        name="huge",
+        input_shapes={"x": (1, 1)},
+        min_bounds={"x": (1, 1)},
+        max_bounds={"x": (huge, huge)},
+    )
+    manifest = RegimeManifest(
+        regimes=[RegimeArtifact(spec=spec, onnx_path="h.onnx", lock_path="h.lock")],
+        default_regime="huge",
+    )
+    with pytest.raises(ValueError, match="exceeds uint64 max"):
+        generate_regime_dispatch_header(manifest)

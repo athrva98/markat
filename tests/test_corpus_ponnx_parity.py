@@ -137,7 +137,7 @@ def test_corpus_passing_models_ponnx_end_to_end_parity(name: str) -> None:
 
 
 def test_corpus_and_real_models_gap_audit_deterministic_report() -> None:
-    """Gap audit deterministically classifies unsupported_ops, missed_rewrites, and parity gaps."""
+    """Gap audit deterministically classifies unsupported_ops and parity gaps."""
     specs: list[AuditModelSpec] = [
         _spec_from_corpus("mixer_concat_matmul_horizontal"),
         *(_spec_from_corpus(name) for name in _GAP_CORPUS_SAMPLE),
@@ -200,7 +200,9 @@ def test_corpus_and_real_models_gap_audit_deterministic_report() -> None:
     md = format_gap_report_markdown(report)
     assert "# .ponnx Corpus Gap Audit" in md
     assert "## Unsupported Ops" in md
-    assert "## Missed Rewrites (Unified vs Legacy)" in md
+    assert "## Simplify Failures" in md
+    assert "## Export Failures" in md
+    assert "## ORT / Resolve Failures" in md
 
 
 def test_audit_error_paths_and_ort_parity_boundaries() -> None:
@@ -331,7 +333,7 @@ def test_audit_error_paths_and_ort_parity_boundaries() -> None:
         nn.Linear(4, 2), bad_shape_model, (torch.randn(1, 4),),
         atol=1e-3, rtol=1e-3, min_sqnr_db=20.0, min_cosine=0.99,
     )
-    assert ok_sh is False and "Shape mismatch" in (err_sh or "")
+    assert ok_sh is False and "shape mismatch" in (err_sh or "")
     assert isinstance(
         ModelAuditResult(name="x", family="f", config_kind="fp32", passed=True, stage_reached="complete").to_dict(),
         dict,

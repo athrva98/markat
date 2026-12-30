@@ -125,6 +125,8 @@ def _make_two_group_ponnx_model() -> ModelProto:
 
 
 class _SpyOracle:
+    ep_name = "CPUExecutionProvider"
+
     def __init__(self, latencies_by_op: dict[str, float] | None = None) -> None:
         self.calls: list[tuple[tuple[str, ...], bool]] = []
         self._latencies = latencies_by_op or {}
@@ -278,15 +280,11 @@ def test_warm_start_wiring_in_simplifier_and_export_ponnx() -> None:
         algebraic=AlgebraicConfig(enable_egraph=True),
         quantization=QuantizationConfig(enabled=False),
         verify_numerics=False,
-        timing_cache=cache,
         cost_surrogate=surrogate,
-        fingerprint=fp,
     )
     simp = MarkatSimplifier(cfg)
-    assert simp.timing_cache is cache
     assert simp.cost_surrogate is surrogate
-    assert simp.fingerprint is fp
-    gm_out, _ = simplify(model, x, config=cfg, timing_cache=cache, cost_surrogate=surrogate, fingerprint=fp)
+    gm_out, _ = simplify(model, x, config=cfg, cost_surrogate=surrogate)
     assert isinstance(gm_out, torch.fx.GraphModule)
 
     # Verify _is_metadata_annotated_fx returns False for unannotated FX and nn.Module.
@@ -637,4 +635,7 @@ def test_verifier_skips_base_choices_rerun_and_regimes_shares_cache(
         warmup_iters=1,
     )
     assert len(manifest_single.regimes) == 1
-    assert calls_after_two_identical_regimes == len(oracle_single.calls)
+    # Second regime reuses all Stage-1/Stage-2 search entries from the shared
+    # TimingCache; only the 6 fresh paired-interleaved acceptance checks (3 pairs
+    # x 2 graphs) bypass the cache via unwrap_oracle(oracle).
+    assert calls_after_two_identical_regimes == len(oracle_single.calls) + 6

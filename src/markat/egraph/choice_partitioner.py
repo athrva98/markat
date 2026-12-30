@@ -17,11 +17,12 @@ over ``L`` identical layers from ``K^L`` to ``K^1``.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
 import heapq
+import operator
 from typing import Any
 
 import torch
@@ -108,6 +109,19 @@ _ATTN_BRIDGE_OPS: frozenset[str] = frozenset(
     {"div", "mul", "add", "reshape", "view", "transpose", "t", "permute", "contiguous"}
 )
 _MAX_MULTISTREAM_HOPS = 8
+_SEQUENCE_CONSUMER_OP_NAMES: frozenset[str] = frozenset(
+    {
+        "stack",
+        "cat",
+        "concat",
+        "concatenate",
+        "hstack",
+        "vstack",
+        "dstack",
+        "column_stack",
+        "row_stack",
+    }
+)
 _SEQUENCE_CONSUMER_OPS: frozenset[Any] = frozenset(
     {
         torch.stack,
@@ -121,6 +135,36 @@ _SEQUENCE_CONSUMER_OPS: frozenset[Any] = frozenset(
         torch.row_stack,
     }
 )
+_SEQUENCE_PRODUCER_OP_NAMES: frozenset[str] = frozenset(
+    {
+        "unbind",
+        "split",
+        "split_with_sizes",
+        "chunk",
+        "tensor_split",
+        "hsplit",
+        "vsplit",
+        "dsplit",
+        "broadcast_tensors",
+    }
+)
+_SEQUENCE_PRODUCER_OPS: frozenset[Any] = frozenset(
+    {
+        torch.unbind,
+        torch.split,
+        torch.chunk,
+        torch.tensor_split,
+        torch.hsplit,
+        torch.vsplit,
+        torch.dsplit,
+        torch.broadcast_tensors,
+    }
+)
+_SEQUENCE_WRAPPER_OPS: frozenset[Any] = frozenset(
+    {list, tuple, operator.add, operator.concat}
+)
+
+SequenceElementSpec = tuple[tuple[int | tuple[str, str], ...], torch.dtype] | None
 
 
 @dataclass(frozen=True)
@@ -199,12 +243,7 @@ def _canonical_op(node: fx.Node, modules: Mapping[str, nn.Module]) -> str | None
         return None
 
     if node.op == "call_function":
-        if getattr(node.target, "namespace", None) == "aten":
-            aname = str(getattr(node.target, "_opname", ""))
-        else:
-            packet = getattr(node.target, "overloadpacket", None)
-            qname = str(getattr(packet, "_qualified_op_name", "")) if packet is not None else ""
-            aname = str(getattr(packet, "__name__", "")) if qname.startswith("aten::") else ""
+        aname = _aten_op_name(node.target)
         if aname:
             aten_map = {
                 "linear": "matmul",
@@ -487,9 +526,9 @@ def _group_multistream(
     ancestors: dict[fx.Node, dict[fx.Node, int]] = {}
     for node in unclaimed:
         dist: dict[fx.Node, int] = {}
-        frontier: list[tuple[fx.Node, int]] = [(src, 1) for src in node.all_input_nodes]
+        frontier: deque[tuple[fx.Node, int]] = deque((src, 1) for src in node.all_input_nodes)
         while frontier:
-            curr, d = frontier.pop(0)
+            curr, d = frontier.popleft()
             if d > _MAX_MULTISTREAM_HOPS:
                 continue
             prev_d = dist.get(curr)
@@ -524,10 +563,10 @@ def _group_multistream(
         )
         # Union all unclaimed nodes strictly between fork and join, plus join itself.
         fork_reachable: set[fx.Node] = set()
-        queue = [u for u in fork.users if u in unclaimed_set]
+        queue: deque[fx.Node] = deque(u for u in fork.users if u in unclaimed_set)
         seen_fwd: set[fx.Node] = set()
         while queue:
-            curr = queue.pop(0)
+            curr = queue.popleft()
             if curr in seen_fwd:
                 continue
             seen_fwd.add(curr)
@@ -546,9 +585,9 @@ def _descendants_within(
     start: fx.Node, allowed: set[fx.Node], max_hops: int
 ) -> set[fx.Node]:
     visited: set[fx.Node] = set()
-    frontier: list[tuple[fx.Node, int]] = [(start, 0)]
+    frontier: deque[tuple[fx.Node, int]] = deque([(start, 0)])
     while frontier:
-        curr, d = frontier.pop(0)
+        curr, d = frontier.popleft()
         if curr in visited or d > max_hops:
             continue
         visited.add(curr)
@@ -558,12 +597,104 @@ def _descendants_within(
     return visited
 
 
+def _aten_op_name(target: Any) -> str:
+    """Return the base op name for an ``aten`` overload or packet, else ``""``."""
+    if getattr(target, "namespace", None) == "aten":
+        return str(getattr(target, "_opname", ""))
+    if str(getattr(target, "_qualified_op_name", "")).startswith("aten::"):
+        return str(getattr(target, "__name__", ""))
+    packet = getattr(target, "overloadpacket", None)
+    if packet is not None and str(getattr(packet, "_qualified_op_name", "")).startswith("aten::"):
+        return str(getattr(packet, "__name__", ""))
+    return ""
+
+
+def _sequence_element_specs(node: fx.Node) -> tuple[SequenceElementSpec, ...] | None:
+    """Return per-element ``(shape, dtype)`` specs if ``node`` carries tensor-sequence metadata.
+
+    Returns ``None`` when ``node`` has no ``val``/``tensor_meta`` sequence,
+    when the sequence is empty, or when none of its elements are tensors.
+    Non-tensor entries in a mixed sequence are preserved as ``None``.
+    """
+    for key in ("val", "tensor_meta"):
+        meta = node.meta.get(key)
+        if not isinstance(meta, (tuple, list)) or not meta:
+            continue
+        specs: list[SequenceElementSpec] = []
+        has_tensor = False
+        for item in meta:
+            is_elem = isinstance(item, torch.Tensor) or (
+                key == "tensor_meta" and hasattr(item, "shape") and hasattr(item, "dtype")
+            )
+            if is_elem:
+                has_tensor = True
+                shape_dims: list[int | tuple[str, str]] = []
+                for d in item.shape:
+                    if isinstance(d, bool):
+                        raise ValueError(
+                            f"Boolean dimension {d!r} is not valid in tensor shape {tuple(item.shape)!r}"
+                        )
+                    if isinstance(d, int):
+                        shape_dims.append(int(d))
+                    else:
+                        shape_dims.append(("sym", str(d)))
+                shape = tuple(shape_dims)
+                specs.append((shape, item.dtype))
+            else:
+                specs.append(None)
+        if has_tensor:
+            return tuple(specs)
+    return None
+
+
+def _is_sequence_consumer(node: fx.Node) -> bool:
+    """Return True for ``torch.*`` and ``aten.*`` stack/cat-family ops."""
+    if node.op != "call_function":
+        return False
+    return (
+        node.target in _SEQUENCE_CONSUMER_OPS
+        or _aten_op_name(node.target) in _SEQUENCE_CONSUMER_OP_NAMES
+    )
+
+
+def _is_sequence_producer(node: fx.Node) -> bool:
+    """Return True for ops known to return a list/tuple of tensors."""
+    if node.op == "call_method":
+        return str(node.target) in _SEQUENCE_PRODUCER_OP_NAMES
+    if node.op == "call_function":
+        return (
+            node.target in _SEQUENCE_PRODUCER_OPS
+            or node.target in (list, tuple)
+            or _aten_op_name(node.target) in _SEQUENCE_PRODUCER_OP_NAMES
+        )
+    return False
+
+
 def _sequence_input_node(node: fx.Node) -> fx.Node | None:
     """Return the single FX node feeding a stack/cat-family op, if any."""
-    if node.op != "call_function" or node.target not in _SEQUENCE_CONSUMER_OPS:
+    if not _is_sequence_consumer(node):
         return None
     tensors_arg = node.args[0] if node.args else node.kwargs.get("tensors")
     return tensors_arg if isinstance(tensors_arg, fx.Node) else None
+
+
+def _merge_buckets(
+    buckets: list[_SiteBucket],
+    node_to_bucket: dict[fx.Node, int],
+    src: fx.Node,
+    dst: fx.Node,
+) -> bool:
+    bu = node_to_bucket.get(src)
+    bv = node_to_bucket.get(dst)
+    if bu is None or bv is None or bu == bv:
+        return False
+    for n in list(buckets[bv].nodes):
+        buckets[bu].nodes.add(n)
+        node_to_bucket[n] = bu
+    buckets[bv].nodes.clear()
+    buckets[bu].template_signature = None
+    buckets[bu].template_group_id = None
+    return True
 
 
 def _enforce_sequence_boundaries(
@@ -571,14 +702,15 @@ def _enforce_sequence_boundaries(
     node_to_bucket: dict[fx.Node, int],
     gm: fx.GraphModule,
 ) -> None:
-    """Never split a tensor-sequence producer node from a stack/cat consumer.
+    """Never split a tensor-sequence producer node from a stack/cat or unannotated getitem consumer.
 
     When a node returning a ``tuple``/``list`` of tensors (e.g. ``unbind``,
     ``split``, ``chunk``, or an opaque list builder) is split across a
     ``ChoiceSite`` boundary from a ``torch.stack(seq)``/``torch.cat(seq)``
-    consumer, a missing ``val``/``tensor_meta`` annotation causes the site
-    boundary to degrade to a single tensor placeholder (``torch.stack(act_0)``),
-    failing both ``torch.export`` and FX fallback.
+    (or ``aten.stack``/``aten.cat``) consumer — including through sequence
+    wrappers like ``list``/``tuple``/``operator.add`` — a missing
+    ``val``/``tensor_meta`` annotation causes the site boundary to degrade to a
+    single tensor placeholder (``torch.stack(act_0)``).
     """
     changed = True
     while changed:
@@ -587,18 +719,35 @@ def _enforce_sequence_boundaries(
             if not _is_compute_node(node):
                 continue
             src = _sequence_input_node(node)
-            if src is None or not _is_compute_node(src):
+            if src is not None and _is_compute_node(src):
+                worklist = [src]
+                seen: set[fx.Node] = set()
+                while worklist:
+                    curr = worklist.pop()
+                    if curr in seen or not _is_compute_node(curr):
+                        continue
+                    seen.add(curr)
+                    if _merge_buckets(buckets, node_to_bucket, curr, node):
+                        changed = True
+                    if curr.op == "call_function" and curr.target in _SEQUENCE_WRAPPER_OPS:
+                        for inp in curr.all_input_nodes:
+                            if _is_compute_node(inp) and inp not in seen:
+                                worklist.append(inp)
                 continue
-            bu = node_to_bucket.get(src)
-            bv = node_to_bucket.get(node)
-            if bu is not None and bv is not None and bu != bv:
-                for n in list(buckets[bv].nodes):
-                    buckets[bu].nodes.add(n)
-                    node_to_bucket[n] = bu
-                buckets[bv].nodes.clear()
-                buckets[bu].template_signature = None
-                buckets[bu].template_group_id = None
-                changed = True
+            if (
+                node.op == "call_function"
+                and node.target is operator.getitem
+                and node.args
+                and isinstance(node.args[0], fx.Node)
+            ):
+                seq_src = node.args[0]
+                if (
+                    _is_compute_node(seq_src)
+                    and _is_sequence_producer(seq_src)
+                    and _sequence_element_specs(seq_src) is None
+                ):
+                    if _merge_buckets(buckets, node_to_bucket, seq_src, node):
+                        changed = True
 
 
 def _enforce_epilogue_boundaries(
@@ -779,6 +928,8 @@ def _enforce_convexity(
 
     for scc in sccs:
         bucket_ids = [item[1] for item in scc if item[0] == "B"]
+        if not bucket_ids:
+            continue
         target_b = min(bucket_ids)
         for kind, val in scc:
             if kind == "B" and val != target_b:
@@ -790,11 +941,77 @@ def _enforce_convexity(
                 buckets[target_b].template_group_id = None
 
 
+def _canonicalize_choice_arg(
+    arg: Any,
+    local_index: Mapping[fx.Node, int],
+    port_index: Mapping[fx.Node, int],
+) -> Any:
+    if isinstance(arg, fx.Node):
+        if arg in local_index:
+            return f"L{local_index[arg]}"
+        if arg in port_index:
+            return f"P{port_index[arg]}"
+        return f"X:{arg.op}:{arg.target}"
+    if isinstance(arg, (tuple, list)):
+        return tuple(_canonicalize_choice_arg(item, local_index, port_index) for item in arg)
+    if isinstance(arg, slice):
+        return ("slice", arg.start, arg.stop, arg.step)
+    if isinstance(arg, (int, float, bool, str, type(None), torch.dtype, torch.device)):
+        return arg
+    return repr(arg)
+
+
+def _canonicalize_module_sig(
+    mod: nn.Module,
+    _seen: set[int] | None = None,
+) -> tuple[Any, ...]:
+    seen = set() if _seen is None else _seen
+    mod_id = id(mod)
+    if mod_id in seen:
+        return (type(mod).__qualname__, "cycle")
+    seen.add(mod_id)
+    try:
+        attrs = tuple(
+            sorted(
+                (
+                    k,
+                    _canonicalize_choice_arg(v, {}, {}),
+                )
+                for k, v in mod.__dict__.items()
+                if not k.startswith("_")
+                and isinstance(v, (int, float, bool, str, tuple, list, type(None), torch.dtype, torch.device))
+            )
+        )
+        params = tuple(
+            sorted(
+                (name, tuple(int(d) for d in p.shape), str(p.dtype))
+                for name, p in mod.named_parameters(recurse=False)
+            )
+        )
+        buffers = tuple(
+            sorted(
+                (name, tuple(int(d) for d in b.shape), str(b.dtype))
+                for name, b in mod.named_buffers(recurse=False)
+            )
+        )
+        children = tuple(
+            sorted(
+                (child_name, _canonicalize_module_sig(child_mod, seen))
+                for child_name, child_mod in mod.named_children()
+            )
+        )
+        return (type(mod).__qualname__, attrs, params, buffers, children)
+    finally:
+        seen.discard(mod_id)
+
+
 def _structural_choice_group_id(
     nodes: tuple[fx.Node, ...],
     boundary_inputs: tuple[fx.Node, ...],
     boundary_outputs: tuple[fx.Node, ...],
     op_map: Mapping[fx.Node, str | None],
+    *,
+    modules: Mapping[str, nn.Module] | None = None,
 ) -> str:
     """Compute a deterministic structural choice_group_id for a non-template site."""
     local_index = {node: idx for idx, node in enumerate(nodes)}
@@ -815,8 +1032,25 @@ def _structural_choice_group_id(
                 srcs.append(f"P{port_index[src]}")
             else:
                 srcs.append("X")
+        args_sig = repr(_canonicalize_choice_arg(node.args, local_index, port_index))
+        kwargs_sig = repr(
+            tuple(
+                sorted(
+                    (k, _canonicalize_choice_arg(v, local_index, port_index))
+                    for k, v in node.kwargs.items()
+                )
+            )
+        )
+        mod_sig = ""
+        if node.op == "call_module" and modules is not None:
+            mod = modules.get(str(node.target))
+            if mod is not None:
+                mod_sig = repr(_canonicalize_module_sig(mod))
         out_tag = f"O{out_set[node]}" if node in out_set else "-"
-        parts.append(f"{idx}:{op}:{shape_str}:{dtype_str}:({','.join(srcs)}):{out_tag}")
+        parts.append(
+            f"{idx}:{op}:{shape_str}:{dtype_str}:({','.join(srcs)}):"
+            f"a={args_sig}:k={kwargs_sig}:m={mod_sig}:{out_tag}"
+        )
 
     payload = "|".join(parts)
     digest = hashlib.sha256(f"mkt_site_struct:{payload}".encode("utf-8")).hexdigest()
@@ -960,7 +1194,11 @@ def partition_choice_sites(
             )
         else:
             choice_group_id = _structural_choice_group_id(
-                ordered_nodes, boundary_inputs, boundary_outputs, op_map
+                ordered_nodes,
+                boundary_inputs,
+                boundary_outputs,
+                op_map,
+                modules=modules,
             )
 
         site_payload = "|".join(

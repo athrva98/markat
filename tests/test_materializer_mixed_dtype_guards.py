@@ -158,7 +158,7 @@ def test_real_fp16_constant_and_exit_cast_still_elide() -> None:
     removed = _eliminate_redundant_cast_pairs(graph)
     model = _finalize_model(graph)
 
-    assert removed == 1
+    assert removed == 2
     assert not any(n.name == "site_a_c1_out_exit_cast_fp16_to_fp32" for n in model.graph.node)
     sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
     x = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)

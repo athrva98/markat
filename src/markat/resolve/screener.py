@@ -8,16 +8,23 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
+from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 import onnx
 from onnx import AttributeProto, GraphProto, ModelProto, NodeProto, TensorProto, ValueInfoProto, helper, numpy_helper
 import torch
 
-from markat.benchmark.oracle import LatencyStats, RuntimeOracle, compare_latencies
+from markat.benchmark.oracle import LatencyStats, RuntimeOracle, _is_ep_execution_error, compare_latencies
 from markat.egraph.core import ENode
 from markat.egraph.lazy_weights import WeightRecipeEvaluator
+from markat.ponnx.external_data import (
+    DiskBackedWorkspace,
+    ExternalWeightStore,
+    model_has_external_tensors,
+)
 from markat.ponnx.schema import (
     CHOICE_SITE_OP,
     PONNX_DOMAIN,
@@ -52,6 +59,7 @@ class Stage1ScreeningResult:
     candidate_stats: dict[str, dict[int, LatencyStats]] = field(default_factory=dict)
     early_stopped: dict[str, dict[int, int]] = field(default_factory=dict)
     rounds_run: dict[str, int] = field(default_factory=dict)
+    dropped_candidates: dict[str, dict[int, str]] = field(default_factory=dict)
 
 
 def _to_torch_tensor(value: Any) -> torch.Tensor:
@@ -80,6 +88,12 @@ def _to_tensor_proto(name: str, value: Any) -> TensorProto:
         arr = value.detach().cpu().numpy()
         return numpy_helper.from_array(arr, name=name)
     if isinstance(value, np.ndarray):
+        if str(value.dtype) == "bfloat16":
+            arr_c = np.ascontiguousarray(value)
+            raw = arr_c.view(np.uint16).tobytes()
+            return onnx.helper.make_tensor(
+                name, TensorProto.BFLOAT16, list(arr_c.shape), raw, raw=True
+            )
         return numpy_helper.from_array(value, name=name)
     raise TypeError(f"Unsupported weight tensor type: {type(value).__name__}")
 
@@ -262,7 +276,7 @@ def _standard_opset_imports(ponnx_model: ModelProto) -> list[onnx.OperatorSetIdP
         if imp.domain in ("", "ai.onnx"):
             has_default_domain = True
     if not has_default_domain:
-        opsets.insert(0, helper.make_opsetid("", 17))
+        opsets.insert(0, helper.make_opsetid("", 19))
     return opsets
 
 
@@ -374,55 +388,50 @@ def _combine_group_candidate_graphs(
     return graph, needed_external
 
 
-def extract_choice_group_candidates(
-    ponnx_model: ModelProto,
-    base_weights: Mapping[str, Any] | None = None,
-) -> dict[str, list[ModelProto]]:
-    """Extract standalone standard ONNX ``ModelProto`` subgraphs per choice group.
-
-    For each unique ``choice_group_id`` in *ponnx_model*, extracts its
-    ``0..K-1`` candidate subgraphs using recorded boundary shapes/dtypes and
-    materializing only the ``WeightRecipeTable`` entries referenced by each
-    candidate.
-    """
-    grouped_sites: dict[str, list[tuple[NodeProto, list[GraphProto]]]] = {}
-    for node in ponnx_model.graph.node:
-        if node.op_type == CHOICE_SITE_OP and node.domain == PONNX_DOMAIN:
-            group_id, cands = _parse_choice_site_node(node)
-            grouped_sites.setdefault(group_id, []).append((node, cands))
-
-    if not grouped_sites:
-        return {}
-
-    recipe_table = read_weight_recipes(ponnx_model)
-    torch_store, proto_store = _build_base_weight_store(ponnx_model, base_weights)
-    evaluator = WeightRecipeEvaluator(torch_store)
-    materialized_cache: dict[str, TensorProto] = {}
-    boundary_infos = _collect_boundary_value_infos(ponnx_model)
-    opsets = _standard_opset_imports(ponnx_model)
-
-    extracted: dict[str, list[ModelProto]] = {}
-    for group_id, sites_with_cands in grouped_sites.items():
-        num_cands = len(sites_with_cands[0][1])
-        for site_node, cands in sites_with_cands[1:]:
-            if len(cands) != num_cands:
-                raise ValueError(
-                    f"Choice group {group_id!r} has mismatched candidate counts: "
-                    f"{num_cands} vs {len(cands)} at site {site_node.name!r}"
-                )
-
-        group_models: list[ModelProto] = []
-        for cand_idx in range(num_cands):
-            site_pairs = [(site_node, cands[cand_idx]) for site_node, cands in sites_with_cands]
-            ext_sets = [set(_collect_external_weight_names(cand)) for _, cand in site_pairs]
-            cand_graph, needed_weights = _combine_group_candidate_graphs(
-                group_id, cand_idx, site_pairs, boundary_infos, ext_sets
+def _extract_single_group_candidates(
+    group_id: str,
+    sites_with_cands: Sequence[tuple[NodeProto, list[GraphProto]]],
+    boundary_infos: Mapping[str, ValueInfoProto],
+    opsets: list[onnx.OperatorSetIdProto],
+    ir_ver: int,
+    recipe_table: WeightRecipeTable | None,
+    *,
+    external_store: ExternalWeightStore | None = None,
+    torch_store: dict[str, torch.Tensor] | None = None,
+    proto_store: dict[str, TensorProto] | None = None,
+    evaluator: WeightRecipeEvaluator | None = None,
+    materialized_cache: dict[str, TensorProto] | None = None,
+) -> list[ModelProto]:
+    num_cands = len(sites_with_cands[0][1])
+    for site_node, cands in sites_with_cands[1:]:
+        if len(cands) != num_cands:
+            raise ValueError(
+                f"Choice group {group_id!r} has mismatched candidate counts: "
+                f"{num_cands} vs {len(cands)} at site {site_node.name!r}"
             )
 
-            existing_init_names = {init.name for init in cand_graph.initializer}
-            for w_name in needed_weights:
-                if w_name in existing_init_names:
-                    continue
+    group_models: list[ModelProto] = []
+    for cand_idx in range(num_cands):
+        site_pairs = [(site_node, cands[cand_idx]) for site_node, cands in sites_with_cands]
+        ext_sets = [set(_collect_external_weight_names(cand)) for _, cand in site_pairs]
+        cand_graph, needed_weights = _combine_group_candidate_graphs(
+            group_id, cand_idx, site_pairs, boundary_infos, ext_sets
+        )
+
+        existing_init_names = {init.name for init in cand_graph.initializer}
+        for w_name in needed_weights:
+            if w_name in existing_init_names:
+                continue
+            if external_store is not None:
+                if recipe_table is not None and w_name in recipe_table.recipes:
+                    w_proto = external_store.evaluate_recipe_to_proto(w_name, recipe_table)
+                else:
+                    w_proto = external_store.get_proto(w_name)
+            else:
+                assert torch_store is not None
+                assert proto_store is not None
+                assert evaluator is not None
+                assert materialized_cache is not None
                 w_proto = _materialize_weight(
                     w_name,
                     recipe_table,
@@ -432,15 +441,87 @@ def extract_choice_group_candidates(
                     materialized_cache,
                     set(),
                 )
-                cand_graph.initializer.append(w_proto)
-                existing_init_names.add(w_name)
+            cand_graph.initializer.append(w_proto)
+            existing_init_names.add(w_name)
 
-            ir_ver = ponnx_model.ir_version if 0 < ponnx_model.ir_version <= 10 else 10
-            group_models.append(
-                helper.make_model(cand_graph, opset_imports=opsets, ir_version=ir_ver)
+        group_models.append(
+            helper.make_model(cand_graph, opset_imports=opsets, ir_version=ir_ver)
+        )
+    return group_models
+
+
+def _group_choice_sites(
+    ponnx_model: ModelProto,
+) -> dict[str, list[tuple[NodeProto, list[GraphProto]]]]:
+    grouped_sites: dict[str, list[tuple[NodeProto, list[GraphProto]]]] = {}
+    for node in ponnx_model.graph.node:
+        if node.op_type == CHOICE_SITE_OP and node.domain == PONNX_DOMAIN:
+            group_id, cands = _parse_choice_site_node(node)
+            grouped_sites.setdefault(group_id, []).append((node, cands))
+    return grouped_sites
+
+
+def extract_choice_group_candidates(
+    ponnx_model: ModelProto,
+    base_weights: Mapping[str, Any] | None = None,
+    *,
+    base_dir: Path | str | None = None,
+    external_weight_store: ExternalWeightStore | None = None,
+) -> dict[str, list[ModelProto]]:
+    """Extract standalone standard ONNX ``ModelProto`` subgraphs per choice group.
+
+    For each unique ``choice_group_id`` in *ponnx_model*, extracts its
+    ``0..K-1`` candidate subgraphs using recorded boundary shapes/dtypes and
+    materializing only the ``WeightRecipeTable`` entries referenced by each
+    candidate.
+    """
+    grouped_sites = _group_choice_sites(ponnx_model)
+    if not grouped_sites:
+        return {}
+
+    recipe_table = read_weight_recipes(ponnx_model)
+    boundary_infos = _collect_boundary_value_infos(ponnx_model)
+    opsets = _standard_opset_imports(ponnx_model)
+    ir_ver = ponnx_model.ir_version if 0 < ponnx_model.ir_version <= 10 else 10
+
+    use_external = external_weight_store is not None or model_has_external_tensors(ponnx_model)
+    external_store: ExternalWeightStore | None = None
+    torch_store: dict[str, torch.Tensor] | None = None
+    proto_store: dict[str, TensorProto] | None = None
+    evaluator: WeightRecipeEvaluator | None = None
+    materialized_cache: dict[str, TensorProto] | None = None
+
+    if use_external:
+        resolved_dir = Path(base_dir) if base_dir is not None else None
+        external_store = (
+            external_weight_store
+            if external_weight_store is not None
+            else ExternalWeightStore(
+                ponnx_model.graph,
+                base_dir=resolved_dir,
+                base_weights=base_weights,
             )
+        )
+    else:
+        torch_store, proto_store = _build_base_weight_store(ponnx_model, base_weights)
+        evaluator = WeightRecipeEvaluator(torch_store)
+        materialized_cache = {}
 
-        extracted[group_id] = group_models
+    extracted: dict[str, list[ModelProto]] = {}
+    for group_id, sites_with_cands in grouped_sites.items():
+        extracted[group_id] = _extract_single_group_candidates(
+            group_id,
+            sites_with_cands,
+            boundary_infos,
+            opsets,
+            ir_ver,
+            recipe_table,
+            external_store=external_store,
+            torch_store=torch_store,
+            proto_store=proto_store,
+            evaluator=evaluator,
+            materialized_cache=materialized_cache,
+        )
 
     return extracted
 
@@ -460,12 +541,20 @@ def _synthesize_from_value_info(
                 int(dim.dim_value) if dim.HasField("dim_value") and dim.dim_value > 0 else 1
                 for dim in tt.shape.dim
             ]
+    if elem_type == TensorProto.BFLOAT16:
+        try:
+            import ml_dtypes
+        except ImportError as exc:
+            raise ValueError(
+                f"Cannot synthesize bfloat16 input {vi.name!r}: ml_dtypes is required"
+            ) from exc
+        return rng.standard_normal(size=shape).astype(ml_dtypes.bfloat16)
     np_dtype = _ONNX_DTYPE_TO_NP.get(elem_type, np.dtype(np.float32))
     if np.issubdtype(np_dtype, np.floating):
         return rng.standard_normal(size=shape).astype(np_dtype)
     if np_dtype == np.dtype(np.bool_):
         return (rng.integers(0, 2, size=shape) == 1)
-    return rng.integers(0, 4, size=shape, dtype=np_dtype)
+    return rng.integers(1, 4, size=shape, dtype=np_dtype)
 
 
 def _materialize_spec_or_array(
@@ -481,11 +570,11 @@ def _materialize_spec_or_array(
         raw_shape, raw_dtype = value
         shape = [int(d) if int(d) > 0 else 1 for d in raw_shape]
         np_dtype = np.dtype(raw_dtype)
-        if np.issubdtype(np_dtype, np.floating):
+        if str(np_dtype) == "bfloat16" or np.issubdtype(np_dtype, np.floating):
             return rng.standard_normal(size=shape).astype(np_dtype)
         if np_dtype == np.dtype(np.bool_):
             return (rng.integers(0, 2, size=shape) == 1)
-        return rng.integers(0, 4, size=shape, dtype=np_dtype)
+        return rng.integers(1, 4, size=shape, dtype=np_dtype)
     return value
 
 
@@ -544,7 +633,12 @@ def screen_choice_groups(
     alpha: float = 0.05,
     seed: int = 0,
     candidates_by_group: Mapping[str, Sequence[ModelProto]] | None = None,
+    candidate_indices_by_group: Mapping[str, Sequence[int]] | None = None,
     warm_start_priors: Any | None = None,
+    base_dir: Path | str | None = None,
+    external_weight_store: ExternalWeightStore | None = None,
+    disk_workspace: DiskBackedWorkspace | None = None,
+    allow_unscreened_groups: bool = False,
 ) -> Stage1ScreeningResult:
     """Screen each choice group in *ponnx_model* via Successive Halving.
 
@@ -554,118 +648,263 @@ def screen_choice_groups(
     :func:`~markat.benchmark.oracle.compare_latencies`) is early-stopped.
     Surviving candidates advance to the next halving round up to ``max_iters``.
     """
-    if initial_iters < 1:
-        raise ValueError(f"initial_iters must be >= 1, got {initial_iters}")
-    if max_iters < initial_iters:
+    if isinstance(initial_iters, bool) or not isinstance(initial_iters, int) or initial_iters < 1:
+        raise ValueError(f"initial_iters must be an integer >= 1, got {initial_iters!r}")
+    if isinstance(max_iters, bool) or not isinstance(max_iters, int) or max_iters < initial_iters:
         raise ValueError(
-            f"max_iters ({max_iters}) must be >= initial_iters ({initial_iters})"
+            f"max_iters ({max_iters!r}) must be an integer >= initial_iters ({initial_iters!r})"
         )
-    if halving_factor < 2:
-        raise ValueError(f"halving_factor must be >= 2, got {halving_factor}")
-    if warmup_iters < 0:
-        raise ValueError(f"warmup_iters must be >= 0, got {warmup_iters}")
+    if isinstance(halving_factor, bool) or not isinstance(halving_factor, int) or halving_factor < 2:
+        raise ValueError(f"halving_factor must be an integer >= 2, got {halving_factor!r}")
+    if isinstance(warmup_iters, bool) or not isinstance(warmup_iters, int) or warmup_iters < 0:
+        raise ValueError(f"warmup_iters must be an integer >= 0, got {warmup_iters!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
 
-    resolved_candidates = (
-        candidates_by_group
-        if candidates_by_group is not None
-        else extract_choice_group_candidates(ponnx_model, base_weights)
-    )
-    if not resolved_candidates:
-        return Stage1ScreeningResult(
-            winner_choices={},
-            rankings={},
-            relative_latency_shares={},
+    streaming_disk = disk_workspace is not None and candidates_by_group is None
+    if streaming_disk:
+        assert disk_workspace is not None
+        grouped_sites = _group_choice_sites(ponnx_model)
+        if not grouped_sites:
+            return Stage1ScreeningResult(
+                winner_choices={},
+                rankings={},
+                relative_latency_shares={},
+            )
+        recipe_table = read_weight_recipes(ponnx_model)
+        boundary_infos = _collect_boundary_value_infos(ponnx_model)
+        opsets = _standard_opset_imports(ponnx_model)
+        ir_ver = ponnx_model.ir_version if 0 < ponnx_model.ir_version <= 10 else 10
+        ext_store = (
+            external_weight_store
+            if external_weight_store is not None
+            else disk_workspace.create_weight_store(ponnx_model, base_weights=base_weights)
         )
+        group_ids = list(grouped_sites.keys())
+        resolved_candidates: Mapping[str, Sequence[ModelProto]] = {}
+    else:
+        resolved_candidates = (
+            candidates_by_group
+            if candidates_by_group is not None
+            else extract_choice_group_candidates(
+                ponnx_model,
+                base_weights,
+                base_dir=base_dir,
+                external_weight_store=external_weight_store,
+            )
+        )
+        if not resolved_candidates:
+            return Stage1ScreeningResult(
+                winner_choices={},
+                rankings={},
+                relative_latency_shares={},
+            )
+        group_ids = list(resolved_candidates.keys())
 
     winner_choices: dict[str, int] = {}
     rankings: dict[str, list[int]] = {}
     candidate_stats: dict[str, dict[int, LatencyStats]] = {}
     early_stopped: dict[str, dict[int, int]] = {}
     rounds_run: dict[str, int] = {}
+    dropped_candidates: dict[str, dict[int, str]] = {}
 
-    for group_id, cand_models in resolved_candidates.items():
-        num_cands = len(cand_models)
-        active = list(range(num_cands))
-        if warm_start_priors is not None:
-            prior_order = getattr(warm_start_priors, "rankings", {}).get(group_id)
-            if prior_order:
-                valid_prior = [idx for idx in prior_order if 0 <= idx < num_cands]
-                seen_prior = set(valid_prior)
-                active = valid_prior + [idx for idx in active if idx not in seen_prior]
-        stats_map: dict[int, LatencyStats] = {}
-        round_reached: dict[int, int] = {i: 0 for i in range(num_cands)}
-        stopped_at: dict[int, int] = {}
-        feeds = [
-            _resolve_candidate_feed(group_id, cand_model, input_specs_or_feeds, seed)
-            for cand_model in cand_models
-        ]
-
-        iters = initial_iters
-        num_rounds = 0
-        while active:
-            num_rounds += 1
-            for cand_idx in active:
-                stats_map[cand_idx] = oracle.benchmark(
-                    cand_models[cand_idx],
-                    feeds[cand_idx],
-                    warmup_iters=warmup_iters,
-                    timed_iters=iters,
+    for group_id in group_ids:
+        temp_paths: list[Path] = []
+        try:
+            if streaming_disk:
+                assert disk_workspace is not None
+                cand_models: Sequence[ModelProto] = _extract_single_group_candidates(
+                    group_id,
+                    grouped_sites[group_id],
+                    boundary_infos,
+                    opsets,
+                    ir_ver,
+                    recipe_table,
+                    external_store=ext_store,
                 )
-                round_reached[cand_idx] = num_rounds
-
-            ranked_active = sorted(
-                active,
-                key=lambda idx: (
-                    stats_map[idx].mean_ms,
-                    stats_map[idx].p50_ms,
-                    idx,
-                ),
-            )
-            if len(ranked_active) == 1:
-                break
-
-            leader = ranked_active[0]
-            leader_stats = stats_map[leader]
-            survivors: list[int] = [leader]
-            for cand_idx in ranked_active[1:]:
-                cand_stats = stats_map[cand_idx]
-                comp = compare_latencies(
-                    leader_stats, cand_stats, alpha=alpha, seed=seed
-                )
-                if cand_stats.ci_low_ms > leader_stats.ci_high_ms and comp.diff_ms > 0.0:
-                    stopped_at[cand_idx] = iters
-                else:
-                    survivors.append(cand_idx)
-
-            if len(survivors) <= 1 or iters >= max_iters:
-                break
-
-            if len(survivors) > 2:
-                keep_count = max(2, math.ceil(len(survivors) / halving_factor))
-                active = survivors[:keep_count]
+                oracle_targets: list[ModelProto | Path] = []
+                for cand_idx, cand_model in enumerate(cand_models):
+                    p = disk_workspace.write_model_skeleton(
+                        cand_model, label=f"s1_{group_id}_c{cand_idx}"
+                    )
+                    temp_paths.append(p)
+                    oracle_targets.append(p)
             else:
-                active = survivors
-            iters = min(max_iters, iters * halving_factor)
+                cand_models = resolved_candidates[group_id]
+                oracle_targets = list(cand_models)
 
-        full_ranking = sorted(
-            range(num_cands),
-            key=lambda idx: (
-                -round_reached[idx],
-                stats_map[idx].mean_ms,
-                stats_map[idx].p50_ms,
-                idx,
-            ),
-        )
-        rankings[group_id] = full_ranking
-        winner_choices[group_id] = full_ranking[0]
-        candidate_stats[group_id] = stats_map
-        early_stopped[group_id] = stopped_at
-        rounds_run[group_id] = num_rounds
+            num_cands = len(cand_models)
+            if candidate_indices_by_group is not None and group_id in candidate_indices_by_group:
+                raw_indices = candidate_indices_by_group[group_id]
+                active: list[int] = []
+                seen_idx: set[int] = set()
+                for raw_idx in raw_indices:
+                    idx = int(raw_idx)
+                    if idx < 0 or idx >= num_cands:
+                        raise ValueError(
+                            f"candidate_indices_by_group[{group_id!r}] index {idx} out of range [0, {num_cands})"
+                        )
+                    if idx not in seen_idx:
+                        seen_idx.add(idx)
+                        active.append(idx)
+                if not active:
+                    raise ValueError(
+                        f"candidate_indices_by_group[{group_id!r}] must contain at least one candidate index"
+                    )
+                evaluated_pool = list(active)
+            else:
+                active = list(range(num_cands))
+                evaluated_pool = list(active)
+            if warm_start_priors is not None:
+                prior_order = getattr(warm_start_priors, "rankings", {}).get(group_id)
+                if prior_order:
+                    allowed_set = set(active)
+                    valid_prior = [idx for idx in prior_order if idx in allowed_set]
+                    seen_prior = set(valid_prior)
+                    active = valid_prior + [idx for idx in active if idx not in seen_prior]
+            stats_map: dict[int, LatencyStats] = {}
+            round_reached: dict[int, int] = {i: 0 for i in evaluated_pool}
+            stopped_at: dict[int, int] = {}
+            feeds = {
+                cand_idx: _resolve_candidate_feed(
+                    group_id, cand_models[cand_idx], input_specs_or_feeds, seed
+                )
+                for cand_idx in evaluated_pool
+            }
 
-    winner_means = {
-        group_id: candidate_stats[group_id][winner_choices[group_id]].mean_ms
-        for group_id in resolved_candidates
-    }
+            iters = initial_iters
+            num_rounds = 0
+            group_unscreened = False
+            while active:
+                num_rounds += 1
+                prev_stats = dict(stats_map)
+                prev_reached = dict(round_reached)
+                prev_stopped = dict(stopped_at)
+                prev_dropped = dict(dropped_candidates.get(group_id, {}))
+                eval_order = list(active)
+                if len(eval_order) > 1:
+                    round_rng = np.random.default_rng(seed + num_rounds * 1009)
+                    round_rng.shuffle(eval_order)
+                failed_in_round: list[int] = []
+                for cand_idx in eval_order:
+                    try:
+                        stats_map[cand_idx] = oracle.benchmark(
+                            oracle_targets[cand_idx],
+                            feeds[cand_idx],
+                            warmup_iters=warmup_iters,
+                            timed_iters=iters,
+                        )
+                    except Exception as exc:
+                        if cand_idx == 0 and allow_unscreened_groups and _is_ep_execution_error(exc):
+                            reason = f"{type(exc).__name__}: {exc}"
+                            dropped_candidates[group_id] = {**prev_dropped, 0: reason}
+                            warnings.warn(
+                                f"Stage-1 baseline candidate 0 failed for group {group_id!r} "
+                                f"on round {num_rounds} ({reason})",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                            if num_rounds == 1:
+                                group_unscreened = True
+                                stopped_at.clear()
+                                break
+                            # Round >= 2: roll back aborted partial round so completed prior round stands intact.
+                            stats_map = prev_stats
+                            round_reached = prev_reached
+                            stopped_at = prev_stopped
+                            num_rounds -= 1
+                            break
+                        if cand_idx == 0 or not _is_ep_execution_error(exc):
+                            raise
+                        reason = f"{type(exc).__name__}: {exc}"
+                        dropped_candidates.setdefault(group_id, {})[cand_idx] = reason
+                        warnings.warn(
+                            f"Stage-1 dropping candidate {cand_idx} for group {group_id!r} "
+                            f"({reason})",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        failed_in_round.append(cand_idx)
+                        stopped_at[cand_idx] = 0
+                        continue
+                    round_reached[cand_idx] = num_rounds
+
+                if group_unscreened or (cand_idx == 0 and 0 in dropped_candidates.get(group_id, {})):
+                    break
+
+                if failed_in_round:
+                    failed_set = set(failed_in_round)
+                    active = [idx for idx in active if idx not in failed_set]
+                    evaluated_pool = [idx for idx in evaluated_pool if idx not in failed_set]
+                    for fidx in failed_in_round:
+                        round_reached.pop(fidx, None)
+                    if not active:
+                        break
+
+                ranked_active = sorted(
+                    active,
+                    key=lambda idx: (
+                        stats_map[idx].mean_ms,
+                        stats_map[idx].p50_ms,
+                        idx,
+                    ),
+                )
+                if len(ranked_active) == 1:
+                    break
+
+                leader = ranked_active[0]
+                leader_stats = stats_map[leader]
+                survivors: list[int] = [leader]
+                for cand_idx in ranked_active[1:]:
+                    cand_stats = stats_map[cand_idx]
+                    comp = compare_latencies(
+                        leader_stats, cand_stats, alpha=alpha, seed=seed
+                    )
+                    if cand_stats.ci_low_ms > leader_stats.ci_high_ms and comp.diff_ms > 0.0:
+                        stopped_at[cand_idx] = iters
+                    else:
+                        survivors.append(cand_idx)
+
+                if len(survivors) <= 1 or iters >= max_iters:
+                    break
+
+                if len(survivors) > 2:
+                    keep_count = max(2, math.ceil(len(survivors) / halving_factor))
+                    active = survivors[:keep_count]
+                else:
+                    active = survivors
+                iters = min(max_iters, iters * halving_factor)
+
+            if group_unscreened:
+                rankings[group_id] = list(evaluated_pool)
+                winner_choices[group_id] = 0
+                candidate_stats[group_id] = {}
+                early_stopped[group_id] = stopped_at
+                rounds_run[group_id] = 0
+            else:
+                full_ranking = sorted(
+                    evaluated_pool,
+                    key=lambda idx: (
+                        -round_reached[idx],
+                        stats_map[idx].mean_ms,
+                        stats_map[idx].p50_ms,
+                        idx,
+                    ),
+                )
+                rankings[group_id] = full_ranking
+                winner_choices[group_id] = full_ranking[0]
+                candidate_stats[group_id] = stats_map
+                early_stopped[group_id] = stopped_at
+                rounds_run[group_id] = num_rounds
+        finally:
+            if disk_workspace is not None:
+                for p in temp_paths:
+                    disk_workspace.remove_file(p)
+
+    winner_means: dict[str, float] = {}
+    for group_id in group_ids:
+        win_stats = candidate_stats[group_id].get(winner_choices[group_id])
+        winner_means[group_id] = win_stats.mean_ms if win_stats is not None else 0.0
     total_mean = sum(winner_means.values())
     if total_mean > 0.0:
         relative_latency_shares = {
@@ -673,9 +912,9 @@ def screen_choice_groups(
             for group_id, mean_ms in winner_means.items()
         }
     else:
-        equal_share = 1.0 / len(resolved_candidates)
+        equal_share = 1.0 / len(group_ids)
         relative_latency_shares = {
-            group_id: equal_share for group_id in resolved_candidates
+            group_id: equal_share for group_id in group_ids
         }
 
     return Stage1ScreeningResult(
@@ -685,4 +924,5 @@ def screen_choice_groups(
         candidate_stats=candidate_stats,
         early_stopped=early_stopped,
         rounds_run=rounds_run,
+        dropped_candidates=dropped_candidates,
     )

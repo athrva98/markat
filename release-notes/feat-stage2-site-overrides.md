@@ -1,0 +1,3 @@
+- Added `Stage2ResolutionResult.winning_site_overrides: dict[str, int]` and propagated per-site overrides through `PonnXLockfile` and both in-memory and disk-backed Stage-2 materialization/evaluation paths.
+- Added per-site binary-split drill-down (`_find_parity_safe_fast_seed_with_site_overrides`) so repeated-block `choice_group_id`s keep safe sites on fast candidates and revert only parity-violating sites via `site_overrides`, strictly respecting `max_parity_bisect_probes` and the `p50_ms` monotonicity floor.
+- Fixed `extra_seeds` exclusion so seeds matching unevaluated uniform candidates (such as single-group repeated-block models where `len(group_ids) < 2`) are always evaluated, parity-checked, and monotonicity-guarded even when `c_init` falls back to baseline.

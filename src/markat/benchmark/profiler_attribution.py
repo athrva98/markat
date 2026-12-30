@@ -454,10 +454,11 @@ def rank_groups_with_optional_profile(
 
     predicted_deltas: dict[str, float] = {}
     for group_id, stat in group_stats.items():
+        if group_id in site_timings:
+            predicted_deltas[group_id] = site_timings[group_id] - _extract_stage1_latency(stat)
+            continue
         vec = _extract_cost_vec(stat)
         if vec is not None:
             predicted_deltas[group_id] = float(active_surrogate.predict_delta(vec))
-        elif group_id in site_timings:
-            predicted_deltas[group_id] = site_timings[group_id] - _extract_stage1_latency(stat)
 
     return active_surrogate.prioritize_groups(group_stats, predicted_deltas)

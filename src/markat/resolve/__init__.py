@@ -14,6 +14,10 @@ from markat.resolve.cache import (
     extract_input_shapes,
     extract_op_signature,
 )
+from markat.resolve.legality import (
+    extract_backend_preferred_seeds,
+    filter_candidates_for_backend,
+)
 from markat.resolve.pipeline import (
     ResolvePipelineResult,
     replay_lock,
@@ -36,9 +40,19 @@ from markat.resolve.stage2 import (
     Stage2ResolutionResult,
     resolve_whole_graph,
 )
+from markat.resolve.trt import (
+    DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
+    build_trt_provider_options,
+    extract_trt_boundary_seeds,
+    is_trt_backend,
+    prune_trt_candidates,
+    resolve_trt_cache_dir,
+    score_trt_candidate,
+)
 
 __all__ = [
     "CachedRuntimeOracle",
+    "DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP",
     "HardwareFingerprint",
     "RegimeArtifact",
     "RegimeManifest",
@@ -49,15 +63,23 @@ __all__ = [
     "TimingCache",
     "TimingCacheKey",
     "WarmStartPriors",
+    "build_trt_provider_options",
     "canonical_ep_name",
     "canonical_model_hash",
+    "extract_backend_preferred_seeds",
     "extract_choice_group_candidates",
     "extract_input_shapes",
     "extract_op_signature",
+    "extract_trt_boundary_seeds",
+    "filter_candidates_for_backend",
+    "is_trt_backend",
+    "prune_trt_candidates",
     "replay_lock",
     "resolve_ponnx",
     "resolve_regimes",
+    "resolve_trt_cache_dir",
     "resolve_whole_graph",
+    "score_trt_candidate",
     "screen_choice_groups",
     "select_regime_for_shape",
     "synthesize_ponnx_input_feed",

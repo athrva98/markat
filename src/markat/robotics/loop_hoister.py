@@ -71,6 +71,24 @@ def _rollout_time_grid(
     return (0.0, 1.0 if num_steps > 0 else 0.0, magnitude)
 
 
+@dataclass(frozen=True)
+class BundleBudgetSplitDiagnostics:
+    """MKT-1372 upfront budget-split pricing and rung-0 pre-guardrail sums."""
+
+    error_graph_count: int
+    configured_floor_db: float
+    budget_split_delta_db: float
+    scene_effective_floor_db: float | None
+    step_effective_floor_db: float | None
+    scene_estimated_error_sum: float = 0.0
+    step_estimated_error_sum: float = 0.0
+    total_estimated_error_sum: float = 0.0
+    scene_fidelity_sqnr_db: float | None = None
+    step_fidelity_sqnr_db: float | None = None
+    energy_additive_sqnr_db: float | None = None
+    pre_guardrail_rollout_sqnr_db: float | None = None
+
+
 @dataclass
 class LoopHoistReport:
     """Telemetry for splitting a K-step Diffusion / Flow-Matching policy into Scene + Step graphs."""
@@ -116,6 +134,10 @@ class LoopHoistReport:
     #: numerics verification off, or a non-Euler varying signature), in
     #: which case planning is exactly the historical single-pass path.
     bundle_rollout_guardrail_events: tuple[RewriteEvent, ...] = ()
+    #: MKT-1372: upfront energy-additive budget-split pricing and rung-0
+    #: pre-guardrail error/SQNR sums recorded before any guardrail escalation.
+    #: ``None`` when quantization is disabled.
+    bundle_budget_split: BundleBudgetSplitDiagnostics | None = None
 
     @property
     def rollout_flop_reduction_ratio(self) -> float:
@@ -156,6 +178,36 @@ class LoopHoistReport:
                 f"Hoist Deepcopies:            {self.deepcopy_count} "
                 f"({self.deepcopy_elements} tensor elements), "
                 f"fidelity rollout forwards={self.fidelity_rollout_forwards}"
+            )
+        if self.bundle_budget_split is not None:
+            diag = self.bundle_budget_split
+            scene_floor = (
+                f"{diag.scene_effective_floor_db:.2f}"
+                if diag.scene_effective_floor_db is not None
+                else "none"
+            )
+            step_floor = (
+                f"{diag.step_effective_floor_db:.2f}"
+                if diag.step_effective_floor_db is not None
+                else "none"
+            )
+            lines.append(
+                f"Budget Split (MKT-1372):     G={diag.error_graph_count}, "
+                f"delta=+{diag.budget_split_delta_db:.2f} dB, "
+                f"floor={diag.configured_floor_db:.2f} dB "
+                f"(scene={scene_floor} dB, step={step_floor} dB)"
+            )
+            extra: list[str] = []
+            if diag.energy_additive_sqnr_db is not None:
+                extra.append(f"energy-add={diag.energy_additive_sqnr_db:.2f} dB")
+            if diag.pre_guardrail_rollout_sqnr_db is not None:
+                extra.append(f"rollout={diag.pre_guardrail_rollout_sqnr_db:.2f} dB")
+            suffix = f" ({', '.join(extra)})" if extra else ""
+            lines.append(
+                f"Pre-Guardrail Sums:          "
+                f"scene_err={diag.scene_estimated_error_sum:.6g}, "
+                f"step_err={diag.step_estimated_error_sum:.6g}, "
+                f"total_err={diag.total_estimated_error_sum:.6g}{suffix}"
             )
         if self.bundle_rollout_guardrail_events:
             lines.append(
@@ -635,14 +687,18 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
     {
         "__abs__",
         "__add__",
+        "__and__",
         "__floordiv__",
         "__getitem__",
+        "__invert__",
         "__mod__",
         "__mul__",
         "__neg__",
+        "__or__",
         "__pow__",
         "__sub__",
         "__truediv__",
+        "__xor__",
         "abs",
         "acos",
         "add",
@@ -659,6 +715,10 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "atan",
         "atan2",
         "bfloat16",
+        "bitwise_and",
+        "bitwise_not",
+        "bitwise_or",
+        "bitwise_xor",
         "bmm",
         "bool",
         "broadcast_to",
@@ -675,8 +735,11 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "concat",
         "concatenate",
         "contiguous",
+        "convert_element_type",
         "cos",
         "cosh",
+        "cumprod",
+        "cumsum",
         "detach",
         "diagonal",
         "div",
@@ -714,6 +777,7 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "isnan",
         "le",
         "leaky_relu",
+        "lift_fresh_copy",
         "linspace",
         "linear",
         "log",
@@ -744,6 +808,9 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "narrow",
         "ne",
         "neg",
+        "new_full",
+        "new_ones",
+        "new_zeros",
         "ones",
         "ones_like",
         "permute",
@@ -788,8 +855,11 @@ _PURE_EXPRESSION_NODE_NAMES = frozenset(
         "tile",
         "to",
         "transpose",
+        "tril",
+        "triu",
         "truediv",
         "type",
+        "type_as",
         "unbind",
         "unflatten",
         "unfold",
@@ -950,12 +1020,12 @@ _PURE_STEP_MODULE_TYPES = tuple(
 def _node_target_name(target: Any) -> str:
     """Short operator name for an FX target across frontend spellings.
 
-    ATen overloads are checked via ``str`` first: an overload's
+    ATen and prims overloads are checked via ``str`` first: an overload's
     ``__name__`` is its overload suffix (``Tensor``/``default``), not the
-    operator name (``add``/``add_``).
+    operator name (``add``/``add_``/``convert_element_type``).
     """
     text = str(target)
-    if text.startswith("aten."):
+    if text.startswith(("aten.", "prims.")):
         parts = text.split(".")
         return parts[1] if len(parts) > 1 else text
     raw = getattr(target, "__name__", None) or text
@@ -1097,7 +1167,10 @@ def _expression_target_key(target: Any) -> tuple[str, str, str, str]:
 
 
 def _expression_structural_key(
-    scene_gm: fx.GraphModule, root: fx.Node
+    scene_gm: fx.GraphModule,
+    root: fx.Node,
+    *,
+    key_buffers_by_value: bool = False,
 ) -> tuple[Any, ...] | None:
     """Recursive structural key of a producer tree, or ``None`` if ineligible.
 
@@ -1106,13 +1179,14 @@ def _expression_structural_key(
     value -- floats with sign bit so ``-0.0``/``+0.0`` stay apart), and every
     leaf matches by identity: placeholders by node object (the same scene
     placeholder node, never merely the same shape), ``get_attr`` reads by
-    target *name* (distinct equal-valued buffers under different names are
-    not structurally identical -- MKT-1322 byte dedupe owns those). Any
-    ``call_module`` node, any op outside ``_PURE_EXPRESSION_NODE_NAMES``, any
-    mutating/``out=`` node, a module-valued ``get_attr``, an unmaterializable
-    tensor argument, or an over-large tree disqualifies the whole tree.
-    Keys are computed in graph (topological) order over the collected tree,
-    so shared subtrees are keyed once and no recursion depth is consumed.
+    target *name* (or by ``_constant_tensor_key`` when
+    ``key_buffers_by_value=True`` for unmutated static buffers across
+    per-layer submodules). Any ``call_module`` node, any op outside
+    ``_PURE_EXPRESSION_NODE_NAMES``, any mutating/``out=`` node, a
+    module-valued ``get_attr``, an unmaterializable tensor argument, or an
+    over-large tree disqualifies the whole tree. Keys are computed in graph
+    (topological) order over the collected tree, so shared subtrees are keyed
+    once and no recursion depth is consumed.
     """
     tree = _producer_tree_nodes(root)
     if len(tree) > 256:
@@ -1180,6 +1254,15 @@ def _expression_structural_key(
                     return None
                 if isinstance(resolved, nn.Module) or callable(resolved):
                     return None
+                if (
+                    key_buffers_by_value
+                    and isinstance(resolved, torch.Tensor)
+                    and not isinstance(resolved, nn.Parameter)
+                ):
+                    tensor_key = _constant_tensor_key(resolved)
+                    if tensor_key is not None:
+                        keys[node] = ("get_attr_value", tensor_key)
+                        continue
                 keys[node] = ("get_attr", str(node.target))
             elif node.op in ("call_function", "call_method"):
                 name = _node_target_name(node.target)
@@ -1526,24 +1609,26 @@ def _dedupe_identical_expression_cuts(
     MKT-1322 declined because its producer reads a scene input -- the
     per-layer ``sin``/``cos(position_ids * freqs)`` tables and masks of the
     MKT-1334 census -- still dedupes here when a second cut's producer is
-    the *same deterministic expression on the same leaf nodes*
-    (``_expression_structural_key``): placeholders by node identity,
-    ``get_attr`` by target name, pure whitelisted ops only (any impure,
-    mutating, or ``call_module`` node in the tree disqualifies it). Identical
-    expression on identical inputs is the same tensor at every runtime
-    encoding, which is exactly the soundness MKT-1322's byte criterion could
-    not grant input-dependent producers. Two further guards mirror the
-    constant pass: neither copy may be mutated in the step graph
-    (``_mutated_cache_indices`` expanded through scene views), and no node
-    of the producer tree may be mutated inside the scene graph
-    (``_scene_tainted_nodes``). As defense in depth the materialized example
-    tensors must also agree byte for byte (``_constant_tensor_key``), so a
-    whitelist mistake that already diverges on the example cannot merge.
-    Distinct equal-valued buffers under different names never merge here
-    (``get_attr`` keys by name); input-independent duplicates remain
-    MKT-1322's byte criterion, applied first. Returns the kept cache
-    indices (relative to ``cache_tensors``) and the recorded rewrite, or
-    all indices and ``None`` for a no-op.
+    either the exact same ``fx.Node`` object (already CSE-merged in the
+    scene graph, emitting redundant ONNX ``_alias_*`` outputs) or the
+    *same deterministic expression on the same leaf nodes*
+    (``_expression_structural_key(..., key_buffers_by_value=True)``):
+    placeholders by node identity, ``get_attr`` buffers by tensor value
+    when unmutated in the scene graph, pure whitelisted ops only (any
+    impure, mutating, or ``call_module`` node in the tree disqualifies
+    structural matching). Identical expression on identical inputs is the
+    same tensor at every runtime encoding, which is exactly the soundness
+    MKT-1322's byte criterion could not grant input-dependent producers.
+    Two further guards mirror the constant pass: neither copy may be
+    mutated in the step graph (``_mutated_cache_indices`` expanded through
+    scene views), and no node of a structurally matched producer tree may
+    be mutated inside the scene graph (``_scene_tainted_nodes``). As
+    defense in depth the materialized example tensors must also agree byte
+    for byte (``_constant_tensor_key``), so a whitelist mistake that
+    already diverges on the example cannot merge. Input-independent
+    duplicates remain MKT-1322's byte criterion, applied first. Returns
+    the kept cache indices (relative to ``cache_tensors``) and the
+    recorded rewrite, or all indices and ``None`` for a no-op.
     """
     before = len(cache_tensors)
     all_indices = tuple(range(before))
@@ -1566,35 +1651,66 @@ def _dedupe_identical_expression_cuts(
     mutated = _mutated_cache_indices(step_gm, varying_count, before)
     mutated = _expand_mutation_through_scene_views(scene_gm, scene_outputs, mutated)
     scene_tainted = _scene_tainted_nodes(scene_gm)
+    scene_modules = dict(scene_gm.named_modules())
     survivors: dict[tuple[Any, ...], int] = {}
+    same_node_survivors: dict[int, int] = {}
     kept: list[int] = []
     removed_survivor: dict[int, int] = {}
     saved_bytes = 0
     for idx, (producer, tensor) in enumerate(zip(scene_outputs, cache_tensors)):
-        survivor_key: tuple[Any, ...] | None = None
         if (
-            idx not in mutated
-            and isinstance(producer, fx.Node)
-            and isinstance(tensor, torch.Tensor)
-            and not tensor.is_sparse
-            and not tensor.is_quantized
-            and not tensor.is_meta
+            idx in mutated
+            or not isinstance(producer, fx.Node)
+            or not isinstance(tensor, torch.Tensor)
+            or tensor.is_sparse
+            or tensor.is_quantized
+            or tensor.is_meta
         ):
-            structural_key = _expression_structural_key(scene_gm, producer)
-            tensor_key = _constant_tensor_key(tensor)
-            if (
-                structural_key is not None
-                and tensor_key is not None
-                and not (_producer_tree_nodes(producer) & scene_tainted)
-            ):
-                survivor_key = (structural_key, tensor_key)
-        if survivor_key is None:
             kept.append(idx)
-        elif survivor_key in survivors:
-            removed_survivor[idx] = survivors[survivor_key]
+            continue
+        tensor_key = _constant_tensor_key(tensor)
+        if tensor_key is None:
+            kept.append(idx)
+            continue
+        node_id = id(producer)
+        producer_tree = _producer_tree_nodes(producer)
+        has_impure = any(
+            (
+                node.op in ("call_function", "call_method")
+                and _node_target_name(node.target) in _IMPURE_CONSTANT_NODE_NAMES
+            )
+            or (
+                node.op == "call_module"
+                and not isinstance(
+                    scene_modules.get(str(node.target)), _PURE_STEP_MODULE_TYPES
+                )
+            )
+            for node in producer_tree
+        )
+        if not has_impure and node_id in same_node_survivors:
+            removed_survivor[idx] = same_node_survivors[node_id]
+            saved_bytes += tensor.numel() * tensor.element_size()
+            continue
+        survivor_key: tuple[Any, ...] | None = None
+        structural_key = (
+            None
+            if has_impure
+            else _expression_structural_key(
+                scene_gm, producer, key_buffers_by_value=True
+            )
+        )
+        if structural_key is not None and not (producer_tree & scene_tainted):
+            survivor_key = (structural_key, tensor_key)
+        if survivor_key is not None and survivor_key in survivors:
+            survivor = survivors[survivor_key]
+            removed_survivor[idx] = survivor
+            same_node_survivors[node_id] = survivor
             saved_bytes += tensor.numel() * tensor.element_size()
         else:
-            survivors[survivor_key] = idx
+            if survivor_key is not None:
+                survivors[survivor_key] = idx
+            if not has_impure:
+                same_node_survivors[node_id] = idx
             kept.append(idx)
     if not removed_survivor:
         return all_indices, None
@@ -1947,6 +2063,124 @@ _BUNDLE_ROLLOUT_GUARDRAIL_LADDER: tuple[tuple[float | None, float | None], ...] 
     (None, 10.0),
     (None, None),
 )
+
+
+def _energy_additive_floor_delta_db(graph_count: int) -> float:
+    """Per-subgraph SQNR floor uplift ``+10 * log10(G)`` dB (MKT-1372).
+
+    Splitting an energy-additive distortion budget evenly across ``G``
+    error-carrying graphs scales each graph's allowed noise energy by
+    ``1 / G``, raising its target SQNR floor by ``10 * log10(G)`` dB
+    (0.0 dB for ``G == 1``).
+    """
+    if isinstance(graph_count, bool) or graph_count <= 0:
+        raise ValueError(
+            f"graph_count must be a positive integer for energy-additive "
+            f"budget split, got {graph_count!r}"
+        )
+    if graph_count == 1:
+        return 0.0
+    return 10.0 * math.log10(graph_count)
+
+
+def _energy_additive_effective_floor_db(
+    floor_db: float | None, graph_count: int
+) -> float | None:
+    """Return ``floor_db + 10 * log10(G)`` for finite floors (MKT-1372).
+
+    Validates ``graph_count`` first, then preserves ``None`` and non-finite
+    floors (``inf``, ``-inf``, ``nan``) unchanged.
+    """
+    delta_db = _energy_additive_floor_delta_db(graph_count)
+    if floor_db is None or not math.isfinite(floor_db):
+        return floor_db
+    return floor_db + delta_db
+
+
+def _bundle_budget_split_config(
+    base: SimplificationConfig, graph_count: int
+) -> SimplificationConfig:
+    """Config copy with rung-0 energy-additive floor uplift (MKT-1372).
+
+    Validates ``graph_count`` via :func:`_energy_additive_floor_delta_db`.
+    Returns ``base`` itself when quantization is disabled, ``graph_count == 1``
+    (0 dB shift), or ``min_sqnr_db`` is non-finite. Otherwise delegates to
+    :func:`_bundle_rung_config` so the caller's config is never mutated.
+    """
+    delta_db = _energy_additive_floor_delta_db(graph_count)
+    if (
+        not base.quantization.enabled
+        or delta_db == 0.0
+        or not math.isfinite(base.quantization.min_sqnr_db)
+    ):
+        return base
+    return _bundle_rung_config(base, delta_db)
+
+
+def _energy_additive_combined_sqnr_db(
+    sqnr_values: Sequence[float | None],
+) -> float | None:
+    """Combine per-graph SQNR values (dB) assuming additive noise energy."""
+    present = [s for s in sqnr_values if s is not None]
+    if not present:
+        return None
+    if any(math.isnan(s) for s in present):
+        return float("nan")
+    if any(s == float("-inf") for s in present):
+        return float("-inf")
+    finite = [s for s in present if math.isfinite(s)]
+    if not finite:
+        return float("inf")
+    min_s = min(finite)
+    # Factor out the dominant noise term so exponents are <= 0 (no overflow/underflow).
+    scaled_sum = sum(10.0 ** ((min_s - s) / 10.0) for s in finite)
+    return min_s - 10.0 * math.log10(scaled_sum)
+
+
+def _build_pre_guardrail_diagnostics(
+    *,
+    error_graph_count: int,
+    configured_floor_db: float,
+    budget_split_delta_db: float,
+    scene_cfg: SimplificationConfig,
+    step_cfg: SimplificationConfig,
+    scene_rep: SimplificationReport,
+    step_rep: SimplificationReport,
+    pre_guardrail_rollout_fid: FidelityMetrics | None,
+) -> BundleBudgetSplitDiagnostics:
+    """Capture rung-0 budget-split pricing and pre-guardrail error/SQNR sums."""
+    scene_err = sum(d.estimated_error for d in scene_rep.quantization_map.values())
+    step_err = sum(d.estimated_error for d in step_rep.quantization_map.values())
+    scene_sqnr = scene_rep.fidelity.sqnr_db if scene_rep.fidelity is not None else None
+    step_sqnr = step_rep.fidelity.sqnr_db if step_rep.fidelity is not None else None
+    return BundleBudgetSplitDiagnostics(
+        error_graph_count=error_graph_count,
+        configured_floor_db=configured_floor_db,
+        budget_split_delta_db=budget_split_delta_db,
+        scene_effective_floor_db=(
+            scene_cfg.quantization.min_sqnr_db
+            if scene_cfg.quantization.enabled
+            else None
+        ),
+        step_effective_floor_db=(
+            step_cfg.quantization.min_sqnr_db
+            if step_cfg.quantization.enabled
+            else None
+        ),
+        scene_estimated_error_sum=scene_err,
+        step_estimated_error_sum=step_err,
+        total_estimated_error_sum=scene_err + step_err,
+        scene_fidelity_sqnr_db=scene_sqnr,
+        step_fidelity_sqnr_db=step_sqnr,
+        energy_additive_sqnr_db=_energy_additive_combined_sqnr_db(
+            (scene_sqnr, step_sqnr)
+        ),
+        pre_guardrail_rollout_sqnr_db=(
+            pre_guardrail_rollout_fid.sqnr_db
+            if pre_guardrail_rollout_fid is not None
+            else None
+        ),
+    )
 
 
 def _bundle_rung_config(
@@ -2414,6 +2648,20 @@ def hoist_loop_invariant_conditioning(
         _BUNDLE_ROLLOUT_GUARDRAIL_LADDER if guardrail_applicable else ((0.0, 0.0),)
     )
 
+    rung_base_cfg = (
+        _bundle_budget_split_config(cfg, bundle_error_graphs)
+        if cfg.quantization.enabled
+        and cfg.quantization.energy_additive_budget_split
+        and bundle_error_graphs >= 1
+        else cfg
+    )
+    budget_split_delta_db = (
+        _energy_additive_floor_delta_db(bundle_error_graphs)
+        if rung_base_cfg is not cfg
+        else 0.0
+    )
+    budget_split_diag: BundleBudgetSplitDiagnostics | None = None
+
     rollout_fid: FidelityMetrics | None = None
     fidelity_rollout_forwards = 0
     guardrail_events: list[RewriteEvent] = []
@@ -2428,8 +2676,14 @@ def hoist_loop_invariant_conditioning(
     rung_idx = 0
     while rung_idx < len(ladder):
         scene_delta, step_delta = ladder[rung_idx]
-        scene_cfg = _bundle_rung_config(cfg, scene_delta)
-        step_cfg = _bundle_rung_config(cfg, step_delta)
+        scene_cfg = _bundle_rung_config(rung_base_cfg, scene_delta)
+        step_cfg = _bundle_rung_config(rung_base_cfg, step_delta)
+        effective_scene_delta = (
+            None if scene_delta is None else scene_delta + budget_split_delta_db
+        )
+        effective_step_delta = (
+            None if step_delta is None else step_delta + budget_split_delta_db
+        )
         (
             opt_scene_gm,
             opt_step_gm,
@@ -2457,7 +2711,20 @@ def hoist_loop_invariant_conditioning(
             # Each evaluated rung executes one scene encode plus one
             # denoise-step forward per step.
             fidelity_rollout_forwards += 1 + num_steps
+        if rung_idx == 0 and cfg.quantization.enabled:
+            budget_split_diag = _build_pre_guardrail_diagnostics(
+                error_graph_count=bundle_error_graphs,
+                configured_floor_db=guardrail_floor_db,
+                budget_split_delta_db=budget_split_delta_db,
+                scene_cfg=scene_cfg,
+                step_cfg=step_cfg,
+                scene_rep=scene_rep,
+                step_rep=step_rep,
+                pre_guardrail_rollout_fid=rollout_fid,
+            )
+        if cfg.verify_numerics and len(varying_indices_list) == 2:
             if guardrail_applicable:
+                assert rollout_fid is not None
                 passed = rollout_fid.sqnr_db >= guardrail_floor_db
                 guardrail_events.append(
                     RewriteEvent(
@@ -2465,8 +2732,8 @@ def hoist_loop_invariant_conditioning(
                         rule_name="matched_rollout_rung_evaluation",
                         description=(
                             f"Matched rollout rung {rung_idx} "
-                            f"(scene {_rung_label(scene_delta)}, "
-                            f"step {_rung_label(step_delta)}): "
+                            f"(scene {_rung_label(effective_scene_delta)}, "
+                            f"step {_rung_label(effective_step_delta)}): "
                             f"SQNR={rollout_fid.sqnr_db:.2f} dB, "
                             f"rel-L2={rollout_fid.relative_l2_error:.4f} "
                             f"vs floor {guardrail_floor_db:.2f} dB -> "
@@ -2514,5 +2781,6 @@ def hoist_loop_invariant_conditioning(
         deepcopy_elements=deepcopy_counter["deepcopy_elements"],
         fidelity_rollout_forwards=fidelity_rollout_forwards,
         bundle_rollout_guardrail_events=tuple(guardrail_events),
+        bundle_budget_split=budget_split_diag,
     )
     return rollout_mod, hoist_report

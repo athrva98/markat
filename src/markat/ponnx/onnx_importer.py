@@ -12,15 +12,24 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+import warnings
 
-import numpy as np
 import onnx
-from onnx import GraphProto, ModelProto, NodeProto, TensorProto, ValueInfoProto, helper, numpy_helper
+from onnx import AttributeProto, GraphProto, ModelProto, NodeProto, TensorProto, ValueInfoProto, helper
 import torch
 
 from markat.ponnx.exporter import (
     _PRECISION_UNSAFE_OPS,
     _build_whole_site_precision_candidate,
+)
+from markat.ponnx.external_data import (
+    model_has_external_tensors,
+    tensor_proto_to_torch,
+    write_model_external_streaming,
+)
+from markat.ponnx.materializer import (
+    EXTERNAL_DATA_THRESHOLD_BYTES,
+    estimate_proto_bytes,
 )
 from markat.ponnx.schema import (
     PONNX_DOMAIN,
@@ -52,18 +61,17 @@ _ONNX_TO_TORCH_DTYPE: dict[int, torch.dtype] = {
 }
 
 
-def _tensor_proto_to_torch(tp: TensorProto) -> torch.Tensor | None:
-    if tp.data_type == TensorProto.BFLOAT16:
-        if tp.HasField("raw_data"):
-            arr = np.frombuffer(tp.raw_data, dtype=np.uint16).reshape(tuple(tp.dims))
-            return torch.from_numpy(arr.copy()).view(torch.bfloat16)
-        return None
+def _tensor_proto_to_torch(tp: TensorProto, base_dir: Path | None = None) -> torch.Tensor | None:
     if tp.data_type not in _ONNX_TO_TORCH_DTYPE:
         return None
     try:
-        arr = numpy_helper.to_array(tp)
-        return torch.from_numpy(np.array(arr, copy=True))
-    except Exception:
+        return tensor_proto_to_torch(tp, base_dir=base_dir)
+    except (ValueError, OSError, RuntimeError) as exc:
+        warnings.warn(
+            f"Skipping initializer {tp.name!r} during ONNX import: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return None
 
 
@@ -135,6 +143,45 @@ def _partition_onnx_nodes(
     return chunks
 
 
+def _collect_subgraph_free_inputs(
+    sub_graph: GraphProto,
+    out_order: list[str],
+    seen: set[str],
+) -> None:
+    """Recursively collect names referenced inside *sub_graph* that are bound outside it."""
+    local_defs: set[str] = {vi.name for vi in sub_graph.input if vi.name}
+    local_defs.update(init.name for init in sub_graph.initializer if init.name)
+    for si in sub_graph.sparse_initializer:
+        if si.values.name:
+            local_defs.add(si.values.name)
+        if si.indices.name:
+            local_defs.add(si.indices.name)
+    for node in sub_graph.node:
+        for inp in node.input:
+            if inp and inp not in local_defs and inp not in seen:
+                seen.add(inp)
+                out_order.append(inp)
+        for attr in node.attribute:
+            if attr.type == AttributeProto.GRAPH:
+                nested: list[str] = []
+                _collect_subgraph_free_inputs(attr.g, nested, set())
+                for name in nested:
+                    if name not in local_defs and name not in seen:
+                        seen.add(name)
+                        out_order.append(name)
+            elif attr.type == AttributeProto.GRAPHS:
+                for nested_g in attr.graphs:
+                    nested = []
+                    _collect_subgraph_free_inputs(nested_g, nested, set())
+                    for name in nested:
+                        if name not in local_defs and name not in seen:
+                            seen.add(name)
+                            out_order.append(name)
+        for out in node.output:
+            if out:
+                local_defs.add(out)
+
+
 def _build_chunk_graph(
     chunk: Sequence[NodeProto],
     *,
@@ -151,7 +198,14 @@ def _build_chunk_graph(
     seen_act: set[str] = set()
 
     for node in chunk:
-        for inp in node.input:
+        refs = list(node.input)
+        for attr in node.attribute:
+            if attr.type == AttributeProto.GRAPH:
+                _collect_subgraph_free_inputs(attr.g, refs, set())
+            elif attr.type == AttributeProto.GRAPHS:
+                for sub_g in attr.graphs:
+                    _collect_subgraph_free_inputs(sub_g, refs, set())
+        for inp in refs:
             if not inp or inp in internal_defs:
                 continue
             if inp not in seen_in:
@@ -166,9 +220,15 @@ def _build_chunk_graph(
 
     internal_uses: dict[str, int] = {}
     for node in chunk:
-        for inp in node.input:
-            if inp:
-                internal_uses[inp] = internal_uses.get(inp, 0) + 1
+        node_refs = list(node.input)
+        for attr in node.attribute:
+            if attr.type == AttributeProto.GRAPH:
+                _collect_subgraph_free_inputs(attr.g, node_refs, set())
+            elif attr.type == AttributeProto.GRAPHS:
+                for sub_g in attr.graphs:
+                    _collect_subgraph_free_inputs(sub_g, node_refs, set())
+        for inp in dict.fromkeys(r for r in node_refs if r):
+            internal_uses[inp] = internal_uses.get(inp, 0) + 1
 
     output_names: list[str] = []
     seen_out: set[str] = set()
@@ -200,6 +260,7 @@ def import_onnx_to_ponnx(
     *,
     precision_choices: Sequence[str] = ("fp16",),
     output_path: str | Path | None = None,
+    base_dir: str | Path | None = None,
     validate: bool = True,
     max_chunk_nodes: int | None = 64,
 ) -> tuple[ModelProto, ValidationReport | None]:
@@ -211,25 +272,48 @@ def import_onnx_to_ponnx(
     candidates apply each requested precision mode (e.g. ``"fp16"``,
     ``"bf16"``, ``"int8_qdq"``).
     """
+    resolved_base_dir: Path | None = Path(base_dir) if base_dir is not None else None
     if isinstance(onnx_model, (str, Path)):
-        src = onnx.load(str(onnx_model))
+        src_path = Path(onnx_model)
+        if resolved_base_dir is None:
+            resolved_base_dir = src_path.parent
+        src = onnx.load(str(src_path), load_external_data=False)
     elif isinstance(onnx_model, ModelProto):
         src = ModelProto()
         src.CopyFrom(onnx_model)
     else:
         raise TypeError(f"Expected onnx.ModelProto or path, got {type(onnx_model).__name__}")
 
+    if model_has_external_tensors(src) and resolved_base_dir is None:
+        raise ValueError(
+            "Model contains external tensor data; pass 'base_dir' or a file path to import_onnx_to_ponnx"
+        )
+
     _lower_trivial_custom_ops(src.graph)
     try:
         src = onnx.shape_inference.infer_shapes(src)
-    except Exception:
-        pass
+    except (onnx.shape_inference.InferenceError, ValueError, RuntimeError) as exc:
+        warnings.warn(
+            f"ONNX shape inference failed during import; proceeding with existing type info: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     src_graph = src.graph
     init_by_name: dict[str, TensorProto] = {init.name: init for init in src_graph.initializer if init.name}
+    sparse_init_names: set[str] = set()
+    for si in src_graph.sparse_initializer:
+        if si.values.name:
+            sparse_init_names.add(si.values.name)
+            init_by_name.setdefault(si.values.name, si.values)
+        if si.indices.name:
+            sparse_init_names.add(si.indices.name)
+            init_by_name.setdefault(si.indices.name, si.indices)
     base_weights: dict[str, torch.Tensor] = {}
     for name, tp in init_by_name.items():
-        t = _tensor_proto_to_torch(tp)
+        if name in sparse_init_names:
+            continue
+        t = _tensor_proto_to_torch(tp, base_dir=resolved_base_dir)
         if t is not None:
             base_weights[name] = t
 
@@ -237,9 +321,15 @@ def import_onnx_to_ponnx(
     outer_outputs = {vi.name for vi in src_graph.output if vi.name}
     all_consumers: dict[str, int] = {}
     for node in src_graph.node:
-        for inp in node.input:
-            if inp:
-                all_consumers[inp] = all_consumers.get(inp, 0) + 1
+        refs = list(node.input)
+        for attr in node.attribute:
+            if attr.type == AttributeProto.GRAPH:
+                _collect_subgraph_free_inputs(attr.g, refs, set())
+            elif attr.type == AttributeProto.GRAPHS:
+                for sub_g in attr.graphs:
+                    _collect_subgraph_free_inputs(sub_g, refs, set())
+        for inp in dict.fromkeys(r for r in refs if r):
+            all_consumers[inp] = all_consumers.get(inp, 0) + 1
 
     chunks = _partition_onnx_nodes(list(src_graph.node), max_chunk_nodes=max_chunk_nodes)
     recipe_table: dict[str, WeightRecipe] = {}
@@ -259,8 +349,20 @@ def import_onnx_to_ponnx(
         candidates: list[GraphProto] = [base_graph]
         candidate_meta: list[dict[str, object]] = [{"is_baseline": True, "precision": "fp32"}]
 
+        chunk_refs: list[str] = []
+        for n in chunk:
+            chunk_refs.extend(n.input)
+            for attr in n.attribute:
+                if attr.type == AttributeProto.GRAPH:
+                    _collect_subgraph_free_inputs(attr.g, chunk_refs, set())
+                elif attr.type == AttributeProto.GRAPHS:
+                    for sub_g in attr.graphs:
+                        _collect_subgraph_free_inputs(sub_g, chunk_refs, set())
+        uses_sparse_init = any(ref in sparse_init_names for ref in chunk_refs)
+
         if (
             output_names
+            and not uses_sparse_init
             and not any(
                 n.op_type in _PRECISION_UNSAFE_OPS or not _is_standard_onnx_domain(n.domain)
                 for n in chunk
@@ -308,6 +410,9 @@ def import_onnx_to_ponnx(
         inputs=list(src_graph.input),
         outputs=list(src_graph.output),
         initializer=list(src_graph.initializer),
+        value_info=list(src_graph.value_info),
+        sparse_initializer=list(src_graph.sparse_initializer),
+        doc_string=src_graph.doc_string,
     )
 
     opset_imports = list(src.opset_import)
@@ -316,18 +421,33 @@ def import_onnx_to_ponnx(
     if choice_site_count > 0 and not any(op.domain == PONNX_DOMAIN for op in opset_imports):
         opset_imports.append(helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION))
 
-    ponnx_model = helper.make_model(
-        outer_graph,
-        producer_name="markat",
-        producer_version=PONNX_VERSION,
-        opset_imports=opset_imports,
-    )
+    model_kwargs: dict[str, object] = {
+        "producer_name": "markat",
+        "producer_version": PONNX_VERSION,
+        "opset_imports": opset_imports,
+        "doc_string": src.doc_string,
+        "functions": list(src.functions),
+    }
+    if src.ir_version:
+        model_kwargs["ir_version"] = src.ir_version
+    ponnx_model = helper.make_model(outer_graph, **model_kwargs)
+    if src.metadata_props:
+        ponnx_model.metadata_props.extend(src.metadata_props)
     attach_weight_recipes(ponnx_model, WeightRecipeTable(recipes=recipe_table, version=PONNX_VERSION))
 
+    val_base_dir = resolved_base_dir
     if output_path is not None:
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        onnx.save_model(ponnx_model, str(out_p))
+        if (
+            model_has_external_tensors(ponnx_model)
+            or estimate_proto_bytes(ponnx_model) >= EXTERNAL_DATA_THRESHOLD_BYTES
+        ):
+            write_model_external_streaming(ponnx_model, out_p, source_dir=resolved_base_dir)
+            ponnx_model = onnx.load(str(out_p), load_external_data=False)
+        else:
+            onnx.save_model(ponnx_model, str(out_p))
+        val_base_dir = out_p.parent
 
-    report = validate_ponnx(ponnx_model, raise_on_error=True) if validate else None
+    report = validate_ponnx(ponnx_model, raise_on_error=True, base_dir=val_base_dir) if validate else None
     return ponnx_model, report

@@ -14,11 +14,14 @@ import math
 import operator
 import os
 from pathlib import Path
+import tempfile
 from typing import TYPE_CHECKING, Any
+import warnings
 
 import numpy as np
 import onnx
 from onnx import GraphProto, ModelProto, NodeProto, TensorProto, ValueInfoProto, helper, numpy_helper
+from onnx.external_data_helper import load_external_data_for_model
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -40,6 +43,7 @@ from markat.egraph.core import ClassMeta, ENode
 from markat.egraph.extract import CostVec5, Island, ParetoCandidate, build_island, extract_pareto_k
 from markat.frontend.ingest import ingest_model
 from markat.frontend.metadata import propagate_metadata, resolve_attr
+from markat.ponnx.external_data import model_has_external_tensors, write_torch_weights_external
 from markat.ponnx.materializer import (
     EXTERNAL_DATA_THRESHOLD_BYTES,
     estimate_proto_bytes,
@@ -62,7 +66,7 @@ from markat.quantization.ops import (
     StaticINT8QDQConv2d,
     StaticINT8QDQLinear,
 )
-from markat.structure.ops import BlockDiagonalLinear, LowRankLinear
+from markat.structure.ops import LowRankLinear
 
 if TYPE_CHECKING:
     from markat.egraph.choice_partitioner import ChoiceSiteSpec
@@ -298,8 +302,13 @@ def _fold_static_shape_queries(gm: fx.GraphModule) -> None:
                     val = src.meta.get("val")
                     if isinstance(val, torch.Tensor):
                         scalar_map[node] = val.device
-                    elif _node_shape_dtype(src)[1] is not None:
-                        scalar_map[node] = torch.device("cpu")
+                    else:
+                        inferred_dev = next(
+                            (p.device for p in gm.parameters()),
+                            next((b.device for b in gm.buffers()), None),
+                        )
+                        if inferred_dev is not None:
+                            scalar_map[node] = inferred_dev
             elif node.op == "call_method" and node.target == "size" and not node.kwargs:
                 src = node.args[0] if node.args else None
                 if isinstance(src, fx.Node):
@@ -675,11 +684,11 @@ def _lift_site_to_egraph(
                     bn_attrs = (
                         float(mod.momentum if mod.momentum is not None else 0.1),
                         float(mod.eps),
-                        True,
-                        has_w,
-                        has_b,
-                        True,
-                        True,
+                        1,
+                        int(has_w),
+                        int(has_b),
+                        1,
+                        1,
                     )
                     bn_cid = _add_enode(eg, ENode("batch_norm", tuple(bn_args), bn_attrs), out_meta, baseline_enodes)
                     act_mod = getattr(mod, "act", None)
@@ -719,7 +728,7 @@ def _lift_site_to_egraph(
                         ln_args.append(_record_weight(w_name, base_weights[w_name]))
                     if mod.bias is not None and b_name in base_weights:
                         ln_args.append(_record_weight(b_name, base_weights[b_name]))
-                    ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), True)
+                    ln_attrs = (tuple(int(d) for d in mod.normalized_shape), float(mod.eps), 1)
                     cid = _add_enode(eg, ENode("layer_norm", tuple(ln_args), ln_attrs), out_meta, baseline_enodes)
             elif getattr(nn, "RMSNorm", None) is not None and type(mod) is nn.RMSNorm:
                 x_cid = _lift_arg(node.args[0])
@@ -862,7 +871,7 @@ def _lift_site_to_egraph(
                     eps_val = float(node.args[eps_idx]) if eps_idx >= 0 and isinstance(node.args[eps_idx], (int, float)) else 1e-5
                     cid = _add_enode(
                         eg,
-                        ENode("layer_norm", tuple(ln_args), (tuple(int(d) for d in ns_arg), eps_val, True)),
+                        ENode("layer_norm", tuple(ln_args), (tuple(int(d) for d in ns_arg), eps_val, 1)),
                         out_meta,
                         baseline_enodes,
                     )
@@ -1383,14 +1392,14 @@ def _extract_baseline_fx_subgraph(
                     elem_shape, elem_dtype = elem_spec
                     ph = sub_graph.placeholder(f"act_{idx}_{elem_idx}")
                     phs.append(ph)
-                    act_examples.append(torch.empty(elem_shape, dtype=elem_dtype))
+                    act_examples.append(torch.zeros(elem_shape, dtype=elem_dtype))
             env[act_node] = tuple(phs)
         else:
             shape, dtype = _node_shape_dtype(act_node)
             ph = sub_graph.placeholder(f"act_{idx}")
             env[act_node] = ph
             resolved_shape = tuple(int(d) if isinstance(d, int) else 1 for d in (shape or (1,)))
-            act_examples.append(torch.empty(resolved_shape, dtype=dtype or torch.float32))
+            act_examples.append(torch.zeros(resolved_shape, dtype=dtype or torch.float32))
 
     def _get_weight_ph(w_name: str) -> fx.Node:
         if w_name in weight_placeholders:
@@ -1400,7 +1409,10 @@ def _extract_baseline_fx_subgraph(
         ph = sub_graph.placeholder(f"w_{w_idx}")
         weight_placeholders[w_name] = ph
         t = base_weights[w_name]
-        weight_examples.append(torch.empty(tuple(t.shape), dtype=t.dtype))
+        if not t.is_floating_point() and not t.is_meta:
+            weight_examples.append(t.detach().cpu())
+        else:
+            weight_examples.append(torch.zeros(tuple(t.shape), dtype=t.dtype))
         return ph
 
     def _opt_weight_ph(w_name: str, attr_val: Any) -> fx.Node | None:
@@ -1825,7 +1837,7 @@ def _materialize_candidate_fx(
         ph = sub_graph.placeholder(f"act_{idx}")
         act_map[act_node.name] = ph
         resolved_shape = tuple(int(d) if isinstance(d, int) else 1 for d in (shape or (1,)))
-        act_examples.append(torch.empty(resolved_shape, dtype=dtype or torch.float32))
+        act_examples.append(torch.zeros(resolved_shape, dtype=dtype or torch.float32))
 
     weight_names: list[str] = []
     weight_placeholders: dict[str, fx.Node] = {}
@@ -1841,10 +1853,13 @@ def _materialize_candidate_fx(
         weight_placeholders[w_name] = ph
         if w_name in base_weights:
             t = base_weights[w_name]
-            weight_examples.append(torch.empty(tuple(t.shape), dtype=t.dtype))
+            if not t.is_floating_point() and not t.is_meta:
+                weight_examples.append(t.detach().cpu())
+            else:
+                weight_examples.append(torch.zeros(tuple(t.shape), dtype=t.dtype))
         else:
             resolved_shape = tuple(int(d) if isinstance(d, int) else 1 for d in (shape or (1,)))
-            weight_examples.append(torch.empty(resolved_shape, dtype=dtype or torch.float32))
+            weight_examples.append(torch.zeros(resolved_shape, dtype=dtype or torch.float32))
         return ph
 
     def _emit_weight_recipe(c_idx: int) -> str:
@@ -1878,6 +1893,8 @@ def _materialize_candidate_fx(
             params["rank"] = int(enode.attrs[0])
         elif op_name == "w_fold_bn" and enode.attrs:
             params["eps"] = float(enode.attrs[0])
+            if len(enode.attrs) > 1 and isinstance(enode.attrs[1], int) and not isinstance(enode.attrs[1], bool):
+                params["channel_axis"] = int(enode.attrs[1])
 
         recipe = WeightRecipe(op=op_name, inputs=child_names, params=params)
         target_name = f"__ponnx_w_{group_key}_c{cand_idx}_{derived_counter}"
@@ -2140,41 +2157,389 @@ def _materialize_candidate_fx(
     return sub_gm, weight_names, act_examples, weight_examples
 
 
+_FP64_TRIG_OPS: frozenset[str] = frozenset({"Cos", "Sin"})
+_FLOAT_ONNX_ELEMS: frozenset[int] = frozenset(
+    {
+        TensorProto.FLOAT16,
+        TensorProto.FLOAT,
+        TensorProto.DOUBLE,
+        TensorProto.BFLOAT16,
+    }
+)
+_TRIG_DTYPE_PRESERVING_OPS: frozenset[str] = frozenset(
+    {
+        "Cos",
+        "Sin",
+        "Tan",
+        "Sinh",
+        "Cosh",
+        "Tanh",
+        "Asin",
+        "Acos",
+        "Atan",
+        "Exp",
+        "Log",
+        "Sqrt",
+        "Abs",
+        "Neg",
+        "Reciprocal",
+        "Relu",
+        "Sigmoid",
+        "Erf",
+        "Add",
+        "Sub",
+        "Mul",
+        "Div",
+        "Pow",
+        "Max",
+        "Min",
+        "Clip",
+        "Concat",
+        "Identity",
+        "Reshape",
+        "Transpose",
+        "Squeeze",
+        "Unsqueeze",
+        "Expand",
+        "Flatten",
+        "Slice",
+        "Split",
+        "Gather",
+        "Pad",
+        "Where",
+        "ReduceMean",
+        "ReduceSum",
+        "ReduceMax",
+        "ReduceMin",
+        "MatMul",
+        "Gemm",
+        "Conv",
+    }
+)
+
+
+def _constant_node_elem_type(node: NodeProto) -> int | None:
+    for attr in node.attribute:
+        if attr.name == "value":
+            return int(attr.t.data_type)
+    return None
+
+
+def _cast_to_attr(node: NodeProto) -> int | None:
+    if node.op_type != "Cast":
+        return None
+    for attr in node.attribute:
+        if attr.name == "to":
+            return int(attr.i)
+    return None
+
+
+def _graph_attr_subgraphs(node: NodeProto) -> list[GraphProto]:
+    subs: list[GraphProto] = []
+    for attr in node.attribute:
+        if attr.HasField("g"):
+            subs.append(attr.g)
+        elif attr.graphs:
+            subs.extend(attr.graphs)
+    return subs
+
+
+def _subgraph_referenced_names(graph: GraphProto) -> set[str]:
+    names: set[str] = set()
+    for node in graph.node:
+        names.update(inp for inp in node.input if inp)
+        for sub in _graph_attr_subgraphs(node):
+            names.update(_subgraph_referenced_names(sub))
+    return names
+
+
+def _infer_graph_elem_types(
+    graph: GraphProto,
+    outer_elems: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """Infer tensor ONNX element types from declarations, Constants, Casts, and propagation."""
+    elems: dict[str, int] = dict(outer_elems or {})
+    for init in graph.initializer:
+        elems[init.name] = int(init.data_type)
+    for vi in (*graph.input, *graph.output, *graph.value_info):
+        if vi.type.HasField("tensor_type") and vi.type.tensor_type.elem_type != TensorProto.UNDEFINED:
+            elems[vi.name] = int(vi.type.tensor_type.elem_type)
+    for node in graph.node:
+        if not node.output:
+            continue
+        if node.op_type == "Constant":
+            dt = _constant_node_elem_type(node)
+            if dt is not None:
+                elems[node.output[0]] = dt
+        elif node.op_type == "Cast":
+            to_dt = _cast_to_attr(node)
+            if to_dt is not None:
+                elems[node.output[0]] = to_dt
+    changed = True
+    while changed:
+        changed = False
+        for node in graph.node:
+            if node.op_type not in _TRIG_DTYPE_PRESERVING_OPS or not node.input or not node.output:
+                continue
+            float_sources = [
+                elems[name] for name in node.input if name and elems.get(name) in _FLOAT_ONNX_ELEMS
+            ]
+            if not float_sources:
+                continue
+            source = TensorProto.DOUBLE if TensorProto.DOUBLE in float_sources else float_sources[0]
+            for out in node.output:
+                if out and out not in elems:
+                    elems[out] = source
+                    changed = True
+    return elems
+
+
+def _downcast_double_tensor_to_float(src_t: TensorProto) -> TensorProto:
+    arr = np.asarray(numpy_helper.to_array(src_t), dtype=np.float32)
+    return numpy_helper.from_array(arr, name=src_t.name)
+
+
+def _downcast_fp64_trig_ops(
+    graph: GraphProto,
+    *,
+    prefix: str = "",
+    outer_elems: Mapping[str, int] | None = None,
+) -> int:
+    """Downcast ``DOUBLE`` inputs to ``Cos``/``Sin`` to ``FLOAT`` for targets lacking fp64 trig.
+
+    Target-gated by ``not profile.supports_fp64_trig`` (OpenVINO EP CPU rejects
+    opset-7 ``Cos`` over ``TensorProto.DOUBLE`` sinusoidal positional embeddings).
+    Casts outputs back to ``DOUBLE`` unless the sole consumer in the same graph
+    is ``Cast(to=FLOAT)``, in which case the redundant cast pair is elided.
+    """
+    elems = _infer_graph_elem_types(graph, outer_elems=outer_elems)
+    rewritten = 0
+    captured_by_subgraphs: set[str] = set()
+    for node in graph.node:
+        for sub in _graph_attr_subgraphs(node):
+            captured_by_subgraphs.update(_subgraph_referenced_names(sub))
+            rewritten += _downcast_fp64_trig_ops(sub, prefix=f"{prefix}_sub", outer_elems=elems)
+
+    trig_idxs = [
+        idx
+        for idx, node in enumerate(graph.node)
+        if node.op_type in _FP64_TRIG_OPS
+        and node.input
+        and node.output
+        and elems.get(node.input[0]) == TensorProto.DOUBLE
+    ]
+    if not trig_idxs:
+        return rewritten
+
+    trig_idx_set = set(trig_idxs)
+    graph_inputs = {vi.name for vi in graph.input}
+    graph_outputs = {vi.name for vi in graph.output}
+    consumers: dict[str, list[int]] = {}
+    const_node_by_out: dict[str, int] = {}
+    for idx, node in enumerate(graph.node):
+        if node.op_type == "Constant" and node.output:
+            const_node_by_out[node.output[0]] = idx
+        for inp in node.input:
+            if inp:
+                consumers.setdefault(inp, []).append(idx)
+    init_by_name = {init.name: init for init in graph.initializer}
+
+    taken: set[str] = set(elems)
+    taken.update(graph_inputs)
+    taken.update(graph_outputs)
+    for node in graph.node:
+        taken.update(inp for inp in node.input if inp)
+        taken.update(out for out in node.output if out)
+
+    def _fresh(base: str) -> str:
+        cand = base
+        suffix = 0
+        while cand in taken:
+            suffix += 1
+            cand = f"{base}_{suffix}"
+        taken.add(cand)
+        return cand
+
+    # Downcast exclusive Constant / initializer sources in place to avoid extra Cast nodes.
+    converted_sources: set[str] = set()
+    stale_value_info: set[str] = set()
+    for idx in trig_idxs:
+        x_name = graph.node[idx].input[0]
+        if x_name in converted_sources or x_name in graph_outputs or x_name in captured_by_subgraphs:
+            continue
+        x_consumers = consumers.get(x_name, ())
+        if not all(ci in trig_idx_set for ci in x_consumers):
+            continue
+        const_idx = const_node_by_out.get(x_name)
+        if const_idx is not None:
+            for attr in graph.node[const_idx].attribute:
+                if attr.name == "value" and attr.t.data_type == TensorProto.DOUBLE:
+                    attr.t.CopyFrom(_downcast_double_tensor_to_float(attr.t))
+                    converted_sources.add(x_name)
+                    stale_value_info.add(x_name)
+                    break
+        elif x_name in init_by_name and x_name not in graph_inputs:
+            init = init_by_name[x_name]
+            if init.data_type == TensorProto.DOUBLE:
+                init.CopyFrom(_downcast_double_tensor_to_float(init))
+                converted_sources.add(x_name)
+                stale_value_info.add(x_name)
+
+    cast_f32_by_name: dict[str, str] = {}
+    skip_idxs: set[int] = set()
+    new_nodes: list[NodeProto] = []
+    label_prefix = f"{prefix}_" if prefix else ""
+
+    for idx, node in enumerate(graph.node):
+        if idx in skip_idxs:
+            continue
+        if idx not in trig_idx_set:
+            new_nodes.append(node)
+            continue
+
+        x_name = node.input[0]
+        if x_name not in converted_sources:
+            f32_in = cast_f32_by_name.get(x_name)
+            if f32_in is None:
+                f32_in = _fresh(f"{x_name}_f32")
+                cast_f32_by_name[x_name] = f32_in
+                new_nodes.append(
+                    helper.make_node(
+                        "Cast",
+                        inputs=[x_name],
+                        outputs=[f32_in],
+                        name=f"{label_prefix}ov_fp32_{node.op_type.lower()}_in_{idx}",
+                        to=TensorProto.FLOAT,
+                    )
+                )
+            node.input[0] = f32_in
+
+        y_name = node.output[0]
+        y_consumers = consumers.get(y_name, ())
+        if (
+            y_name not in graph_outputs
+            and y_name not in captured_by_subgraphs
+            and len(y_consumers) == 1
+            and _cast_to_attr(graph.node[y_consumers[0]]) == TensorProto.FLOAT
+        ):
+            cast_idx = y_consumers[0]
+            node.output[0] = graph.node[cast_idx].output[0]
+            skip_idxs.add(cast_idx)
+            new_nodes.append(node)
+        else:
+            f32_out = _fresh(f"{y_name}_f32")
+            node.output[0] = f32_out
+            new_nodes.append(node)
+            new_nodes.append(
+                helper.make_node(
+                    "Cast",
+                    inputs=[f32_out],
+                    outputs=[y_name],
+                    name=f"{label_prefix}ov_fp64_{node.op_type.lower()}_out_{idx}",
+                    to=TensorProto.DOUBLE,
+                )
+            )
+        rewritten += 1
+
+    graph.ClearField("node")
+    graph.node.extend(new_nodes)
+    if stale_value_info:
+        kept_vi = [vi for vi in graph.value_info if vi.name not in stale_value_info]
+        graph.ClearField("value_info")
+        graph.value_info.extend(kept_vi)
+    return rewritten
+
+
 def _export_subgraph_to_onnx(
     cand_gm: fx.GraphModule,
-    act_names: Sequence[str],
     weight_names: Sequence[str],
     act_examples: Sequence[torch.Tensor],
     weight_examples: Sequence[torch.Tensor],
     opset_version: int,
     prefix: str,
+    *,
+    downcast_fp64_trig: bool = False,
 ) -> GraphProto:
     """Export a stateless candidate FX subgraph to an ONNX ``GraphProto`` with zero initializers."""
+    total_example_bytes = sum(
+        int(t.numel() * t.element_size()) for t in (*act_examples, *weight_examples) if isinstance(t, torch.Tensor)
+    )
+    use_temp_external = total_example_bytes >= EXTERNAL_DATA_THRESHOLD_BYTES
+    proto: ModelProto | None = None
     try:
-        onnx_prog = torch.onnx.export(
-            cand_gm,
-            (*act_examples, *weight_examples),
-            dynamo=True,
-            opset_version=opset_version,
-            external_data=False,
-            optimize=True,
-            verbose=False,
-        )
-        assert onnx_prog is not None
-        proto = onnx_prog.model_proto
-    except Exception:
+        if use_temp_external:
+            with tempfile.TemporaryDirectory(prefix="markat_subexport_") as tmpdir:
+                tmp_onnx = Path(tmpdir) / "subgraph.onnx"
+                onnx_prog = torch.onnx.export(
+                    cand_gm,
+                    (*act_examples, *weight_examples),
+                    str(tmp_onnx),
+                    dynamo=True,
+                    opset_version=opset_version,
+                    external_data=True,
+                    optimize=True,
+                    verbose=False,
+                )
+                if onnx_prog is None:
+                    raise RuntimeError(
+                        f"torch.onnx.export(dynamo=True) returned None for subgraph {prefix!r}"
+                    )
+                proto = onnx.load(str(tmp_onnx), load_external_data=False)
+                if model_has_external_tensors(proto):
+                    load_external_data_for_model(proto, tmpdir)
+        else:
+            onnx_prog = torch.onnx.export(
+                cand_gm,
+                (*act_examples, *weight_examples),
+                dynamo=True,
+                opset_version=opset_version,
+                external_data=False,
+                optimize=True,
+                verbose=False,
+            )
+            if onnx_prog is None:
+                raise RuntimeError(
+                    f"torch.onnx.export(dynamo=True) returned None for subgraph {prefix!r}"
+                )
+            proto = onnx_prog.model_proto
+    except (RuntimeError, ValueError, TypeError, AssertionError, OSError) as exc:
         import io
 
-        buf = io.BytesIO()
-        torch.onnx.export(
-            cand_gm,
-            (*act_examples, *weight_examples),
-            buf,
-            dynamo=False,
-            opset_version=min(opset_version, 17),
-            verbose=False,
+        warnings.warn(
+            f"dynamo=True ONNX export failed for subgraph {prefix!r} ({type(exc).__name__}: {exc}); "
+            "falling back to legacy TorchScript exporter",
+            RuntimeWarning,
+            stacklevel=2,
         )
-        proto = onnx.load_from_string(buf.getvalue())
+        if use_temp_external:
+            with tempfile.TemporaryDirectory(prefix="markat_subexport_") as tmpdir:
+                tmp_onnx = Path(tmpdir) / "subgraph.onnx"
+                torch.onnx.export(
+                    cand_gm,
+                    (*act_examples, *weight_examples),
+                    str(tmp_onnx),
+                    dynamo=False,
+                    opset_version=min(opset_version, 17),
+                    verbose=False,
+                )
+                proto = onnx.load(str(tmp_onnx), load_external_data=False)
+                if model_has_external_tensors(proto):
+                    load_external_data_for_model(proto, tmpdir)
+        else:
+            buf = io.BytesIO()
+            torch.onnx.export(
+                cand_gm,
+                (*act_examples, *weight_examples),
+                buf,
+                dynamo=False,
+                opset_version=min(opset_version, 17),
+                verbose=False,
+            )
+            proto = onnx.load_from_string(buf.getvalue())
+    if model_has_external_tensors(proto):
+        raise RuntimeError(
+            f"Subgraph {prefix!r} retained external tensor data after temporary directory exit"
+        )
     if proto.functions:
         proto = onnx.inliner.inline_local_functions(proto)
     g = proto.graph
@@ -2245,6 +2610,8 @@ def _export_subgraph_to_onnx(
     out_graph.input.extend(new_inputs)
     out_graph.output.extend(new_outputs)
     out_graph.node.extend(new_nodes)
+    if downcast_fp64_trig:
+        _downcast_fp64_trig_ops(out_graph, prefix=prefix)
     return out_graph
 
 
@@ -2328,6 +2695,71 @@ def _freeze_arg(arg: Any, node_ids: Mapping[fx.Node, int]) -> Any:
     return repr(arg)
 
 
+def _hash_tensor_content(tensor: torch.Tensor) -> str:
+    import hashlib
+
+    raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _buffer_content_sig(b: torch.Tensor) -> Any:
+    shape = tuple(int(d) for d in b.shape)
+    dtype = str(b.dtype)
+    if b.is_meta:
+        return ("meta", shape, dtype)
+    try:
+        if b.numel() > 0 and b.untyped_storage().nbytes() == 0:
+            return ("meta", shape, dtype)
+        return _hash_tensor_content(b)
+    except RuntimeError:
+        return ("meta", shape, dtype)
+
+
+def _module_config_sig(
+    mod: nn.Module,
+    node_ids: Mapping[fx.Node, int],
+    _seen: set[int] | None = None,
+) -> tuple[Any, ...]:
+    seen = set() if _seen is None else _seen
+    mod_id = id(mod)
+    if mod_id in seen:
+        return (type(mod).__qualname__, "cycle")
+    seen.add(mod_id)
+    try:
+        mod_attrs = tuple(
+            sorted(
+                (k, _freeze_arg(v, node_ids))
+                for k, v in mod.__dict__.items()
+                if not k.startswith("_")
+                and isinstance(
+                    v,
+                    (int, float, bool, str, tuple, list, type(None), torch.dtype, torch.device),
+                )
+            )
+        )
+        param_sigs = tuple(
+            sorted(
+                (pname, tuple(int(d) for d in p.shape), str(p.dtype))
+                for pname, p in mod.named_parameters(recurse=False)
+            )
+        )
+        buf_sigs = tuple(
+            sorted(
+                (bname, tuple(int(d) for d in b.shape), str(b.dtype), _buffer_content_sig(b))
+                for bname, b in mod.named_buffers(recurse=False)
+            )
+        )
+        child_sigs = tuple(
+            sorted(
+                (cname, _module_config_sig(cmod, node_ids, seen))
+                for cname, cmod in mod.named_children()
+            )
+        )
+        return (type(mod).__qualname__, mod_attrs, param_sigs, buf_sigs, child_sigs)
+    finally:
+        seen.discard(mod_id)
+
+
 def _site_structural_key(
     gm: fx.GraphModule,
     site: ChoiceSiteSpec,
@@ -2364,14 +2796,23 @@ def _site_structural_key(
     for n in site.nodes:
         if n.op == "call_module":
             mod = modules[str(n.target)]
-            mod_attrs = tuple(
-                sorted(
-                    (k, _freeze_arg(v, node_ids))
-                    for k, v in mod.__dict__.items()
-                    if not k.startswith("_") and isinstance(v, (int, float, bool, str, tuple, type(None)))
-                )
-            )
-            target_sig: Any = (type(mod).__qualname__, mod_attrs)
+            target_sig: Any = _module_config_sig(mod, node_ids)
+        elif n.op == "get_attr":
+            target_name = str(n.target)
+            attr_val = resolve_attr(gm, target_name)
+            if isinstance(attr_val, torch.Tensor):
+                is_param = isinstance(attr_val, nn.Parameter) or target_name in base_weights
+                if is_param:
+                    target_sig = ("param", tuple(int(d) for d in attr_val.shape), str(attr_val.dtype))
+                else:
+                    target_sig = (
+                        "const_buf",
+                        tuple(int(d) for d in attr_val.shape),
+                        str(attr_val.dtype),
+                        _hash_tensor_content(attr_val),
+                    )
+            else:
+                target_sig = ("attr", _freeze_arg(attr_val, node_ids))
         else:
             target_sig = str(n.target)
         args_sig = _freeze_arg(n.args, node_ids)
@@ -2608,6 +3049,7 @@ def _collect_onnx_internal_activation_ranges(
     base_weights: Mapping[str, torch.Tensor],
     opset_version: int,
     recipe_table: Mapping[str, WeightRecipe] | None = None,
+    capture_internal_samples: dict[str, list[np.ndarray]] | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Measure exact ``(min, max)`` ranges for internal eligible-op activations inside ``base_graph``."""
     graph_input_names = {inp.name for inp in base_graph.input}
@@ -2637,6 +3079,7 @@ def _collect_onnx_internal_activation_ranges(
     existing_inits = {init.name for init in probe_graph.initializer}
     used_inputs = {name for node in probe_graph.node for name in node.input if name}
     recipe_eval = None
+    recipe_table_obj = WeightRecipeTable(recipes=dict(recipe_table)) if recipe_table else None
     recipe_memo: dict[str, torch.Tensor] = {}
     recipe_ids: dict[str, int] = {}
     for w_name in sorted(used_inputs):
@@ -2644,16 +3087,15 @@ def _collect_onnx_internal_activation_ranges(
             continue
         if w_name in base_weights:
             probe_graph.initializer.append(_tensor_to_proto(w_name, base_weights[w_name]))
-        elif recipe_table and w_name in recipe_table:
+        elif recipe_table_obj is not None and w_name in recipe_table_obj.recipes:
             from markat.egraph.lazy_weights import WeightRecipeEvaluator
             from markat.ponnx.materializer import _evaluate_recipe_entry
-            from markat.ponnx.schema import WeightRecipeTable
 
             if recipe_eval is None:
                 recipe_eval = WeightRecipeEvaluator(base_weights)
             t = _evaluate_recipe_entry(
                 w_name,
-                WeightRecipeTable(recipes=dict(recipe_table)),
+                recipe_table_obj,
                 recipe_eval,
                 recipe_memo,
                 recipe_ids,
@@ -2693,6 +3135,8 @@ def _collect_onnx_internal_activation_ranges(
         outputs = sess.run(targets, feed)
         for t_name, arr in zip(targets, outputs):
             arr_f = np.asarray(arr, dtype=np.float32)
+            if capture_internal_samples is not None:
+                capture_internal_samples.setdefault(t_name, []).append(arr_f)
             if arr_f.size > 0 and np.isfinite(arr_f).all():
                 lo = float(arr_f.min())
                 hi = float(arr_f.max())
@@ -2732,12 +3176,17 @@ def _build_whole_site_int8_dynamic_candidate(
     site_recipes: dict[str, WeightRecipe],
     site_id: str,
     cand_idx: int,
+    act_input_names: Sequence[str] = (),
+    act_samples: Mapping[str, Sequence[np.ndarray]] | None = None,
+    extra_outer_weights: dict[str, torch.Tensor] | None = None,
 ) -> GraphProto | None:
     """Build a CPU-native dynamic INT8 candidate (``DynamicQuantizeLinear + MatMulInteger``).
 
     Targets 2D FP32 constant-weight ``MatMul`` (including ``Transpose(w, [1, 0]) -> MatMul``
     emitted for 3D+ Transformer ``nn.Linear``) and ``Gemm`` (``alpha=1, beta=1, transA=0``).
     Transposed weights are materialized lazily via ``w_transpose`` with zero extra weight copies.
+    When calibration *act_samples* show outlier channels (``max/median > 4.0``),
+    SmoothQuant (``alpha=0.5``) migrates activation scale into the weight before quantization.
     """
     if not any(n.op_type in ("MatMul", "Gemm") for n in src_graph.node):
         return None
@@ -2745,6 +3194,10 @@ def _build_whole_site_int8_dynamic_candidate(
         return None
 
     transpose_map = _const_weight_transpose_map(src_graph, base_weights)
+    local_to_outer_act: dict[str, str] = {
+        inp.name: outer_name
+        for inp, outer_name in zip(src_graph.input, act_input_names)
+    }
     w_zp_name = f"{site_id}_c{cand_idx}_dyn_w_zp"
     shared_nodes: list[NodeProto] = [
         helper.make_node(
@@ -2756,6 +3209,7 @@ def _build_whole_site_int8_dynamic_candidate(
         )
     ]
     body_nodes: list[NodeProto] = []
+    extra_initializers: list[TensorProto] = []
     w_counter = 0
     lowered = 0
 
@@ -2786,28 +3240,80 @@ def _build_whole_site_int8_dynamic_candidate(
             body_nodes.append(cloned)
             continue
 
+        assert t is not None
         lowered += 1
         idx = w_counter
         w_counter += 1
-        src_w = w_name
-        if trans_b == 1:
-            t_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_t_{idx}"
-            t_recipe = WeightRecipe(op="w_transpose", inputs=(w_name,), params={"perm": [1, 0]})
-            recipe_table[t_name] = t_recipe
-            site_recipes[t_name] = t_recipe
-            src_w = t_name
-
-        w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_q_{idx}"
-        w_s_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_s_{idx}"
-        params = {"axis": 1, "qdq_safe": True}
-        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(src_w,), params=params)
-        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(src_w,), params=params)
-        recipe_table[w_q_name] = q_recipe
-        site_recipes[w_q_name] = q_recipe
-        recipe_table[w_s_name] = s_recipe
-        site_recipes[w_s_name] = s_recipe
-
         a_in = orig.input[0]
+        outer_a_name = local_to_outer_act.get(a_in, a_in)
+        w_eff = t.transpose(0, 1).contiguous() if trans_b == 1 else t
+        sq_scale: np.ndarray | None = None
+        if act_samples:
+            samples = act_samples.get(outer_a_name) or act_samples.get(a_in)
+            if samples:
+                act_max = _compute_per_channel_abs_max(samples, -1)
+                if act_max is not None:
+                    sq_scale = _compute_smoothquant_scales(act_max, w_eff.detach().cpu().numpy(), 0)
+
+        if sq_scale is not None:
+            inv_s = (1.0 / sq_scale).astype(np.float32)
+            inv_s_name = f"{site_id}_c{cand_idx}_n{idx}_sq_inv_s"
+            s_name = f"{site_id}_c{cand_idx}_n{idx}_sq_s_vec"
+            a_smooth = f"{site_id}_c{cand_idx}_n{idx}_a_sq"
+            if extra_outer_weights is not None:
+                extra_outer_weights[inv_s_name] = torch.from_numpy(inv_s.copy())
+                extra_outer_weights[s_name] = torch.from_numpy(sq_scale.astype(np.float32).copy())
+            else:
+                extra_initializers.append(numpy_helper.from_array(inv_s, name=inv_s_name))
+                extra_initializers.append(numpy_helper.from_array(sq_scale.astype(np.float32), name=s_name))
+            body_nodes.append(
+                helper.make_node(
+                    "Mul",
+                    inputs=[a_in, inv_s_name],
+                    outputs=[a_smooth],
+                    name=f"{site_id}_c{cand_idx}_n{idx}_sq_mul",
+                )
+            )
+            a_in = a_smooth
+            src_w = w_name
+            if trans_b == 1:
+                t_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_t_{idx}"
+                t_recipe = WeightRecipe(op="w_transpose", inputs=(w_name,), params={"perm": [1, 0]})
+                recipe_table[t_name] = t_recipe
+                site_recipes[t_name] = t_recipe
+                src_w = t_name
+            sm_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_sq_{idx}"
+            sm_recipe = WeightRecipe(op="w_scale", inputs=(src_w, s_name), params={"axis": 0})
+            recipe_table[sm_name] = sm_recipe
+            site_recipes[sm_name] = sm_recipe
+            w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_sq_q_{idx}"
+            w_s_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_sq_s_{idx}"
+            params = {"axis": 1, "qdq_safe": True}
+            q_recipe = WeightRecipe(op="w_quant_int8", inputs=(sm_name,), params=params)
+            s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(sm_name,), params=params)
+            recipe_table[w_q_name] = q_recipe
+            site_recipes[w_q_name] = q_recipe
+            recipe_table[w_s_name] = s_recipe
+            site_recipes[w_s_name] = s_recipe
+        else:
+            src_w = w_name
+            if trans_b == 1:
+                t_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_t_{idx}"
+                t_recipe = WeightRecipe(op="w_transpose", inputs=(w_name,), params={"perm": [1, 0]})
+                recipe_table[t_name] = t_recipe
+                site_recipes[t_name] = t_recipe
+                src_w = t_name
+
+            w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_q_{idx}"
+            w_s_name = f"__ponnx_w_{site_id}_c{cand_idx}_dyn_s_{idx}"
+            params = {"axis": 1, "qdq_safe": True}
+            q_recipe = WeightRecipe(op="w_quant_int8", inputs=(src_w,), params=params)
+            s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(src_w,), params=params)
+            recipe_table[w_q_name] = q_recipe
+            site_recipes[w_q_name] = q_recipe
+            recipe_table[w_s_name] = s_recipe
+            site_recipes[w_s_name] = s_recipe
+
         a_q = f"{site_id}_c{cand_idx}_n{idx}_a_q"
         a_s = f"{site_id}_c{cand_idx}_n{idx}_a_s"
         a_zp = f"{site_id}_c{cand_idx}_n{idx}_a_zp"
@@ -2870,7 +3376,7 @@ def _build_whole_site_int8_dynamic_candidate(
         name=f"{site_id}_c{cand_idx}_int8_dynamic",
         inputs=list(src_graph.input),
         outputs=list(src_graph.output),
-        initializer=[],
+        initializer=extra_initializers,
     )
 
 
@@ -2885,6 +3391,8 @@ def _build_whole_site_int8_static_qdq_candidate(
     act_input_names: Sequence[str] = (),
     act_ranges: Mapping[str, tuple[float, float]] | None = None,
     qdq_symmetry: str = "symmetric_per_channel",
+    act_samples: Mapping[str, Sequence[np.ndarray]] | None = None,
+    extra_outer_weights: dict[str, torch.Tensor] | None = None,
 ) -> GraphProto | None:
     """Build a static activation + per-channel weight INT8 QDQ candidate (for OpenVINO LPT / TRT)."""
     if not any(n.op_type in _INT8_QDQ_ELIGIBLE_OPS for n in src_graph.node):
@@ -2905,6 +3413,7 @@ def _build_whole_site_int8_static_qdq_candidate(
     act_qdq_cache: dict[str, str] = {}
     dq_nodes: list[NodeProto] = []
     body_nodes: list[NodeProto] = []
+    extra_initializers: list[TensorProto] = []
     w_counter = 0
     a_counter = 0
     asymmetric = qdq_symmetry in ("asymmetric_static", "symmetric_weight_asymmetric_act")
@@ -2927,13 +3436,181 @@ def _build_whole_site_int8_static_qdq_candidate(
             if t is not None and t.dtype == torch.float32:
                 axis = 0 if trans_entry is not None else _int8_qdq_weight_axis(orig, t)
                 if axis is not None:
-                    # Insert calibrated activation Q/DQ pair once per activation tensor.
                     a_name = orig.input[0]
+                    outer_a_name = local_to_outer_act.get(a_name, a_name)
+                    sq_scale: np.ndarray | None = None
+                    sq_samples: Sequence[np.ndarray] | None = None
+                    w_in_ch_axis = 0
+                    a_ch_axis = -1
+                    if act_samples:
+                        sq_samples = act_samples.get(outer_a_name) or act_samples.get(a_name)
+                        if sq_samples:
+                            if orig.op_type == "Conv":
+                                w_in_ch_axis = 1
+                                a_ch_axis = 1
+                            elif orig.op_type == "ConvTranspose":
+                                w_in_ch_axis = 0
+                                a_ch_axis = 1
+                            elif trans_entry is not None:
+                                w_in_ch_axis = 1
+                            elif orig.op_type == "Gemm":
+                                w_in_ch_axis = 1 if _gemm_attr_int(orig, "transB", 0) == 1 else 0
+                            act_max = _compute_per_channel_abs_max(sq_samples, a_ch_axis)
+                            if act_max is not None:
+                                sq_scale = _compute_smoothquant_scales(
+                                    act_max, t.detach().cpu().numpy(), w_in_ch_axis
+                                )
+
+                    if sq_scale is not None and sq_samples is not None:
+                        inv_s = (1.0 / sq_scale).astype(np.float32)
+                        inv_s_bcast = (
+                            inv_s.reshape(1, -1, *([1] * max(t.ndim - 2, 0)))
+                            if orig.op_type in ("Conv", "ConvTranspose")
+                            else inv_s
+                        )
+                        lo_s, hi_s = float("inf"), float("-inf")
+                        for sample in sq_samples:
+                            arr_f = np.asarray(sample, dtype=np.float32)
+                            if arr_f.size == 0 or not np.isfinite(arr_f).all():
+                                continue
+                            sm = arr_f * inv_s_bcast
+                            if np.isfinite(sm).all():
+                                lo_s = min(lo_s, float(sm.min()))
+                                hi_s = max(hi_s, float(sm.max()))
+                        if not (math.isfinite(lo_s) and math.isfinite(hi_s)):
+                            lo_s, hi_s = (act_ranges or {}).get(outer_a_name, (-1.0, 1.0))
+                        if asymmetric:
+                            lo_a = min(lo_s, 0.0)
+                            hi_a = max(hi_s, 0.0)
+                            a_scale_val = max((hi_a - lo_a) / 255.0, 1e-8)
+                            a_zp_arr = np.array(
+                                int(np.clip(round(-lo_a / a_scale_val), 0, 255)), dtype=np.uint8
+                            )
+                        else:
+                            a_scale_val = max(max(abs(lo_s), abs(hi_s)) / 127.0, 1e-8)
+                            a_zp_arr = np.array(0, dtype=np.int8)
+
+                        a_idx = a_counter
+                        a_counter += 1
+                        inv_s_name = f"{site_id}_c{cand_idx}_a{a_idx}_sq_inv_s"
+                        s_name = f"{site_id}_c{cand_idx}_a{a_idx}_sq_s_vec"
+                        a_sm_name = f"{site_id}_c{cand_idx}_a{a_idx}_sq_sm"
+                        a_s_name = f"{site_id}_c{cand_idx}_a{a_idx}_s"
+                        a_zp_name = f"{site_id}_c{cand_idx}_a{a_idx}_zp"
+                        a_q_name = f"{site_id}_c{cand_idx}_a{a_idx}_q"
+                        a_dq = f"{site_id}_c{cand_idx}_a{a_idx}_dq"
+                        if extra_outer_weights is not None:
+                            extra_outer_weights[inv_s_name] = torch.from_numpy(inv_s_bcast.copy())
+                            extra_outer_weights[s_name] = torch.from_numpy(sq_scale.astype(np.float32).copy())
+                        else:
+                            extra_initializers.append(numpy_helper.from_array(inv_s_bcast, name=inv_s_name))
+                            extra_initializers.append(numpy_helper.from_array(sq_scale.astype(np.float32), name=s_name))
+                        body_nodes.extend(
+                            [
+                                helper.make_node(
+                                    "Mul",
+                                    inputs=[a_name, inv_s_name],
+                                    outputs=[a_sm_name],
+                                    name=f"{site_id}_c{cand_idx}_a{a_idx}_sq_mul",
+                                ),
+                                helper.make_node(
+                                    "Constant",
+                                    inputs=[],
+                                    outputs=[a_s_name],
+                                    name=f"{site_id}_c{cand_idx}_a{a_idx}_s_const",
+                                    value=numpy_helper.from_array(
+                                        np.array(a_scale_val, dtype=np.float32), name=a_s_name
+                                    ),
+                                ),
+                                helper.make_node(
+                                    "Constant",
+                                    inputs=[],
+                                    outputs=[a_zp_name],
+                                    name=f"{site_id}_c{cand_idx}_a{a_idx}_zp_const",
+                                    value=numpy_helper.from_array(a_zp_arr, name=a_zp_name),
+                                ),
+                                helper.make_node(
+                                    "QuantizeLinear",
+                                    inputs=[a_sm_name, a_s_name, a_zp_name],
+                                    outputs=[a_q_name],
+                                    name=f"{site_id}_c{cand_idx}_a{a_idx}_q_node",
+                                ),
+                                helper.make_node(
+                                    "DequantizeLinear",
+                                    inputs=[a_q_name, a_s_name, a_zp_name],
+                                    outputs=[a_dq],
+                                    name=f"{site_id}_c{cand_idx}_a{a_idx}_dq_node",
+                                ),
+                            ]
+                        )
+                        cloned.input[0] = a_dq
+
+                        idx = w_counter
+                        w_counter += 1
+                        sm_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_{idx}"
+                        sm_recipe = WeightRecipe(
+                            op="w_scale",
+                            inputs=(w_name, s_name),
+                            params={"axis": w_in_ch_axis},
+                        )
+                        recipe_table[sm_name] = sm_recipe
+                        site_recipes[sm_name] = sm_recipe
+                        w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_q_{idx}"
+                        w_scale_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_s_{idx}"
+                        q_params = {"axis": axis, "qdq_safe": True}
+                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(sm_name,), params=q_params)
+                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(sm_name,), params=q_params)
+                        recipe_table[w_q_name] = q_recipe
+                        site_recipes[w_q_name] = q_recipe
+                        recipe_table[w_scale_name] = s_recipe
+                        site_recipes[w_scale_name] = s_recipe
+                        zp_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_zp"
+                        dq_out_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_out"
+                        num_channels = int(t.shape[axis])
+                        dq_nodes.extend(
+                            [
+                                helper.make_node(
+                                    "Constant",
+                                    inputs=[],
+                                    outputs=[zp_name],
+                                    name=f"{site_id}_c{cand_idx}_w{idx}_sqdq_zp_const",
+                                    value=numpy_helper.from_array(
+                                        np.zeros((num_channels,), dtype=np.int8), name=zp_name
+                                    ),
+                                ),
+                                helper.make_node(
+                                    "DequantizeLinear",
+                                    inputs=[w_q_name, w_scale_name, zp_name],
+                                    outputs=[dq_out_name],
+                                    name=f"{site_id}_c{cand_idx}_w{idx}_sqdq_dq",
+                                    axis=axis,
+                                ),
+                            ]
+                        )
+                        if trans_entry is not None:
+                            t_idx = len(t_cache)
+                            t_out_name = f"{site_id}_c{cand_idx}_w{t_idx}_sq_t"
+                            dq_nodes.append(
+                                helper.make_node(
+                                    "Transpose",
+                                    inputs=[dq_out_name],
+                                    outputs=[t_out_name],
+                                    name=f"{site_id}_c{cand_idx}_w{t_idx}_sq_transpose",
+                                    perm=trans_entry[1],
+                                )
+                            )
+                            t_cache[(dq_out_name, tuple(trans_entry[1]))] = t_out_name
+                            cloned.input[1] = t_out_name
+                        else:
+                            cloned.input[1] = dq_out_name
+                        body_nodes.append(cloned)
+                        continue
+
+                    # Insert calibrated activation Q/DQ pair once per activation tensor.
                     a_dq = act_qdq_cache.get(a_name)
                     if a_dq is None:
                         a_idx = a_counter
                         a_counter += 1
-                        outer_a_name = local_to_outer_act.get(a_name, a_name)
                         lo, hi = (act_ranges or {}).get(outer_a_name, (-1.0, 1.0))
                         if asymmetric:
                             # Anchor 0.0 inside [lo, hi] so uint8 zp stays in-range and never clips hi.
@@ -3050,8 +3727,518 @@ def _build_whole_site_int8_static_qdq_candidate(
         name=f"{site_id}_c{cand_idx}_int8_static_qdq",
         inputs=list(src_graph.input),
         outputs=list(src_graph.output),
-        initializer=[],
+        initializer=extra_initializers,
     )
+
+
+_PURE_CONST_FOLD_OPS: frozenset[str] = frozenset(
+    {
+        "Add",
+        "Sub",
+        "Mul",
+        "Div",
+        "Where",
+        "Equal",
+        "Reshape",
+        "Unsqueeze",
+        "Squeeze",
+        "Expand",
+        "Cast",
+        "Slice",
+        "Concat",
+        "Transpose",
+    }
+)
+_MAX_CONST_FOLD_BYTES = 16 * 1024 * 1024
+_SMOOTHQUANT_OUTLIER_RATIO = 4.0
+_SMOOTHQUANT_ALPHA = 0.5
+
+
+def _canon_hashable(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return tuple(sorted((str(k), _canon_hashable(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_canon_hashable(v) for v in value)
+    return value
+
+
+def _tensor_proto_raw_bytes(tp: TensorProto) -> bytes:
+    if tp.HasField("raw_data"):
+        return bytes(tp.raw_data)
+    if tp.data_location == TensorProto.EXTERNAL:
+        ext = tuple(sorted((e.key, e.value) for e in tp.external_data))
+        return repr(ext).encode("utf-8")
+    return numpy_helper.to_array(tp).tobytes()
+
+
+def _canonical_graph_signature(
+    graph: GraphProto,
+    recipe_table: Mapping[str, WeightRecipe] | None = None,
+) -> tuple[Any, ...]:
+    """Return a prefix-insensitive structural signature for candidate deduplication."""
+    name_map: dict[str, Any] = {vi.name: ("in", idx) for idx, vi in enumerate(graph.input)}
+    init_sigs: dict[str, Any] = {}
+    for init in graph.initializer:
+        init_sigs[init.name] = (
+            "init",
+            int(init.data_type),
+            tuple(int(d) for d in init.dims),
+            _tensor_proto_raw_bytes(init),
+        )
+
+    def _canon_recipe(name: str, seen: frozenset[str] = frozenset()) -> Any:
+        if recipe_table is None or name not in recipe_table or name in seen:
+            return ("ref", name)
+        rec = recipe_table[name]
+        nxt_seen = seen | {name}
+        return (
+            "recipe",
+            rec.op,
+            _canon_hashable(rec.params),
+            tuple(_canon_recipe(inp, nxt_seen) for inp in rec.inputs),
+        )
+
+    def _canon_name(name: str) -> Any:
+        if not name:
+            return ""
+        if name in name_map:
+            return name_map[name]
+        if name in init_sigs:
+            return init_sigs[name]
+        return _canon_recipe(name)
+
+    node_sigs: list[Any] = []
+    for n_idx, node in enumerate(graph.node):
+        canon_inputs = tuple(_canon_name(inp) for inp in node.input)
+        canon_attrs: list[Any] = []
+        for attr in sorted(node.attribute, key=lambda a: a.name):
+            if attr.type == onnx.AttributeProto.TENSOR:
+                canon_attrs.append(
+                    (
+                        attr.name,
+                        "tensor",
+                        int(attr.t.data_type),
+                        tuple(int(d) for d in attr.t.dims),
+                        _tensor_proto_raw_bytes(attr.t),
+                    )
+                )
+            elif attr.type == onnx.AttributeProto.INT:
+                canon_attrs.append((attr.name, "int", int(attr.i)))
+            elif attr.type == onnx.AttributeProto.INTS:
+                canon_attrs.append((attr.name, "ints", tuple(int(v) for v in attr.ints)))
+            elif attr.type == onnx.AttributeProto.FLOAT:
+                canon_attrs.append((attr.name, "float", float(attr.f)))
+            elif attr.type == onnx.AttributeProto.FLOATS:
+                canon_attrs.append((attr.name, "floats", tuple(float(v) for v in attr.floats)))
+            elif attr.type == onnx.AttributeProto.STRING:
+                canon_attrs.append((attr.name, "str", bytes(attr.s)))
+            elif attr.type == onnx.AttributeProto.STRINGS:
+                canon_attrs.append((attr.name, "strs", tuple(bytes(v) for v in attr.strings)))
+            else:
+                canon_attrs.append((attr.name, int(attr.type), attr.SerializeToString()))
+        for o_idx, out in enumerate(node.output):
+            if out:
+                name_map[out] = ("v", n_idx, o_idx)
+        node_sigs.append((node.domain, node.op_type, canon_inputs, len(node.output), tuple(canon_attrs)))
+
+    in_types = tuple(int(vi.type.tensor_type.elem_type) for vi in graph.input)
+    out_types = tuple(int(vo.type.tensor_type.elem_type) for vo in graph.output)
+    out_refs = tuple(_canon_name(vo.name) for vo in graph.output)
+    return (in_types, out_types, tuple(node_sigs), out_refs)
+
+
+def _node_int_attr(node: NodeProto, name: str, default: int | None = None) -> int | None:
+    for attr in node.attribute:
+        if attr.name == name:
+            return int(attr.i)
+    return default
+
+
+def _node_ints_attr(node: NodeProto, name: str) -> list[int] | None:
+    for attr in node.attribute:
+        if attr.name == name:
+            return [int(v) for v in attr.ints]
+    return None
+
+
+def _eval_const_node(
+    node: NodeProto,
+    const_env: Mapping[str, np.ndarray],
+    *,
+    max_output_bytes: int,
+) -> np.ndarray | None:
+    """Evaluate a single pure-constant ONNX node in numpy within *max_output_bytes*."""
+    op = node.op_type
+    inputs: list[np.ndarray | None] = [
+        const_env[inp] if inp else None for inp in node.input
+    ]
+
+    def _check_bytes(shape: tuple[int, ...], itemsize: int) -> bool:
+        numel = math.prod(shape) if shape else 1
+        return numel * itemsize <= max_output_bytes
+
+    try:
+        if op in ("Add", "Sub", "Mul", "Div", "Equal"):
+            if len(inputs) < 2 or inputs[0] is None or inputs[1] is None:
+                return None
+            a, b = inputs[0], inputs[1]
+            out_shape = np.broadcast_shapes(a.shape, b.shape)
+            itemsize = max(a.dtype.itemsize, b.dtype.itemsize)
+            if not _check_bytes(out_shape, itemsize):
+                return None
+            if op == "Add":
+                res = np.add(a, b)
+            elif op == "Sub":
+                res = np.subtract(a, b)
+            elif op == "Mul":
+                res = np.multiply(a, b)
+            elif op == "Div":
+                if np.issubdtype(a.dtype, np.integer) and np.issubdtype(b.dtype, np.integer):
+                    if np.any(b == 0):
+                        return None
+                    res = np.trunc(a / b).astype(a.dtype)
+                else:
+                    res = np.divide(a, b)
+            else:
+                res = np.equal(a, b)
+        elif op == "Where":
+            if len(inputs) < 3 or any(x is None for x in inputs[:3]):
+                return None
+            cond, x, y = inputs[0], inputs[1], inputs[2]
+            assert cond is not None and x is not None and y is not None
+            out_shape = np.broadcast_shapes(cond.shape, x.shape, y.shape)
+            itemsize = max(x.dtype.itemsize, y.dtype.itemsize)
+            if not _check_bytes(out_shape, itemsize):
+                return None
+            res = np.where(cond.astype(bool), x, y)
+        elif op == "Reshape":
+            if len(inputs) < 2 or inputs[0] is None or inputs[1] is None:
+                return None
+            data = inputs[0]
+            raw_shape = [int(d) for d in np.asarray(inputs[1]).reshape(-1).tolist()]
+            allowzero = _node_int_attr(node, "allowzero", 0) or 0
+            if allowzero == 0:
+                raw_shape = [
+                    int(data.shape[i]) if d == 0 and i < data.ndim else d
+                    for i, d in enumerate(raw_shape)
+                ]
+            res = data.reshape(tuple(raw_shape))
+        elif op == "Unsqueeze":
+            if not inputs or inputs[0] is None:
+                return None
+            data = inputs[0]
+            if len(inputs) >= 2 and inputs[1] is not None:
+                axes = [int(a) for a in np.asarray(inputs[1]).reshape(-1).tolist()]
+            else:
+                attr_axes = _node_ints_attr(node, "axes")
+                if attr_axes is None:
+                    return None
+                axes = attr_axes
+            out_rank = data.ndim + len(axes)
+            norm_axes = [a + out_rank if a < 0 else a for a in axes]
+            if len(set(norm_axes)) != len(norm_axes) or any(a < 0 or a >= out_rank for a in norm_axes):
+                return None
+            res = data
+            for ax in sorted(norm_axes):
+                res = np.expand_dims(res, axis=ax)
+        elif op == "Squeeze":
+            if not inputs or inputs[0] is None:
+                return None
+            data = inputs[0]
+            if len(inputs) >= 2 and inputs[1] is not None:
+                axes = [int(a) for a in np.asarray(inputs[1]).reshape(-1).tolist()]
+            else:
+                axes = _node_ints_attr(node, "axes") or []
+            if axes:
+                norm_axes = [a + data.ndim if a < 0 else a for a in axes]
+                if len(set(norm_axes)) != len(norm_axes) or any(a < 0 or a >= data.ndim for a in norm_axes):
+                    return None
+                res = np.squeeze(data, axis=tuple(norm_axes))
+            else:
+                res = np.squeeze(data)
+        elif op == "Expand":
+            if len(inputs) < 2 or inputs[0] is None or inputs[1] is None:
+                return None
+            data = inputs[0]
+            target_shape = tuple(int(d) for d in np.asarray(inputs[1]).reshape(-1).tolist())
+            out_shape = np.broadcast_shapes(data.shape, target_shape)
+            if not _check_bytes(out_shape, data.dtype.itemsize):
+                return None
+            res = np.broadcast_to(data, out_shape).copy()
+        elif op == "Cast":
+            if not inputs or inputs[0] is None:
+                return None
+            to_type = _node_int_attr(node, "to")
+            if to_type is None or to_type == TensorProto.BFLOAT16:
+                return None
+            np_dtype = helper.tensor_dtype_to_np_dtype(to_type)
+            if not _check_bytes(inputs[0].shape, np.dtype(np_dtype).itemsize):
+                return None
+            res = inputs[0].astype(np_dtype)
+        elif op == "Slice":
+            if not inputs or inputs[0] is None:
+                return None
+            data = inputs[0]
+            if len(inputs) >= 3 and inputs[1] is not None and inputs[2] is not None:
+                starts = [int(v) for v in np.asarray(inputs[1]).reshape(-1).tolist()]
+                ends = [int(v) for v in np.asarray(inputs[2]).reshape(-1).tolist()]
+                axes = (
+                    [int(v) for v in np.asarray(inputs[3]).reshape(-1).tolist()]
+                    if len(inputs) >= 4 and inputs[3] is not None
+                    else list(range(len(starts)))
+                )
+                steps = (
+                    [int(v) for v in np.asarray(inputs[4]).reshape(-1).tolist()]
+                    if len(inputs) >= 5 and inputs[4] is not None
+                    else [1] * len(starts)
+                )
+            else:
+                s_attr = _node_ints_attr(node, "starts")
+                e_attr = _node_ints_attr(node, "ends")
+                if s_attr is None or e_attr is None:
+                    return None
+                starts, ends = s_attr, e_attr
+                axes = _node_ints_attr(node, "axes") or list(range(len(starts)))
+                steps = [1] * len(starts)
+            if not (len(starts) == len(ends) == len(axes) == len(steps)):
+                return None
+            slices: list[slice] = [slice(None)] * data.ndim
+            for start, end, axis, step in zip(starts, ends, axes, steps):
+                if step == 0:
+                    return None
+                ax = axis + data.ndim if axis < 0 else axis
+                if ax < 0 or ax >= data.ndim:
+                    return None
+                dim_len = data.shape[ax]
+                s_val = start + dim_len if start < 0 else start
+                e_val = end + dim_len if end < 0 else end
+                if step > 0:
+                    s_val = max(0, min(s_val, dim_len))
+                    e_val = max(0, min(e_val, dim_len))
+                    slices[ax] = slice(s_val, e_val, step)
+                else:
+                    s_val = max(-1, min(s_val, dim_len - 1))
+                    e_val = max(-1, min(e_val, dim_len - 1))
+                    slices[ax] = slice(s_val, None if e_val == -1 else e_val, step)
+            res = np.ascontiguousarray(data[tuple(slices)])
+        elif op == "Concat":
+            valid_inputs = [arr for arr in inputs if arr is not None]
+            if not valid_inputs or len(valid_inputs) != len(inputs):
+                return None
+            axis = _node_int_attr(node, "axis", 0) or 0
+            ndim = valid_inputs[0].ndim
+            ax = axis + ndim if axis < 0 else axis
+            if ax < 0 or ax >= ndim:
+                return None
+            out_shape_list = list(valid_inputs[0].shape)
+            out_shape_list[ax] = sum(arr.shape[ax] for arr in valid_inputs)
+            if not _check_bytes(tuple(out_shape_list), valid_inputs[0].dtype.itemsize):
+                return None
+            res = np.concatenate(valid_inputs, axis=ax)
+        elif op == "Transpose":
+            if not inputs or inputs[0] is None:
+                return None
+            data = inputs[0]
+            perm = _node_ints_attr(node, "perm")
+            if perm is None:
+                perm = list(reversed(range(data.ndim)))
+            elif len(perm) != data.ndim:
+                return None
+            res = np.ascontiguousarray(np.transpose(data, axes=tuple(perm)))
+        else:
+            return None
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+    out_arr = np.ascontiguousarray(res)
+    if out_arr.nbytes > max_output_bytes:
+        return None
+    return out_arr
+
+
+def _fold_pure_constant_subgraphs(
+    graph: GraphProto,
+    *,
+    max_output_bytes: int = _MAX_CONST_FOLD_BYTES,
+) -> GraphProto:
+    """Fold pure-constant subgraphs into static inline initializers before FP16/BF16 casting.
+
+    Only evaluates nodes in ``_PURE_CONST_FOLD_OPS`` whose non-empty inputs all
+    originate from inline initializers or inline ``Constant`` nodes (never loads
+    external tensors or folds outputs exceeding *max_output_bytes*).
+    """
+    const_env: dict[str, np.ndarray] = {}
+    for init in graph.initializer:
+        if (
+            init.name
+            and init.data_location != TensorProto.EXTERNAL
+            and init.data_type != TensorProto.BFLOAT16
+        ):
+            const_env[init.name] = np.array(numpy_helper.to_array(init), copy=True)
+
+    const_node_idxs: set[int] = set()
+    for idx, node in enumerate(graph.node):
+        if node.op_type == "Constant" and node.domain in ("", "ai.onnx") and len(node.output) == 1 and node.output[0]:
+            for attr in node.attribute:
+                if (
+                    attr.name == "value"
+                    and attr.type == onnx.AttributeProto.TENSOR
+                    and attr.t.data_location != TensorProto.EXTERNAL
+                    and attr.t.data_type != TensorProto.BFLOAT16
+                ):
+                    const_env[node.output[0]] = np.array(numpy_helper.to_array(attr.t), copy=True)
+                    const_node_idxs.add(idx)
+                    break
+
+    if not const_env:
+        return graph
+
+    graph_output_names = {vo.name for vo in graph.output if vo.name}
+    folded_idxs: set[int] = set()
+    folded_outputs: dict[str, np.ndarray] = {}
+
+    changed = True
+    while changed:
+        changed = False
+        for idx, node in enumerate(graph.node):
+            if idx in folded_idxs or idx in const_node_idxs:
+                continue
+            if node.domain not in ("", "ai.onnx") or node.op_type not in _PURE_CONST_FOLD_OPS:
+                continue
+            if len(node.output) != 1 or not node.output[0]:
+                continue
+            out_name = node.output[0]
+            if out_name in graph_output_names:
+                continue
+            if not all(inp in const_env for inp in node.input if inp):
+                continue
+            val = _eval_const_node(node, const_env, max_output_bytes=max_output_bytes)
+            if val is None:
+                continue
+            const_env[out_name] = val
+            folded_outputs[out_name] = val
+            folded_idxs.add(idx)
+            changed = True
+
+    if not folded_idxs:
+        return graph
+
+    used_by_non_const: set[str] = set(graph_output_names)
+    for idx, node in enumerate(graph.node):
+        if idx in folded_idxs or idx in const_node_idxs:
+            continue
+        for inp in node.input:
+            if inp:
+                used_by_non_const.add(inp)
+
+    kept_nodes = [
+        node
+        for idx, node in enumerate(graph.node)
+        if idx not in folded_idxs
+        and not (idx in const_node_idxs and node.output[0] not in used_by_non_const)
+    ]
+
+    kept_initializers: list[TensorProto] = []
+    for init in graph.initializer:
+        if init.data_location == TensorProto.EXTERNAL or init.name in used_by_non_const:
+            init_copy = TensorProto()
+            init_copy.CopyFrom(init)
+            kept_initializers.append(init_copy)
+
+    existing_init_names = {init.name for init in kept_initializers}
+    for out_name, arr in folded_outputs.items():
+        if out_name in used_by_non_const and out_name not in existing_init_names:
+            kept_initializers.append(numpy_helper.from_array(np.ascontiguousarray(arr), name=out_name))
+            existing_init_names.add(out_name)
+
+    return helper.make_graph(
+        nodes=kept_nodes,
+        name=graph.name,
+        inputs=list(graph.input),
+        outputs=list(graph.output),
+        initializer=kept_initializers,
+        value_info=list(graph.value_info),
+    )
+
+
+def _compute_per_channel_abs_max(
+    samples: Sequence[np.ndarray],
+    channel_axis: int,
+) -> np.ndarray | None:
+    """Compute per-channel abs-max across calibration activation samples."""
+    abs_max: np.ndarray | None = None
+    for sample in samples:
+        arr = np.asarray(sample, dtype=np.float32)
+        if arr.size == 0 or arr.ndim == 0 or not np.isfinite(arr).all():
+            continue
+        ax = channel_axis + arr.ndim if channel_axis < 0 else channel_axis
+        if ax < 0 or ax >= arr.ndim:
+            continue
+        reduce_axes = tuple(i for i in range(arr.ndim) if i != ax)
+        ch_max = np.max(np.abs(arr), axis=reduce_axes) if reduce_axes else np.abs(arr)
+        if abs_max is None:
+            abs_max = ch_max.astype(np.float32, copy=True)
+        elif ch_max.shape == abs_max.shape:
+            abs_max = np.maximum(abs_max, ch_max)
+        else:
+            return None
+    return abs_max
+
+
+def _compute_smoothquant_scales(
+    act_max: np.ndarray,
+    w_arr: np.ndarray,
+    w_in_ch_axis: int,
+    *,
+    alpha: float = _SMOOTHQUANT_ALPHA,
+    outlier_ratio: float = _SMOOTHQUANT_OUTLIER_RATIO,
+) -> np.ndarray | None:
+    """Compute SmoothQuant (``alpha=0.5``) per-channel migration scales when outliers exist."""
+    if act_max.ndim != 1 or act_max.size == 0 or w_arr.ndim < 2:
+        return None
+    ax = w_in_ch_axis + w_arr.ndim if w_in_ch_axis < 0 else w_in_ch_axis
+    if ax < 0 or ax >= w_arr.ndim or w_arr.shape[ax] != act_max.shape[0]:
+        return None
+    abs_act = np.abs(act_max.astype(np.float32))
+    if not np.isfinite(abs_act).all():
+        return None
+    med = float(np.median(abs_act))
+    ratio = float(np.max(abs_act)) / max(med, 1e-8)
+    if ratio <= outlier_ratio:
+        return None
+    reduce_axes = tuple(i for i in range(w_arr.ndim) if i != ax)
+    w_max = np.max(np.abs(w_arr.astype(np.float32)), axis=reduce_axes)
+    a_pow = np.power(np.maximum(abs_act, 0.0), alpha)
+    w_pow = np.maximum(np.power(np.maximum(w_max, 0.0), 1.0 - alpha), 1e-5)
+    s = np.clip(a_pow / w_pow, 1e-3, 1e3).astype(np.float32)
+    return s if np.isfinite(s).all() else None
+
+
+def _quantize_smoothed_weight_qdq_safe(
+    w_torch: torch.Tensor,
+    scale_vec: np.ndarray,
+    w_in_ch_axis: int,
+    q_axis: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply SmoothQuant scale along *w_in_ch_axis* and quantize per *q_axis* (QDQ-safe)."""
+    from markat.quantization.ops import (
+        _per_out_channel_qdq_weight_amax,
+        _quantize_per_out_channel,
+    )
+
+    s_t = torch.from_numpy(np.ascontiguousarray(scale_vec, dtype=np.float32)).to(
+        dtype=w_torch.dtype, device=w_torch.device
+    )
+    view_shape = [1] * w_torch.ndim
+    ax = w_in_ch_axis + w_torch.ndim if w_in_ch_axis < 0 else w_in_ch_axis
+    view_shape[ax] = s_t.shape[0]
+    w_smoothed = w_torch * s_t.reshape(view_shape)
+    w_moved = w_smoothed.movedim(q_axis, 0).contiguous() if q_axis != 0 else w_smoothed
+    amax = _per_out_channel_qdq_weight_amax(w_moved)
+    w_scale = (amax / 127.0).clamp(min=1e-12).to(torch.float32)
+    q_moved = _quantize_per_out_channel(w_moved, w_scale, -127, 127)
+    w_q = q_moved.movedim(0, q_axis).contiguous() if q_axis != 0 else q_moved
+    return w_q, w_scale
 
 
 def _collect_fp16_norm_fp32_subgraph(
@@ -3136,15 +4323,18 @@ def _build_whole_site_precision_candidate(
     weight_names_set: set[str],
     act_ranges: Mapping[str, tuple[float, float]] | None = None,
     qdq_symmetry: str = "symmetric_per_channel",
+    act_samples: Mapping[str, Sequence[np.ndarray]] | None = None,
+    extra_outer_weights: dict[str, torch.Tensor] | None = None,
 ) -> GraphProto | None:
     """Build a whole-site FP16, BF16, weight-only INT8 QDQ, dynamic INT8, or static INT8 QDQ candidate.
 
     Float weights are lowered through ``w_cast_fp16`` / ``w_cast_bf16`` or
     ``w_transpose`` / ``w_quant_int8`` / ``w_quant_int8_scale`` recipes evaluated
-    once at materialization time. For FP16/BF16, float activation inputs are cast
-    once at site entry and float outputs once at site exit using canonical names so
-    :func:`markat.ponnx.materializer._eliminate_redundant_cast_pairs` collapses
-    boundary round-trips when adjacent sites pick the same reduced precision.
+    once at materialization time. For FP16/BF16, pure-constant subgraphs are
+    folded into static initializers before casting, and float activation inputs
+    are cast once at site entry and float outputs once at site exit using canonical
+    names so :func:`markat.ponnx.materializer._eliminate_redundant_cast_pairs`
+    collapses boundary round-trips when adjacent sites pick the same reduced precision.
     """
     if precision == "int8_qdq":
         return _build_whole_site_int8_qdq_candidate(
@@ -3163,6 +4353,9 @@ def _build_whole_site_precision_candidate(
             site_recipes=site_recipes,
             site_id=site_id,
             cand_idx=cand_idx,
+            act_input_names=act_input_names,
+            act_samples=act_samples,
+            extra_outer_weights=extra_outer_weights,
         )
     if precision == "int8_static_qdq":
         return _build_whole_site_int8_static_qdq_candidate(
@@ -3175,19 +4368,26 @@ def _build_whole_site_precision_candidate(
             act_input_names=act_input_names,
             act_ranges=act_ranges,
             qdq_symmetry=qdq_symmetry,
+            act_samples=act_samples,
+            extra_outer_weights=extra_outer_weights,
         )
     if precision not in ("fp16", "bf16"):
         return None
+    src_graph = _fold_pure_constant_subgraphs(src_graph)
     if not any(n.op_type in _PRECISION_COMPUTE_OPS for n in src_graph.node):
         return None
     if any(n.op_type in _PRECISION_UNSAFE_OPS for n in src_graph.node):
+        return None
+    if precision == "bf16" and any(
+        n.op_type in ("Conv", "ConvTranspose") for n in src_graph.node
+    ):
         return None
 
     target_onnx_dtype = TensorProto.FLOAT16 if precision == "fp16" else TensorProto.BFLOAT16
     recipe_op = "w_cast_fp16" if precision == "fp16" else "w_cast_bf16"
     act_set = set(act_input_names)
 
-    # Map input ValueInfo names and Constant outputs to known elem_types.
+    # Map input ValueInfo names, Initializers, and Constant outputs to known elem_types.
     _non_float_dtypes = frozenset(
         {
             TensorProto.BOOL,
@@ -3211,13 +4411,22 @@ def _build_whole_site_precision_candidate(
     input_elem_types = {
         vi.name: vi.type.tensor_type.elem_type for vi in src_graph.input
     }
-    const_elem_types: dict[str, int] = {}
+    const_elem_types: dict[str, int] = {
+        init.name: init.data_type for init in src_graph.initializer if init.name
+    }
     for node in src_graph.node:
         if node.op_type == "Constant" and node.output:
             for attr in node.attribute:
                 if attr.name == "value":
                     const_elem_types[node.output[0]] = attr.t.data_type
                     break
+        elif node.op_type == "ConstantOfShape" and node.output:
+            cos_dtype = TensorProto.FLOAT
+            for attr in node.attribute:
+                if attr.name == "value":
+                    cos_dtype = attr.t.data_type
+                    break
+            const_elem_types[node.output[0]] = cos_dtype
 
     def _is_non_float_tensor(name: str) -> bool:
         in_et = input_elem_types.get(name)
@@ -3235,6 +4444,10 @@ def _build_whole_site_precision_candidate(
         return data_idxs is not None and idx in data_idxs
 
     def _cast_fp32_tensor_proto(src_t: TensorProto) -> TensorProto:
+        if src_t.data_location == TensorProto.EXTERNAL:
+            raise ValueError(
+                f"Cannot inline-cast external TensorProto {src_t.name!r} without loading external data"
+            )
         arr = numpy_helper.to_array(src_t)
         cast_t = torch.from_numpy(np.array(arr, copy=True)).to(
             torch.float16 if precision == "fp16" else torch.bfloat16
@@ -3249,6 +4462,15 @@ def _build_whole_site_precision_candidate(
                 raw=True,
             )
         return numpy_helper.from_array(cast_t.numpy(), name=src_t.name)
+
+    def _tensor_overflows_fp16(src_t: TensorProto) -> bool:
+        if precision != "fp16" or src_t.data_location == TensorProto.EXTERNAL:
+            return False
+        if src_t.data_type != TensorProto.FLOAT:
+            return False
+        arr = np.asarray(numpy_helper.to_array(src_t), dtype=np.float32)
+        finite = arr[np.isfinite(arr)]
+        return bool(finite.size > 0 and np.any(np.abs(finite) > float(np.finfo(np.float16).max)))
 
     # Collect tensor names consumed directly as inputs of floating compute ops
     # (and multi-input float ops whose sibling inputs are not known non-float).
@@ -3341,9 +4563,10 @@ def _build_whole_site_precision_candidate(
                 site_recipes[r_name] = recipe
                 remap[inp] = r_name
 
-    # Collect tensor names that must remain FLOAT32 (e.g., Resize roi/scales inputs
-    # and RMSNorm variance-reduction constants under FP16).
+    # Collect tensor names that must remain FLOAT32 (e.g., Resize roi/scales inputs,
+    # RMSNorm variance-reduction constants, and FP16-overflowing constants like -1e9 masks).
     keep_fp32_names: set[str] = set()
+    fp16_overflow_names: set[str] = set()
     for orig in src_graph.node:
         if orig.op_type == "Resize":
             for idx_in in (1, 2):
@@ -3354,12 +4577,242 @@ def _build_whole_site_precision_candidate(
     if precision == "fp16":
         fp32_norm_node_idxs, fp32_norm_consts = _collect_fp16_norm_fp32_subgraph(src_graph.node)
         keep_fp32_names.update(fp32_norm_consts)
+        for init in src_graph.initializer:
+            if _tensor_overflows_fp16(init):
+                keep_fp32_names.add(init.name)
+                fp16_overflow_names.add(init.name)
+        for n_idx, orig in enumerate(src_graph.node):
+            if orig.op_type in ("Constant", "ConstantOfShape"):
+                for attr in orig.attribute:
+                    if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT and _tensor_overflows_fp16(attr.t):
+                        for o in orig.output:
+                            if o:
+                                keep_fp32_names.add(o)
+                                fp16_overflow_names.add(o)
+        if fp16_overflow_names:
+            for n_idx, orig in enumerate(src_graph.node):
+                if orig.op_type not in ("Constant", "ConstantOfShape") and any(
+                    inp in fp16_overflow_names for inp in orig.input
+                ):
+                    fp32_norm_node_idxs.add(n_idx)
+
+    # Track known element types so Cast(to=FLOAT) from int/bool/double or feeding FP32 nodes stays FP32.
+    _cast_preserve_source_dtypes = _non_float_dtypes | frozenset({TensorProto.DOUBLE})
+    known_elem_types: dict[str, int] = dict(input_elem_types)
+    known_elem_types.update(const_elem_types)
+    for w_name, wt in base_weights.items():
+        if w_name not in known_elem_types and wt.dtype in _TORCH_TO_ONNX_DTYPE:
+            known_elem_types[w_name] = _TORCH_TO_ONNX_DTYPE[wt.dtype]
+    for orig in src_graph.node:
+        op = orig.op_type
+        if op == "Cast" and orig.output and orig.output[0]:
+            for attr in orig.attribute:
+                if attr.name == "to":
+                    known_elem_types[orig.output[0]] = int(attr.i)
+                    break
+        elif op in ("Shape", "Size", "NonZero", "ArgMax", "ArgMin", "NonMaxSuppression") and orig.output and orig.output[0]:
+            known_elem_types[orig.output[0]] = TensorProto.INT64
+        elif op == "TopK" and len(orig.output) > 1 and orig.output[1]:
+            if orig.input and orig.input[0] in known_elem_types and orig.output[0]:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+            known_elem_types[orig.output[1]] = TensorProto.INT64
+        elif op == "MaxPool":
+            if orig.output and orig.output[0] and orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+            if len(orig.output) > 1 and orig.output[1]:
+                known_elem_types[orig.output[1]] = TensorProto.INT64
+        elif op == "Dropout":
+            if orig.output and orig.output[0] and orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+            if len(orig.output) > 1 and orig.output[1]:
+                known_elem_types[orig.output[1]] = TensorProto.BOOL
+        elif op == "Unique":
+            if orig.output and orig.output[0] and orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+            for out_idx in (1, 2, 3):
+                if len(orig.output) > out_idx and orig.output[out_idx]:
+                    known_elem_types[orig.output[out_idx]] = TensorProto.INT64
+        elif op in ("Equal", "Less", "Greater", "LessOrEqual", "GreaterOrEqual", "Not", "And", "Or", "Xor", "IsInf", "IsNaN") and orig.output and orig.output[0]:
+            known_elem_types[orig.output[0]] = TensorProto.BOOL
+        elif op == "OneHot" and orig.output and orig.output[0]:
+            if len(orig.input) > 2 and orig.input[2] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[2]]
+        elif op == "Multinomial" and orig.output and orig.output[0]:
+            dt_attr = TensorProto.INT32
+            for attr in orig.attribute:
+                if attr.name == "dtype":
+                    dt_attr = int(attr.i)
+                    break
+            known_elem_types[orig.output[0]] = dt_attr
+        elif op in ("RandomNormal", "RandomUniform") and orig.output and orig.output[0]:
+            dt_attr = TensorProto.FLOAT
+            for attr in orig.attribute:
+                if attr.name == "dtype":
+                    dt_attr = int(attr.i)
+                    break
+            known_elem_types[orig.output[0]] = dt_attr
+        elif op in ("RandomNormalLike", "RandomUniformLike") and orig.output and orig.output[0]:
+            dt_attr = None
+            for attr in orig.attribute:
+                if attr.name == "dtype":
+                    dt_attr = int(attr.i)
+                    break
+            if dt_attr is not None:
+                known_elem_types[orig.output[0]] = dt_attr
+            elif orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+        elif op == "EyeLike" and orig.output and orig.output[0]:
+            dt_attr = None
+            for attr in orig.attribute:
+                if attr.name == "dtype":
+                    dt_attr = int(attr.i)
+                    break
+            if dt_attr is not None:
+                known_elem_types[orig.output[0]] = dt_attr
+            elif orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+        elif op == "Range" and orig.output and orig.output[0]:
+            if orig.input and orig.input[0] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[0]]
+        elif op == "CastLike" and orig.output and orig.output[0]:
+            if len(orig.input) > 1 and orig.input[1] in known_elem_types:
+                known_elem_types[orig.output[0]] = known_elem_types[orig.input[1]]
+        elif op == "StringNormalizer" and orig.output and orig.output[0]:
+            known_elem_types[orig.output[0]] = TensorProto.STRING
+        elif op == "ConstantOfShape" and orig.output and orig.output[0]:
+            val_dt = TensorProto.FLOAT
+            for attr in orig.attribute:
+                if attr.name == "value":
+                    val_dt = attr.t.data_type
+                    break
+            known_elem_types[orig.output[0]] = val_dt
+        elif op == "Where" and orig.output and orig.output[0]:
+            src_dt = next(
+                (known_elem_types[inp] for inp in orig.input[1:3] if inp in known_elem_types),
+                None,
+            )
+            if src_dt is not None:
+                known_elem_types[orig.output[0]] = src_dt
+        elif op in (
+            "Identity",
+            "Gather",
+            "GatherElements",
+            "GatherND",
+            "Slice",
+            "Transpose",
+            "Reshape",
+            "Squeeze",
+            "Unsqueeze",
+            "Flatten",
+            "Expand",
+            "Tile",
+            "Concat",
+            "Pad",
+            "Split",
+        ):
+            src_dt = known_elem_types.get(orig.input[0]) if orig.input else None
+            if src_dt is not None:
+                for out_name in orig.output:
+                    if out_name:
+                        known_elem_types[out_name] = src_dt
+
+    # Propagate FP32-promoted Range nodes and their upstream Cast / Constant /
+    # ConstantOfShape inputs to a fixed point before the rewrite loop so Range
+    # arguments never round-trip through FP16.
+    producer_by_out: dict[str, int] = {}
+    for n_idx, orig in enumerate(src_graph.node):
+        for o in orig.output:
+            if o:
+                producer_by_out[o] = n_idx
+
+    fp32_norm_input_names: set[str] = set()
+    pre_fp32_norm_outputs: set[str] = set()
+    pre_preserved_cast_outputs: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for n_idx in fp32_norm_node_idxs:
+            for inp in src_graph.node[n_idx].input:
+                if inp and inp not in fp32_norm_input_names:
+                    fp32_norm_input_names.add(inp)
+                    changed = True
+            for o in src_graph.node[n_idx].output:
+                if o and o not in pre_fp32_norm_outputs:
+                    pre_fp32_norm_outputs.add(o)
+                    changed = True
+        for n_idx, orig in enumerate(src_graph.node):
+            if orig.op_type == "Cast":
+                orig_to_float = any(
+                    attr.name == "to" and attr.i == TensorProto.FLOAT for attr in orig.attribute
+                )
+                if not orig_to_float or n_idx in fp32_norm_node_idxs:
+                    continue
+                feeds_fp32 = any(
+                    o in keep_fp32_names or o in fp32_norm_input_names for o in orig.output
+                )
+                src_dt = known_elem_types.get(orig.input[0]) if orig.input else None
+                src_is_non_float = src_dt in _cast_preserve_source_dtypes or (
+                    bool(orig.input) and orig.input[0] in pre_fp32_norm_outputs
+                )
+                if feeds_fp32 or src_is_non_float:
+                    for o in orig.output:
+                        if o and o not in pre_preserved_cast_outputs:
+                            pre_preserved_cast_outputs.add(o)
+                            changed = True
+            elif orig.op_type == "Range" and n_idx not in fp32_norm_node_idxs:
+                if (
+                    any(
+                        inp in pre_fp32_norm_outputs
+                        or inp in pre_preserved_cast_outputs
+                        or inp in keep_fp32_names
+                        for inp in orig.input
+                        if inp
+                    )
+                    and not any(_is_non_float_tensor(inp) for inp in orig.input if inp)
+                ):
+                    fp32_norm_node_idxs.add(n_idx)
+                    changed = True
+        # Walk upstream from promoted Range nodes (and any newly kept Cast/Constant/ConstantOfShape)
+        # so their FP32 argument producers stay FP32 without downcast/upcast round-tripping.
+        worklist: list[str] = [
+            inp
+            for n_idx in fp32_norm_node_idxs
+            if src_graph.node[n_idx].op_type == "Range"
+            for inp in src_graph.node[n_idx].input
+            if inp and not _is_non_float_tensor(inp)
+        ]
+        seen_up: set[str] = set()
+        while worklist:
+            t_name = worklist.pop()
+            if t_name in seen_up:
+                continue
+            seen_up.add(t_name)
+            p_idx = producer_by_out.get(t_name)
+            if p_idx is None:
+                continue
+            p_node = src_graph.node[p_idx]
+            if p_node.op_type in ("Constant", "ConstantOfShape"):
+                if t_name not in keep_fp32_names:
+                    keep_fp32_names.add(t_name)
+                    changed = True
+            elif p_node.op_type == "Cast":
+                orig_to_float = any(
+                    attr.name == "to" and attr.i == TensorProto.FLOAT for attr in p_node.attribute
+                )
+                if orig_to_float:
+                    if t_name not in keep_fp32_names:
+                        keep_fp32_names.add(t_name)
+                        changed = True
+                    for up_inp in p_node.input:
+                        if up_inp and not _is_non_float_tensor(up_inp):
+                            worklist.append(up_inp)
 
     # Also rewrite Constant nodes with FLOAT tensor payloads.
     out_set = set(float_outputs)
     body_nodes: list[NodeProto] = []
     fp32_const_cast_outputs: dict[str, str] = {}
     fp32_norm_outputs: set[str] = set()
+    preserved_fp32_cast_outputs: set[str] = set()
     fp16_to_fp32_cache: dict[str, str] = {}
     fp32_to_fp16_cache: dict[str, str] = {}
     for n_idx, orig in enumerate(src_graph.node):
@@ -3368,12 +4821,29 @@ def _build_whole_site_precision_candidate(
         cloned.name = f"{site_id}_c{cand_idx}_{orig.name or f'op_{n_idx}'}_{precision}"
         is_fp32_norm = n_idx in fp32_norm_node_idxs
         if cloned.op_type == "Cast":
-            for attr in cloned.attribute:
-                if attr.name == "to" and attr.i == TensorProto.FLOAT:
-                    attr.i = target_onnx_dtype
+            feeds_fp32 = any(
+                o in keep_fp32_names or o in fp32_norm_input_names for o in orig.output
+            )
+            src_dt = known_elem_types.get(orig.input[0]) if orig.input else None
+            src_is_non_float = src_dt in _cast_preserve_source_dtypes or (
+                bool(orig.input) and orig.input[0] in fp32_norm_outputs
+            )
+            orig_to_float = any(attr.name == "to" and attr.i == TensorProto.FLOAT for attr in cloned.attribute)
+            if not is_fp32_norm and not feeds_fp32 and not src_is_non_float:
+                for attr in cloned.attribute:
+                    if attr.name == "to" and attr.i == TensorProto.FLOAT:
+                        attr.i = target_onnx_dtype
+            elif not is_fp32_norm and orig_to_float:
+                for o in orig.output:
+                    if o:
+                        preserved_fp32_cast_outputs.add(o)
         if cloned.op_type == "Constant" and not any(o in keep_fp32_names for o in orig.output):
             for attr in cloned.attribute:
-                if attr.name == "value" and attr.t.data_type == TensorProto.FLOAT:
+                if (
+                    attr.name == "value"
+                    and attr.t.data_type == TensorProto.FLOAT
+                    and attr.t.data_location != TensorProto.EXTERNAL
+                ):
                     attr.t.CopyFrom(_cast_fp32_tensor_proto(attr.t))
         if cloned.op_type == "ConstantOfShape" and not any(
             o in keep_fp32_names for o in orig.output
@@ -3389,13 +4859,16 @@ def _build_whole_site_precision_candidate(
                 cloned.attribute.append(
                     helper.make_attribute("value", _cast_fp32_tensor_proto(default_val))
                 )
-            elif value_attr.t.data_type == TensorProto.FLOAT:
+            elif (
+                value_attr.t.data_type == TensorProto.FLOAT
+                and value_attr.t.data_location != TensorProto.EXTERNAL
+            ):
                 value_attr.t.CopyFrom(_cast_fp32_tensor_proto(value_attr.t))
         if is_fp32_norm:
             for i, inp in enumerate(cloned.input):
                 if not inp:
                     continue
-                if inp in fp32_norm_outputs or inp in keep_fp32_names:
+                if inp in fp32_norm_outputs or inp in preserved_fp32_cast_outputs or inp in keep_fp32_names:
                     continue
                 if _is_non_float_tensor(inp):
                     continue
@@ -3423,7 +4896,16 @@ def _build_whole_site_precision_candidate(
                     fp32_norm_outputs.add(out)
         else:
             for i, inp in enumerate(cloned.input):
-                if inp in fp32_norm_outputs:
+                needs_downcast = (
+                    (
+                        inp in fp32_norm_outputs
+                        or inp in preserved_fp32_cast_outputs
+                    )
+                    and cloned.op_type != "Cast"
+                    and cloned.op_type != "Range"
+                    and not (cloned.op_type == "Resize" and i in (1, 2))
+                )
+                if needs_downcast:
                     dn_out = fp32_to_fp16_cache.get(inp)
                     if dn_out is None:
                         dn_out = f"{site_id}_c{cand_idx}_{inp}_norm_{precision}"
@@ -3443,6 +4925,7 @@ def _build_whole_site_precision_candidate(
                 elif (
                     _is_float_operand(cloned.op_type, i)
                     and inp in keep_fp32_names
+                    and inp not in fp16_overflow_names
                     and const_elem_types.get(inp) == TensorProto.FLOAT
                 ):
                     cast_out = fp32_const_cast_outputs.get(inp)
@@ -3478,12 +4961,25 @@ def _build_whole_site_precision_candidate(
             )
         )
 
+    new_initializers: list[TensorProto] = []
+    for init in src_graph.initializer:
+        if (
+            init.data_type == TensorProto.FLOAT
+            and init.data_location != TensorProto.EXTERNAL
+            and init.name not in keep_fp32_names
+        ):
+            new_initializers.append(_cast_fp32_tensor_proto(init))
+        else:
+            init_copy = TensorProto()
+            init_copy.CopyFrom(init)
+            new_initializers.append(init_copy)
+
     return helper.make_graph(
         nodes=[*entry_casts, *body_nodes, *exit_casts],
         name=f"{site_id}_c{cand_idx}_{precision}",
         inputs=list(src_graph.input),
         outputs=list(src_graph.output),
-        initializer=[],
+        initializer=new_initializers,
     )
 
 
@@ -3607,6 +5103,7 @@ def export_ponnx(
     num_workers: int | None = None,
     calibration_data: Sequence[Any] | None = None,
     probe_ep: bool = False,
+    portable: bool = False,
 ) -> tuple[ModelProto, ExportPonnXReport]:
     """Export a PyTorch model's e-graph Pareto frontier to a validated ``.ponnx`` ``ModelProto``.
 
@@ -3617,6 +5114,13 @@ def export_ponnx(
     node whose ``candidates[0]`` is the baseline subgraph and whose
     ``candidates[1..K-1]`` are Pareto-undominated alternatives referencing shared
     base weights and ``markat.weight_recipes``.
+
+    When ``probe_ep=True``, export-time filtering checks the 4 precision
+    families (``fp16``, ``bf16``, ``int8_dynamic``, and ``int8_qdq`` mapped from
+    ``supports_int8_static_qdq``). Finer capability flags such as
+    ``supports_conv_fp16``, ``supports_int8_per_channel``, and
+    ``supports_int8_asymmetric_qdq`` are enforced during
+    ``resolve_ponnx(..., probe_ep=True)``.
     """
     if max_k < 1:
         raise ValueError(f"max_k must be >= 1, got {max_k}")
@@ -3643,26 +5147,75 @@ def export_ponnx(
     cost_model = RooflineCostModel(profile.hardware)
     rules = _ponnx_rule_names()
     recipe_table: dict[str, WeightRecipe] = {}
+    extra_outer_weights: dict[str, torch.Tensor] = {}
     modules = dict(gm.named_modules())
 
-    if enable_precision_choices:
-        if precision_choices is not None:
+    _portable_precisions: tuple[str, ...] = ("fp16", "bf16", "int8_dynamic", "int8_static_qdq")
+    _precision_dialects: dict[str, str] = {
+        "fp16": "fp16",
+        "bf16": "bf16",
+        "int8_dynamic": "ort_dynamic_int8",
+        "int8_static_qdq": "static_qdq_int8",
+        "int8_qdq": "weight_only_qdq_int8",
+    }
+    _struct_precision_dialects: dict[str, str] = {
+        "fp16": "fp16_struct",
+        "bf16": "bf16_struct",
+        "int8_dynamic": "int8_dynamic_struct",
+        "int8_static_qdq": "static_qdq_int8_struct",
+        "int8_qdq": "weight_only_qdq_int8_struct",
+    }
+
+    effective_enable_precision = enable_precision_choices or portable
+    if effective_enable_precision:
+        if portable:
+            merged_precs = list(_portable_precisions)
+            if precision_choices is not None:
+                for prec in precision_choices:
+                    if prec not in merged_precs:
+                        merged_precs.append(prec)
+            resolved_prec_list = tuple(merged_precs)
+        elif precision_choices is not None:
             resolved_prec_list = tuple(precision_choices)
         else:
             resolved_prec_list = tuple(profile.ponnx_precision_candidates)
         if probe_ep:
             from markat.backends.probe import probe_ep_capabilities
 
-            probe_res = probe_ep_capabilities(profile.ep_name)
+            probe_res = probe_ep_capabilities(
+                profile.ep_name, opset_version=profile.opset_version
+            )
+            if not probe_res.active:
+                diag = "; ".join(probe_res.diagnostics)
+                raise RuntimeError(
+                    f"EP capability probe reported {profile.ep_name!r} inactive"
+                    + (f": {diag}" if diag else "")
+                )
             supported_set = set(probe_res.supported_precision_candidates)
+            if probe_res.supports_int8_static_qdq:
+                supported_set.add("int8_qdq")
             resolved_prec_list = tuple(p for p in resolved_prec_list if p in supported_set)
     else:
         resolved_prec_list = ()
 
-    use_static_qdq = max_k > 1 and enable_precision_choices and ("int8_static_qdq" in resolved_prec_list)
+    effective_max_k = (
+        max(max_k, 1 + 1 + 2 * len(resolved_prec_list)) if portable else max_k
+    )
+    use_static_qdq = (
+        effective_max_k > 1
+        and effective_enable_precision
+        and ("int8_static_qdq" in resolved_prec_list)
+    )
+    use_smoothquant_calib = (
+        effective_max_k > 1
+        and effective_enable_precision
+        and bool(calibration_data)
+        and ("int8_dynamic" in resolved_prec_list or "int8_static_qdq" in resolved_prec_list)
+    )
+    use_calib_stats = use_static_qdq or use_smoothquant_calib
     act_ranges: dict[str, tuple[float, float]] | None = None
     captured_site_inputs: dict[str, list[np.ndarray]] = {}
-    if use_static_qdq:
+    if use_calib_stats:
         capture_names = {name for site in site_specs for name in _expand_node_edge_names(_site_act_inputs(site))}
         calib_samples: list[tuple[Any, ...]] = [ex_tuple]
         if calibration_data:
@@ -3677,6 +5230,16 @@ def export_ponnx(
     group_cache: dict[
         tuple[str, tuple[Any, ...]],
         tuple[list[GraphProto], list[dict[str, Any]], list[str], list[tuple[str, WeightRecipe]]],
+    ] = {}
+    struct_template_cache: dict[
+        tuple[str, tuple[Any, ...]],
+        tuple[
+            GraphProto,
+            dict[str, Any],
+            list[tuple[GraphProto, dict[str, Any], list[float], set[str]]],
+            list[str],
+            list[tuple[str, WeightRecipe]],
+        ],
     ] = {}
     site_results: dict[str, _SiteExportResult] = {}
 
@@ -3706,7 +5269,7 @@ def export_ponnx(
             seen_cache_keys.add(cache_key)
             lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
             lifted_by_site[site.site_id] = lifted
-            if max_k > 1 and lifted.sink_cids:
+            if effective_max_k > 1 and lifted.sink_cids:
                 search_jobs.append((site.site_id, lifted))
 
     # Phase 2: Parallel GIL-released Rust e-graph saturation + Pareto-K search
@@ -3724,7 +5287,7 @@ def export_ponnx(
                     cost_model,
                     egraph_max_iterations=egraph_max_iterations,
                     egraph_node_limit=egraph_node_limit,
-                    max_k=max_k,
+                    max_k=effective_max_k,
                     max_expansions=max_expansions,
                     inner_threads=inner_threads,
                 )
@@ -3740,7 +5303,7 @@ def export_ponnx(
                 cost_model,
                 egraph_max_iterations=egraph_max_iterations,
                 egraph_node_limit=egraph_node_limit,
-                max_k=max_k,
+                max_k=effective_max_k,
                 max_expansions=max_expansions,
                 inner_threads=inner_threads,
             )
@@ -3757,7 +5320,7 @@ def export_ponnx(
         base_w_ex,
         cache_key,
     ) in prepared_sites:
-        if not use_static_qdq and cache_key in group_cache:
+        if not use_calib_stats and cache_key in group_cache:
             tmpl_graphs, tmpl_meta, tmpl_weights, tmpl_recipes = group_cache[cache_key]
             if len(tmpl_weights) == len(base_w_names):
                 weight_remap = dict(zip(tmpl_weights, base_w_names))
@@ -3784,118 +5347,191 @@ def export_ponnx(
                 )
                 continue
 
-        lifted = lifted_by_site.get(site.site_id)
-        if lifted is None:
-            lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
-
-        base_graph = _export_subgraph_to_onnx(
-            base_gm,
-            act_input_names,
-            base_w_names,
-            act_ex,
-            base_w_ex,
-            profile.opset_version,
-            f"{site.site_id}_c0",
-        )
-
-        candidates_graphs: list[GraphProto] = [base_graph]
-        candidate_meta: list[dict[str, Any]] = [
-            {"is_baseline": True, "cost_vec": [0.0, 0.0, 0.0, 0.0, 0.0], "exact": True, "expansions": 0}
-        ]
-
+        candidates_graphs: list[GraphProto]
+        candidate_meta: list[dict[str, Any]]
         site_recipes: dict[str, WeightRecipe] = {}
         struct_graphs: list[tuple[GraphProto, list[float], set[str]]] = []
-        base_out_types = [o.type.tensor_type.elem_type for o in base_graph.output]
-        if max_k > 1 and enable_precision_choices and resolved_prec_list:
-            n_prec = len(resolved_prec_list)
-            if max_k - 1 >= 2 * n_prec + 1:
-                struct_cap = max_k - 1 - 2 * n_prec
+        used_struct_template = False
+
+        if use_calib_stats and cache_key in struct_template_cache:
+            (
+                tmpl_base_graph,
+                tmpl_base_meta,
+                tmpl_struct_entries,
+                tmpl_weights,
+                tmpl_recipes,
+            ) = struct_template_cache[cache_key]
+            if len(tmpl_weights) == len(base_w_names):
+                weight_remap = dict(zip(tmpl_weights, base_w_names))
+                for r_idx, (tmpl_r_name, tmpl_r) in enumerate(tmpl_recipes):
+                    remapped_inputs = tuple(weight_remap.get(inp, inp) for inp in tmpl_r.inputs)
+                    site_r_name = f"__ponnx_w_{site.site_id}_{r_idx}"
+                    remapped_recipe = WeightRecipe(
+                        op=tmpl_r.op,
+                        inputs=remapped_inputs,
+                        params=dict(tmpl_r.params),
+                    )
+                    recipe_table[site_r_name] = remapped_recipe
+                    site_recipes[site_r_name] = remapped_recipe
+                    weight_remap[tmpl_r_name] = site_r_name
+                base_graph = _clone_and_remap_graph(
+                    tmpl_base_graph, weight_remap, f"{site.site_id}_c0"
+                )
+                candidates_graphs = [base_graph]
+                candidate_meta = [dict(tmpl_base_meta)]
+                for c_idx, (s_tmpl_graph, s_tmpl_meta, s_tmpl_cv, s_tmpl_weights) in enumerate(
+                    tmpl_struct_entries, start=1
+                ):
+                    remapped_s_graph = _clone_and_remap_graph(
+                        s_tmpl_graph, weight_remap, f"{site.site_id}_c{c_idx}"
+                    )
+                    remapped_s_weights = {weight_remap.get(w, w) for w in s_tmpl_weights}
+                    candidates_graphs.append(remapped_s_graph)
+                    candidate_meta.append(dict(s_tmpl_meta))
+                    struct_graphs.append((remapped_s_graph, list(s_tmpl_cv), remapped_s_weights))
+                used_struct_template = True
+
+        if not used_struct_template:
+            lifted = lifted_by_site.get(site.site_id)
+            if lifted is None:
+                lifted = _lift_site_to_egraph(gm, site, base_weights, modules=modules)
+
+            base_graph = _export_subgraph_to_onnx(
+                base_gm,
+                base_w_names,
+                act_ex,
+                base_w_ex,
+                profile.opset_version,
+                f"{site.site_id}_c0",
+                downcast_fp64_trig=not profile.supports_fp64_trig,
+            )
+
+            candidates_graphs = [base_graph]
+            base_meta: dict[str, Any] = {
+                "is_baseline": True,
+                "cost_vec": [0.0, 0.0, 0.0, 0.0, 0.0],
+                "exact": True,
+                "expansions": 0,
+            }
+            if portable:
+                base_meta["dialect"] = "fp32"
+            candidate_meta = [base_meta]
+
+            seen_graph_sigs: set[tuple[Any, ...]] = {
+                _canonical_graph_signature(base_graph, recipe_table)
+            }
+            base_out_types = [o.type.tensor_type.elem_type for o in base_graph.output]
+            if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
+                n_prec = len(resolved_prec_list)
+                if effective_max_k - 1 >= 2 * n_prec + 1:
+                    struct_cap = effective_max_k - 1 - 2 * n_prec
+                else:
+                    struct_cap = max(0, effective_max_k - 1 - n_prec)
             else:
-                struct_cap = max(0, max_k - 1 - n_prec)
-        else:
-            struct_cap = max(0, max_k - 1)
+                struct_cap = max(0, effective_max_k - 1)
 
-        if struct_cap > 0 and site.site_id in search_results:
-            island, pareto = search_results[site.site_id]
-            if island is not None and island.nodes and island.roots:
-                if pareto:
-                    candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
-                alt_candidates = list(pareto[1:])
-                if use_surrogate and len(alt_candidates) > 1:
-                    from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
+            if struct_cap > 0 and site.site_id in search_results:
+                island, pareto = search_results[site.site_id]
+                if island is not None and island.nodes and island.roots:
+                    if pareto:
+                        candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
+                    alt_candidates = list(pareto[1:])
+                    if use_surrogate and len(alt_candidates) > 1:
+                        from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
 
-                    alt_candidates = [
-                        cand
-                        for _, cand in sorted(
-                            enumerate(alt_candidates),
-                            key=lambda item: (
-                                float(
-                                    cost_surrogate.predict_delta(
-                                        SurrogateCostVec(*item[1].cost_vec)
-                                    )
+                        alt_candidates = [
+                            cand
+                            for _, cand in sorted(
+                                enumerate(alt_candidates),
+                                key=lambda item: (
+                                    float(
+                                        cost_surrogate.predict_delta(
+                                            SurrogateCostVec(*item[1].cost_vec)
+                                        )
+                                    ),
+                                    item[0],
                                 ),
-                                item[0],
-                            ),
-                        )
-                    ]
-                for c_idx, cand in enumerate(alt_candidates, start=1):
-                    if len(struct_graphs) >= struct_cap:
-                        break
-                    try:
-                        cand_recipes: dict[str, WeightRecipe] = {}
-                        cand_gm, cand_w_names, cand_act_ex, cand_w_ex = _materialize_candidate_fx(
-                            cand,
-                            island,
-                            lifted.eg,
-                            lifted.act_inputs,
-                            len(site.output_names),
-                            base_weights,
-                            cand_recipes,
-                            site.site_id,
-                            c_idx,
-                            opaque_fx_nodes=lifted.opaque_fx_nodes,
-                            modules=lifted.modules,
-                        )
-                        cand_graph = _export_subgraph_to_onnx(
-                            cand_gm,
-                            act_input_names,
-                            cand_w_names,
-                            cand_act_ex,
-                            cand_w_ex,
-                            profile.opset_version,
-                            f"{site.site_id}_c{c_idx}",
-                        )
-                        cand_out_types = [o.type.tensor_type.elem_type for o in cand_graph.output]
-                        if cand_out_types != base_out_types:
-                            continue
-                        site_recipes.update(cand_recipes)
-                        recipe_table.update(cand_recipes)
-                        candidates_graphs.append(cand_graph)
-                        cv_list = [float(x) for x in cand.cost_vec]
-                        struct_graphs.append((cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())))
-                        meta_entry: dict[str, Any] = {
-                            "is_baseline": False,
-                            "cost_vec": cv_list,
-                            "exact": bool(cand.exact),
-                            "expansions": int(cand.expansions),
-                        }
-                        if use_surrogate:
-                            from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
-
-                            meta_entry["surrogate_delta"] = float(
-                                cost_surrogate.predict_delta(
-                                    SurrogateCostVec(*cand.cost_vec)
-                                )
                             )
-                        candidate_meta.append(meta_entry)
-                    except (ValueError, RuntimeError):
-                        continue
-        elif site.site_id in search_results:
-            island, pareto = search_results[site.site_id]
-            if island is not None and island.nodes and island.roots and pareto:
-                candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
+                        ]
+                    for c_idx, cand in enumerate(alt_candidates, start=1):
+                        if len(struct_graphs) >= struct_cap:
+                            break
+                        try:
+                            cand_recipes: dict[str, WeightRecipe] = {}
+                            cand_gm, cand_w_names, cand_act_ex, cand_w_ex = _materialize_candidate_fx(
+                                cand,
+                                island,
+                                lifted.eg,
+                                lifted.act_inputs,
+                                len(site.output_names),
+                                base_weights,
+                                cand_recipes,
+                                site.site_id,
+                                c_idx,
+                                opaque_fx_nodes=lifted.opaque_fx_nodes,
+                                modules=lifted.modules,
+                            )
+                            cand_graph = _export_subgraph_to_onnx(
+                                cand_gm,
+                                cand_w_names,
+                                cand_act_ex,
+                                cand_w_ex,
+                                profile.opset_version,
+                                f"{site.site_id}_c{c_idx}",
+                                downcast_fp64_trig=not profile.supports_fp64_trig,
+                            )
+                            cand_out_types = [o.type.tensor_type.elem_type for o in cand_graph.output]
+                            if cand_out_types != base_out_types:
+                                continue
+                            cand_sig = _canonical_graph_signature(
+                                cand_graph, {**recipe_table, **cand_recipes}
+                            )
+                            if cand_sig in seen_graph_sigs:
+                                continue
+                            seen_graph_sigs.add(cand_sig)
+                            site_recipes.update(cand_recipes)
+                            recipe_table.update(cand_recipes)
+                            candidates_graphs.append(cand_graph)
+                            cv_list = [float(x) for x in cand.cost_vec]
+                            struct_graphs.append((cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())))
+                            meta_entry: dict[str, Any] = {
+                                "is_baseline": False,
+                                "cost_vec": cv_list,
+                                "exact": bool(cand.exact),
+                                "expansions": int(cand.expansions),
+                            }
+                            if portable:
+                                meta_entry["dialect"] = "fp32_struct"
+                            if use_surrogate:
+                                from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
 
-        if max_k > 1 and enable_precision_choices and resolved_prec_list:
+                                meta_entry["surrogate_delta"] = float(
+                                    cost_surrogate.predict_delta(
+                                        SurrogateCostVec(*cand.cost_vec)
+                                    )
+                                )
+                            candidate_meta.append(meta_entry)
+                        except (ValueError, RuntimeError):
+                            continue
+            elif site.site_id in search_results:
+                island, pareto = search_results[site.site_id]
+                if island is not None and island.nodes and island.roots and pareto:
+                    candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
+
+            if use_calib_stats and (not struct_graphs or base_w_names == lifted.weight_names):
+                tmpl_struct_list = [
+                    (s_g, dict(s_m), list(s_cv), set(s_w))
+                    for (s_g, s_cv, s_w), s_m in zip(struct_graphs, candidate_meta[1:])
+                ]
+                struct_template_cache[cache_key] = (
+                    base_graph,
+                    dict(candidate_meta[0]),
+                    tmpl_struct_list,
+                    list(base_w_names),
+                    list(site_recipes.items()),
+                )
+
+        if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
             # Always emit precision candidates on base_graph first so structural
             # alternatives can never starve FP16/BF16/INT8; if slots remain and
             # a structural candidate exists, also emit precision on that variant.
@@ -3907,10 +5543,16 @@ def export_ponnx(
                 prec_sources.append(("structural", s_graph, list(s_cv), s_weights))
 
             for src_label, src_graph, src_cv, src_weights in prec_sources:
-                if len(candidates_graphs) >= max_k:
+                if len(candidates_graphs) >= effective_max_k:
                     break
                 site_act_ranges = act_ranges
-                if use_static_qdq:
+                site_act_samples: dict[str, list[np.ndarray]] | None = (
+                    dict(captured_site_inputs) if use_smoothquant_calib and captured_site_inputs else None
+                )
+                if use_calib_stats:
+                    internal_samples: dict[str, list[np.ndarray]] | None = (
+                        {} if use_smoothquant_calib else None
+                    )
                     internal_ranges = _collect_onnx_internal_activation_ranges(
                         src_graph,
                         act_input_names,
@@ -3918,11 +5560,14 @@ def export_ponnx(
                         base_weights,
                         profile.opset_version,
                         recipe_table=recipe_table,
+                        capture_internal_samples=internal_samples,
                     )
                     if internal_ranges:
                         site_act_ranges = {**(act_ranges or {}), **internal_ranges}
+                    if internal_samples:
+                        site_act_samples = {**(site_act_samples or {}), **internal_samples}
                 for prec in resolved_prec_list:
-                    if len(candidates_graphs) >= max_k:
+                    if len(candidates_graphs) >= effective_max_k:
                         break
                     c_idx = len(candidates_graphs)
                     prec_graph = _build_whole_site_precision_candidate(
@@ -3937,6 +5582,8 @@ def export_ponnx(
                         weight_names_set=src_weights,
                         act_ranges=site_act_ranges,
                         qdq_symmetry=profile.qdq_symmetry,
+                        act_samples=site_act_samples if prec in ("int8_dynamic", "int8_static_qdq") else None,
+                        extra_outer_weights=extra_outer_weights,
                     )
                     if prec_graph is not None:
                         if prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq"):
@@ -3946,18 +5593,25 @@ def export_ponnx(
                             # Approximate 0.5x memory traffic and 0.5x compute pressure for Tensor Core/MXU.
                             prec_cv = [src_cv[0] * 0.5, src_cv[1] * 0.5, src_cv[2], src_cv[3], src_cv[4] * 0.5]
                         candidates_graphs.append(prec_graph)
-                        candidate_meta.append(
-                            {
-                                "is_baseline": False,
-                                "precision": prec,
-                                "precision_source": src_label,
-                                "cost_vec": prec_cv,
-                                "exact": True,
-                                "expansions": 0,
-                            }
-                        )
+                        prec_meta: dict[str, Any] = {
+                            "is_baseline": False,
+                            "precision": prec,
+                            "precision_source": src_label,
+                            "cost_vec": prec_cv,
+                            "exact": True,
+                            "expansions": 0,
+                        }
+                        if portable:
+                            prec_meta["dialect"] = (
+                                _struct_precision_dialects.get(prec, f"{prec}_struct")
+                                if src_label == "structural"
+                                else _precision_dialects.get(prec, prec)
+                            )
+                        candidate_meta.append(prec_meta)
 
-        if len(candidates_graphs) == 1 or base_w_names == lifted.weight_names:
+        if (not used_struct_template) and (
+            len(candidates_graphs) == 1 or base_w_names == lifted.weight_names
+        ):
             group_cache[cache_key] = (
                 candidates_graphs,
                 candidate_meta,
@@ -3988,13 +5642,42 @@ def export_ponnx(
                     sh, dt = _node_shape_dtype(item)
                     outer_outputs.append(_make_value_info(item.name, sh, dt))
 
-    base_initializers = [_tensor_to_proto(name, base_weights[name]) for name in sorted(base_weights)]
-    base_weight_bytes = sum(int(t.numel() * t.element_size()) for t in base_weights.values())
+    all_outer_weights: dict[str, torch.Tensor] = {**base_weights, **extra_outer_weights}
+    base_weight_bytes = sum(int(t.numel() * t.element_size()) for t in all_outer_weights.values())
 
-    ext_path_obj: Path | None = None
-    if external_data_path is not None:
-        ext_path_obj = Path(external_data_path)
-        _write_external_data(base_initializers, ext_path_obj)
+    ext_path_obj: Path | None = (
+        Path(external_data_path) if external_data_path is not None else None
+    )
+    out_path_obj: Path | None = Path(output_path) if output_path is not None else None
+    if out_path_obj is not None:
+        out_path_obj.parent.mkdir(parents=True, exist_ok=True)
+    if (
+        ext_path_obj is None
+        and out_path_obj is not None
+        and base_weight_bytes >= EXTERNAL_DATA_THRESHOLD_BYTES
+    ):
+        ext_path_obj = out_path_obj.with_name(f"{out_path_obj.name}.data")
+
+    if ext_path_obj is not None:
+        ext_location_override: str | None = None
+        if out_path_obj is not None:
+            try:
+                rel = ext_path_obj.resolve().relative_to(out_path_obj.parent.resolve())
+                ext_location_override = rel.as_posix()
+            except ValueError as exc:
+                raise ValueError(
+                    f"external_data_path {ext_path_obj} must reside under output_path directory {out_path_obj.parent}"
+                ) from exc
+        base_initializers = write_torch_weights_external(all_outer_weights, ext_path_obj)
+        if ext_location_override is not None:
+            for tp in base_initializers:
+                for entry in tp.external_data:
+                    if entry.key == "location":
+                        entry.value = ext_location_override
+    else:
+        base_initializers = [
+            _tensor_to_proto(name, all_outer_weights[name]) for name in sorted(all_outer_weights)
+        ]
 
     # Ensure every ChoiceGroup has uniform candidate menus across all its sites.
     # Sites sharing a structural choice_group_id can diverge when a precision
@@ -4002,7 +5685,16 @@ def export_ponnx(
     # existing IDs untouched whenever a group is already uniform.
     def _candidate_menu_sig(meta: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
         return tuple(
-            "baseline" if m.get("is_baseline") else str(m.get("precision", "struct"))
+            "baseline"
+            if m.get("is_baseline")
+            else ":".join(
+                str(part)
+                for part in (
+                    m.get("precision", "struct"),
+                    m.get("precision_source", ""),
+                    m.get("dialect", ""),
+                )
+            )
             for m in meta
         )
 
@@ -4069,10 +5761,7 @@ def export_ponnx(
     table = WeightRecipeTable(recipes=recipe_table, version=PONNX_VERSION)
     attach_weight_recipes(model_proto, table)
 
-    out_path_obj: Path | None = None
-    if output_path is not None:
-        out_path_obj = Path(output_path)
-        out_path_obj.parent.mkdir(parents=True, exist_ok=True)
+    if out_path_obj is not None:
         if ext_path_obj is None and estimate_proto_bytes(model_proto) >= EXTERNAL_DATA_THRESHOLD_BYTES:
             ext_path_obj = out_path_obj.with_name(f"{out_path_obj.name}.data")
             _write_external_data(base_initializers, ext_path_obj)
@@ -4084,7 +5773,7 @@ def export_ponnx(
         proto_bytes = estimate_proto_bytes(model_proto)
 
     ext_bytes = ext_path_obj.stat().st_size if ext_path_obj is not None and ext_path_obj.is_file() else 0
-    val_base_dir = ext_path_obj.parent if ext_path_obj is not None else (out_path_obj.parent if out_path_obj is not None else None)
+    val_base_dir = out_path_obj.parent if out_path_obj is not None else (ext_path_obj.parent if ext_path_obj is not None else None)
     validation = validate_ponnx(model_proto, raise_on_error=True, base_dir=val_base_dir)
 
     warm_start_priors: Any | None = None
@@ -4097,7 +5786,7 @@ def export_ponnx(
             else HardwareFingerprint.detect(ep_name=profile.name)
         )
         warm_start_priors = timing_cache.warm_start_priors(
-            model_proto, hw_fp, base_weights=base_weights
+            model_proto, hw_fp, provider_options=(), base_weights=all_outer_weights
         )
 
     report = ExportPonnXReport(
@@ -4106,7 +5795,7 @@ def export_ponnx(
         choice_group_count=len(distinct_groups),
         total_candidates=total_candidates,
         weight_recipe_count=len(table.recipes),
-        base_weight_count=len(base_weights),
+        base_weight_count=len(all_outer_weights),
         base_weight_bytes=base_weight_bytes,
         model_size_bytes=proto_bytes + ext_bytes,
         external_data_path=ext_path_obj,

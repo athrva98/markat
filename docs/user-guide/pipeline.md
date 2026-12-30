@@ -36,3 +36,8 @@ Control thread count via `MARKAT_EGRAPH_THREADS`, `num_threads=` on `EGraphEngin
 ## Verified Results
 
 See [Model Registry](../model_registry.md) for verified real-weight `.ponnx` ChoiceGraph speedups, numerical parity, and parallel compilation benchmarks across Tesla T4, NVIDIA L4, Google TPU `v5e1`, OpenVINO EP, and MLAS CPU — covering autonomous-vehicle perception/prediction/planning, vision, and dense-prediction models.
+
+## Deprecations & Migration
+
+- **`unified_egraph_mode=False` is deprecated** on `AlgebraicConfig`, `SimplificationConfig`, and `MarkatSimplifier.simplify` and emits a `DeprecationWarning`. Leave `unified_egraph_mode=True` (the default) to run the unified stratified Rust e-graph / `.ponnx` pipeline via `markat.export_ponnx` or `markat.simplify`.
+- **Direct external calls to legacy `markat.passes.*` functions** (`fold_affine_norms`, `fuse_horizontal_linears`, `fuse_horizontal_convs`, `eliminate_identities_and_cse`) are deprecated and emit a `DeprecationWarning`. Invoke `markat.simplify` or `markat.export_ponnx` instead of calling pass functions directly. (`lower_4d_linear_to_conv1x1`, `vectorize_sinusoidal_pe`, and `eliminate_aten_scalar_identities` have already been removed.)

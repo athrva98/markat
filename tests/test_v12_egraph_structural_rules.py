@@ -423,7 +423,7 @@ def test_structural_candidate_output_type_mismatch_dropped(monkeypatch: pytest.M
 
     def _patched_export(*args, **kwargs):
         graph = orig_export(*args, **kwargs)
-        prefix = args[6] if len(args) > 6 else kwargs.get("prefix", "")
+        prefix = args[5] if len(args) > 5 else kwargs.get("prefix", "")
         if not str(prefix).endswith("_c0"):
             graph.output[0].type.tensor_type.elem_type = TensorProto.INT64
         return graph

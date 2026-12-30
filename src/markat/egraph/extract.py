@@ -515,12 +515,7 @@ def _rust_solver(
     """
     from markat.egraph import _rs_bridge
 
-    module = _rs_bridge._rs
-    if module is None:
-        raise RuntimeError(
-            "markat._egraph_rs is not installed; build it with "
-            "`maturin develop --release` to use the e-graph engine"
-        )
+    module = _rs_bridge._require_rs_module(None)
     if max_peak_memory_bytes is None:
         (
             selection,
@@ -597,12 +592,7 @@ def canonical_dag_hash(
         )
     from markat.egraph import _rs_bridge
 
-    module = _rs_bridge._rs if backend is None else backend
-    if module is None:
-        raise RuntimeError(
-            "markat._egraph_rs is not installed; build it with "
-            "`maturin develop --release` to use the e-graph engine"
-        )
+    module = _rs_bridge._require_rs_module(backend)
     return int(
         module.canonical_dag_hash(
             island.num_classes,
@@ -647,12 +637,7 @@ def extract_pareto_k(
         raise ValueError("max_k and max_expansions must be non-negative")
     from markat.egraph import _rs_bridge
 
-    module = _rs_bridge._rs if backend is None else backend
-    if module is None:
-        raise RuntimeError(
-            "markat._egraph_rs is not installed; build it with "
-            "`maturin develop --release` to use the e-graph engine"
-        )
+    module = _rs_bridge._require_rs_module(backend)
     args: tuple[Any, ...] = (
         island.num_classes,
         [node.owner for node in island.nodes],

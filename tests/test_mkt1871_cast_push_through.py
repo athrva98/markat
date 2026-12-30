@@ -46,13 +46,16 @@ class _MiniStagedCNN(nn.Module):
         return self.s3(x)
 
 
-def _ort_opt_op_counts(model: onnx.ModelProto, td: str, name: str) -> Counter[str]:
+def _ort_opt_graph_and_counts(
+    model: onnx.ModelProto, td: str, name: str
+) -> tuple[onnx.ModelProto, Counter[str]]:
     opt_p = os.path.join(td, f"{name}_opt.onnx")
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     so.optimized_model_filepath = opt_p
     ort.InferenceSession(model.SerializeToString(), so, providers=["CPUExecutionProvider"])
-    return Counter(n.op_type for n in onnx.load(opt_p).graph.node)
+    opt_model = onnx.load(opt_p)
+    return opt_model, Counter(n.op_type for n in opt_model.graph.node)
 
 
 def test_cast_push_through_eliminates_interior_casts_and_preserves_ort_fusion() -> None:
@@ -79,15 +82,56 @@ def test_cast_push_through_eliminates_interior_casts_and_preserves_ort_fusion() 
     fp16_casts = sum(1 for n in m_fp16.graph.node if n.op_type == "Cast")
     assert fp16_casts == 2
 
-    # Executed-form assertion: ORT must keep Conv+Add fused with minimal ReorderInput/ReorderOutput
-    # (newer ORT emits 0 ReorderInput / <=1 ReorderOutput; older ORT on Python 3.10 emits 2 / 3).
+    # Executed-form assertion directly on Markat's unmodified emitted opset-19 FP16 artifact:
+    # materialize_onnx upgrades opset 18 -> 19 when FP16 tensors and Relu coexist so ORT CPU
+    # keeps all 7 Conv+Relu fused in com.microsoft.nchwc with zero Relu/Max inlining.
+    # Runtimes whose NchwcTransformer also lowers FP16 AveragePool to com.microsoft.nchwc
+    # (e.g., ORT 1.32.0) emit 0 ReorderInput, 1 ReorderOutput, 0 Add, and 1 Cast (+1 node);
+    # runtimes keeping FP16 AveragePool in default domain "" (e.g., ORT 1.23.2, 1.24.3)
+    # emit ReorderOutput -> AveragePool -> ReorderInput and unfused residual Add (+7 nodes).
+    base_opsets = [imp.version for imp in m_base.opset_import if imp.domain in ("", "ai.onnx")]
+    fp16_opsets = [imp.version for imp in m_fp16.opset_import if imp.domain in ("", "ai.onnx")]
+    assert base_opsets == [18]
+    assert fp16_opsets == [19]
     with tempfile.TemporaryDirectory() as td:
-        base_ops = _ort_opt_op_counts(m_base, td, "base")
-        fp16_ops = _ort_opt_op_counts(m_fp16, td, "fp16")
-        assert fp16_ops["ReorderInput"] <= 2
-        assert fp16_ops["ReorderOutput"] <= 3
-        assert fp16_ops["Add"] <= 2
-        assert sum(fp16_ops.values()) <= sum(base_ops.values()) + 3
+        _, base_ops = _ort_opt_graph_and_counts(m_base, td, "base")
+        fp16_opt, fp16_ops = _ort_opt_graph_and_counts(m_fp16, td, "fp16")
+        assert set(fp16_ops) <= {
+            "Conv",
+            "AveragePool",
+            "ReorderInput",
+            "ReorderOutput",
+            "Add",
+            "Cast",
+        }
+        assert fp16_ops["Conv"] == base_ops["Conv"] == 7
+        assert (
+            sum(
+                1
+                for n in fp16_opt.graph.node
+                if n.op_type == "Conv" and n.domain == "com.microsoft.nchwc"
+            )
+            == 7
+        )
+        assert fp16_ops["AveragePool"] == base_ops["AveragePool"] == 2
+        assert fp16_ops["Relu"] == 0
+        assert fp16_ops["Max"] == 0
+        assert fp16_ops["Cast"] <= 2
+        nchwc_pools = sum(
+            1
+            for n in fp16_opt.graph.node
+            if n.op_type == "AveragePool" and n.domain == "com.microsoft.nchwc"
+        )
+        if nchwc_pools == 2:
+            assert fp16_ops["ReorderInput"] == 0
+            assert fp16_ops["ReorderOutput"] == 1
+            assert fp16_ops["Add"] == 0
+            assert sum(fp16_ops.values()) <= sum(base_ops.values()) + 2
+        else:
+            assert fp16_ops["ReorderInput"] <= 2
+            assert fp16_ops["ReorderOutput"] <= 3
+            assert fp16_ops["Add"] <= 2
+            assert sum(fp16_ops.values()) <= sum(base_ops.values()) + 7
 
     sess = ort.InferenceSession(m_fp16.SerializeToString(), providers=["CPUExecutionProvider"])
     got = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]

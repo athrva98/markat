@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
@@ -12,6 +13,12 @@ import warnings
 
 if TYPE_CHECKING:
     from markat.backends.profiles import TargetBackendProfile
+
+_LEGACY_MODE_DEPRECATION_MSG = (
+    "unified_egraph_mode=False is deprecated and will be removed in a future release; "
+    "use unified_egraph_mode=True (.ponnx) pipeline."
+)
+
 
 def warn_legacy_pass_deprecated(pass_name: str, *, stacklevel: int = 3) -> None:
     """Emit a DeprecationWarning for direct external calls to legacy pass functions."""
@@ -123,6 +130,16 @@ class AlgebraicConfig:
     #: Tier 1 -> Tier 2 saturation -> extraction -> splice) without
     #: destructive external passes between ingest and extraction (MKT-1806).
     unified_egraph_mode: bool = True
+    _legacy_mode_warned: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not self.unified_egraph_mode and not self._legacy_mode_warned:
+            self._legacy_mode_warned = True
+            warnings.warn(
+                _LEGACY_MODE_DEPRECATION_MSG,
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
 
 @dataclass
@@ -143,13 +160,27 @@ class StructuralConfig:
     zero_threshold: float = 1e-7
 
 
+_DEFAULT_CANDIDATE_SCHEMES: tuple[QuantScheme, ...] = (
+    QuantScheme.FP32,
+    QuantScheme.BF16,
+    QuantScheme.INT8_STATIC_QDQ,
+    QuantScheme.INT8_DYNAMIC,
+    QuantScheme.INT8_WEIGHT_ONLY,
+)
+
+_UNSET_CANDIDATE_SCHEMES: Any = object()
+
+
 @dataclass
 class QuantizationConfig:
     """Settings for SmoothQuant/Hadamard outlier algebra and kinematic-safe quantization.
 
-    ``candidate_schemes`` lists the schemes a user is willing to consider. It is
-    filtered by the resolved target profile in ``SimplificationConfig``: a
-    scheme the target cannot legally export is dropped rather than planned.
+    ``candidate_schemes`` lists the schemes a user is willing to consider. When
+    omitted, ``SimplificationConfig`` with an explicit ``target_backend`` adopts
+    ``target_backend.allowed_schemes``. When explicitly supplied by the caller,
+    it is strictly intersected with the resolved target profile's
+    ``allowed_schemes`` (a scheme the target cannot legally export is dropped
+    rather than planned).
     """
 
     enabled: bool = True
@@ -159,13 +190,10 @@ class QuantizationConfig:
     # honoured -- the generic profile declares the scheme, so the profile
     # intersection in SimplificationConfig preserves them.
     candidate_schemes: list[QuantScheme] = field(
-        default_factory=lambda: [
-            QuantScheme.FP32,
-            QuantScheme.BF16,
-            QuantScheme.INT8_STATIC_QDQ,
-            QuantScheme.INT8_DYNAMIC,
-            QuantScheme.INT8_WEIGHT_ONLY,
-        ]
+        default=_UNSET_CANDIDATE_SCHEMES
+    )
+    _candidate_schemes_explicit: bool = field(
+        default=False, init=False, repr=False, compare=False
     )
     min_sqnr_db: float = 26.0
     max_relative_l2_error: float = 0.05
@@ -225,6 +253,20 @@ class QuantizationConfig:
     #: is strictly smaller than the measured bundle SQNR gap (monotonic,
     #: bounded to never skip FP32/terminal rungs).
     adaptive_guardrail_ladder: bool = True
+    #: MKT-1372: opt-in upfront energy-additive ``+10 * log10(G)`` dB rung-0
+    #: per-subgraph target floor uplift across ``G`` error-carrying hoisted
+    #: graphs. Defaults to ``False`` to preserve MKT-1378/1394 baseline
+    #: guardrail behavior and avoid unguarded regression on ill-conditioned
+    #: matched rollouts.
+    energy_additive_budget_split: bool = False
+
+    def __post_init__(self) -> None:
+        if self.candidate_schemes is _UNSET_CANDIDATE_SCHEMES:
+            self.candidate_schemes = list(_DEFAULT_CANDIDATE_SCHEMES)
+            self._candidate_schemes_explicit = False
+        else:
+            self.candidate_schemes = list(self.candidate_schemes)
+            self._candidate_schemes_explicit = True
 
 
 @dataclass
@@ -245,21 +287,62 @@ class SimplificationConfig:
     record_phase_wall_time: bool = False
     #: Mirror of ``AlgebraicConfig.unified_egraph_mode`` (MKT-1806).
     unified_egraph_mode: bool = True
-    #: Optional warm-start cache/surrogate/fingerprint for compile-time cost scoring (MKT-1827).
-    timing_cache: Any | None = None
+    #: Optional online cost surrogate for compile-time cost scoring (MKT-1827).
     cost_surrogate: Any | None = None
-    fingerprint: Any | None = None
 
     def __post_init__(self) -> None:
+        # Copy nested configs so resolving backend constraints never mutates caller instances.
+        self.robotics = copy.copy(self.robotics)
+        self.algebraic = copy.copy(self.algebraic)
+        self.structural = copy.copy(self.structural)
+        self.quantization = copy.copy(self.quantization)
+        self.quantization.candidate_schemes = list(self.quantization.candidate_schemes)
+        self.quantization.protected_module_patterns = list(
+            self.quantization.protected_module_patterns
+        )
+        self.quantization.protected_allowed_schemes = list(
+            self.quantization.protected_allowed_schemes
+        )
+        if self.quantization.output_channel_weights is not None:
+            self.quantization.output_channel_weights = list(
+                self.quantization.output_channel_weights
+            )
+
+        if not self.unified_egraph_mode:
+            self.algebraic.unified_egraph_mode = False
+            if not self.algebraic._legacy_mode_warned:
+                self.algebraic._legacy_mode_warned = True
+                warnings.warn(
+                    _LEGACY_MODE_DEPRECATION_MSG,
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+        elif not self.algebraic.unified_egraph_mode:
+            self.unified_egraph_mode = False
         if self.target_backend is not None:
             tb = self.target_backend
-            self.hardware = tb.hardware
+            self.hardware = copy.copy(tb.hardware)
             self.structural.rank_alignment = max(self.structural.rank_alignment, tb.tile_alignment)
             self.structural.min_block_sparsity = max(
                 self.structural.min_block_sparsity, tb.fmha_min_block_sparsity
             )
-            # An explicit target fully defines the legal scheme set.
-            self.quantization.candidate_schemes = list(tb.allowed_schemes)
+            if (
+                not self.quantization._candidate_schemes_explicit
+                and tuple(self.quantization.candidate_schemes) == _DEFAULT_CANDIDATE_SCHEMES
+            ):
+                self.quantization.candidate_schemes = list(tb.allowed_schemes)
+            else:
+                allowed = set(tb.allowed_schemes)
+                intersected = [
+                    scheme for scheme in self.quantization.candidate_schemes if scheme in allowed
+                ]
+                if not intersected:
+                    raise ValueError(
+                        f"No requested candidate_schemes {self.quantization.candidate_schemes!r} "
+                        f"are permitted by target backend {tb.name!r} "
+                        f"(allowed: {tb.allowed_schemes!r})"
+                    )
+                self.quantization.candidate_schemes = intersected
             if (
                 self.algebraic.egraph_max_peak_memory_bytes is None
                 and tb.max_peak_memory_bytes is not None
@@ -271,7 +354,15 @@ class SimplificationConfig:
         # plan a scheme (for example BF16) that the same default export refuses.
         from markat.backends.profiles import resolve_profile
 
-        allowed = set(resolve_profile(None).allowed_schemes)
-        self.quantization.candidate_schemes = [
+        default_profile = resolve_profile(None)
+        allowed = set(default_profile.allowed_schemes)
+        intersected = [
             scheme for scheme in self.quantization.candidate_schemes if scheme in allowed
         ]
+        if not intersected:
+            raise ValueError(
+                f"No requested candidate_schemes {self.quantization.candidate_schemes!r} "
+                f"are permitted by default profile {default_profile.name!r} "
+                f"(allowed: {default_profile.allowed_schemes!r})"
+            )
+        self.quantization.candidate_schemes = intersected

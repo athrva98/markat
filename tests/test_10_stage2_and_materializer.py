@@ -1,7 +1,7 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for Stage-2 parity fail-closed + CPU fallback and materializer cast guards."""
+"""Regression tests for Stage-2 parity fail-closed without CPU fallback and materializer cast guards."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper
 import onnxruntime as ort
+import pytest
 
 from markat.benchmark.oracle import LatencyStats
 from markat.ponnx.materializer import _eliminate_redundant_cast_pairs
@@ -70,7 +71,7 @@ def _make_two_cand_ponnx() -> onnx.ModelProto:
     return model
 
 
-def test_run_ort_outputs_falls_back_to_cpu_when_custom_provider_fails(monkeypatch) -> None:
+def test_run_ort_outputs_fails_closed_without_cpu_fallback(monkeypatch) -> None:
     model = helper.make_model(
         helper.make_graph(
             [helper.make_node("Identity", ["x"], ["y"])],
@@ -93,11 +94,9 @@ def test_run_ort_outputs_falls_back_to_cpu_when_custom_provider_fails(monkeypatc
 
     monkeypatch.setattr(ort, "InferenceSession", _flaky_session)
     x = np.array([3.0, 4.0], dtype=np.float32)
-    out = _run_ort_outputs(model, {"x": x}, providers=["FakeBrokenExecutionProvider"])
-    assert out is not None
-    assert len(out) == 1
-    assert np.allclose(out[0], x)
-    assert seen_providers == [["FakeBrokenExecutionProvider"], ["CPUExecutionProvider"]]
+    with pytest.raises(RuntimeError, match="FakeBrokenExecutionProvider"):
+        _run_ort_outputs(model, {"x": x}, providers=["FakeBrokenExecutionProvider"])
+    assert seen_providers == [["FakeBrokenExecutionProvider"]]
 
 
 def test_resolve_whole_graph_fails_closed_when_candidate_unverifiable(monkeypatch) -> None:
@@ -109,11 +108,13 @@ def test_resolve_whole_graph_fails_closed_when_candidate_unverifiable(monkeypatc
     )
 
     class _FasterBadOracle:
+        ep_name = "CPUExecutionProvider"
+
         def benchmark(self, model: onnx.ModelProto, input_feed: object, *, enable_profiling: bool = False) -> LatencyStats:
             is_bad = any(n.op_type == "Div" for n in model.graph.node)
             return _stats(1.0 if is_bad else 10.0)
 
-    def _fake_run(model: onnx.ModelProto, input_feed: object, providers=None):
+    def _fake_run(model: onnx.ModelProto, input_feed: object, providers=None, *, is_baseline: bool = False):
         if any(n.op_type == "Div" for n in model.graph.node):
             return None
         return [np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)]
@@ -209,5 +210,11 @@ def test_materializer_guards_mixed_pad_clip_pow_and_fp32_exit_suffix() -> None:
     ]
     g = helper.make_graph(nodes, "mixed_ops", [x_vi], [y_vi], inits)
     removed = _eliminate_redundant_cast_pairs(g)
-    assert removed == 0
-    assert len(g.node) == 12
+    # Pass C eliminates the standalone identity Cast(fp32 -> fp32), while the
+    # fp32 -> fp16 entry cast and mixed Pad / Clip / Pow boundaries stay intact.
+    node_names = {n.name for n in g.node}
+    assert removed == 1
+    assert "bad_exit_cast_fp16_to_fp32" not in node_names
+    assert "s1_entry_cast_fp32_to_fp16" in node_names
+    assert {"mixed_pad", "mixed_clip", "mixed_pow"} <= node_names
+    assert len(g.node) == 11

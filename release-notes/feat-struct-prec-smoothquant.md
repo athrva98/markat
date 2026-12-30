@@ -1,0 +1,4 @@
+### Added
+- Compose structural e-graph rewrites with precision dialects in portable `.ponnx` exports (`fp16_struct`, `int8_dynamic_struct`, `static_qdq_int8_struct`), keeping existing dialect names intact, deduplicating structurally identical candidates via canonical graph signatures, and preserving target EP legality filtering through the `precision` metadata tag.
+- Fold pure-constant subgraphs (`Add`, `Sub`, `Mul`, `Div`, `Where`, `Equal`, `Reshape`, `Unsqueeze`, `Squeeze`, `Expand`, `Cast`, `Slice`, `Concat`, `Transpose`) into static inline initializers before FP16/BF16 casting, with external-tensor and 16 MiB output byte-size guards.
+- Apply SmoothQuant (`alpha=0.5`) per-channel outlier migration inside `int8_dynamic` and `int8_static_qdq` candidate generation (and their `*_struct` counterparts) when calibration activation statistics exhibit `max(|act_ch|) / max(median(|act_ch|), eps) > 4.0`, leaving well-behaved layers untouched.

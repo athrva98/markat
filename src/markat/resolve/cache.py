@@ -9,9 +9,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import platform
+import tempfile
 from typing import Any
+import warnings
 
 import numpy as np
 import onnx
@@ -19,7 +23,12 @@ from onnx import ModelProto, TensorProto
 import onnxruntime as ort
 import torch
 
-from markat.benchmark.oracle import LatencyStats, OrtEpOracle, RuntimeOracle
+from markat.benchmark.oracle import (
+    LatencyStats,
+    OrtEpOracle,
+    RuntimeOracle,
+    iter_oracle_chain,
+)
 from markat.benchmark.runner import _has_external_data
 from markat.resolve.screener import (
     Stage1ScreeningResult,
@@ -47,6 +56,7 @@ _EP_CANONICAL_NAMES: dict[str, str] = {
 _ELEM_TYPE_NAMES: dict[int, str] = {
     TensorProto.FLOAT: "float32",
     TensorProto.FLOAT16: "float16",
+    TensorProto.BFLOAT16: "bfloat16",
     TensorProto.DOUBLE: "float64",
     TensorProto.INT8: "int8",
     TensorProto.UINT8: "uint8",
@@ -117,28 +127,142 @@ def _load_model_proto(model_path_or_proto: Path | str | ModelProto) -> ModelProt
     )
 
 
-def _stream_model_hash(model: ModelProto) -> str:
-    """Deterministically SHA-256 hash a ModelProto without hitting the 2 GiB protobuf limit."""
-    hasher = hashlib.sha256()
-    hasher.update(f"ir:{model.ir_version}".encode("utf-8"))
-    for opset in model.opset_import:
-        hasher.update(f"opset:{opset.domain}:{opset.version}".encode("utf-8"))
-    graph = model.graph
-    for vi in graph.input:
-        hasher.update(b"in:")
-        hasher.update(vi.SerializeToString(deterministic=True))
-    for vo in graph.output:
-        hasher.update(b"out:")
-        hasher.update(vo.SerializeToString(deterministic=True))
-    for node in graph.node:
-        hasher.update(b"nd:")
-        hasher.update(node.SerializeToString(deterministic=True))
-    for init in graph.initializer:
-        hasher.update(f"init:{init.name}:{init.data_type}:{list(init.dims)}:".encode("utf-8"))
-        if init.raw_data:
-            hasher.update(init.raw_data)
+def _hash_field(hasher: Any, tag: bytes, data: bytes) -> None:
+    hasher.update(tag)
+    hasher.update(len(data).to_bytes(8, "big"))
+    hasher.update(data)
+
+
+def _hash_str_field(hasher: Any, tag: bytes, text: str) -> None:
+    _hash_field(hasher, tag, text.encode("utf-8"))
+
+
+def _hash_tensor_proto(
+    hasher: Any,
+    tag: bytes,
+    tensor: TensorProto,
+    base_dir: Path | None,
+    stream_fn: Any,
+) -> None:
+    _hash_str_field(hasher, tag + b":name:", tensor.name)
+    _hash_str_field(hasher, tag + b":meta:", f"{tensor.data_type}:{list(tensor.dims)}:{tensor.data_location}")
+    if tensor.raw_data:
+        _hash_field(hasher, tag + b":raw:", tensor.raw_data)
+    elif (
+        tensor.data_location == TensorProto.EXTERNAL
+        and base_dir is not None
+        and stream_fn(hasher, tensor, base_dir)
+    ):
+        _hash_field(hasher, tag + b":ext:", b"streamed")
+    else:
+        _hash_field(hasher, tag + b":pb:", tensor.SerializeToString(deterministic=True))
+
+
+def _hash_sparse_tensor_proto(
+    hasher: Any,
+    tag: bytes,
+    sp: Any,
+    base_dir: Path | None,
+    stream_fn: Any,
+) -> None:
+    _hash_str_field(hasher, tag + b":dims:", str(list(sp.dims)))
+    _hash_tensor_proto(hasher, tag + b":val", sp.values, base_dir, stream_fn)
+    _hash_tensor_proto(hasher, tag + b":idx", sp.indices, base_dir, stream_fn)
+
+
+def _hash_node_proto(
+    hasher: Any,
+    node: Any,
+    base_dir: Path | None,
+    stream_fn: Any,
+) -> None:
+    _hash_str_field(hasher, b"nd:hdr:", f"{node.domain}:{node.op_type}:{node.name}")
+    for inp in node.input:
+        _hash_str_field(hasher, b"nd:in:", inp)
+    for out in node.output:
+        _hash_str_field(hasher, b"nd:out:", out)
+    _hash_str_field(hasher, b"nd:doc:", node.doc_string)
+    for attr in node.attribute:
+        _hash_str_field(hasher, b"nd:a:name:", f"{attr.name}:{attr.type}")
+        if attr.HasField("t"):
+            _hash_tensor_proto(hasher, b"nd:a:t", attr.t, base_dir, stream_fn)
+        elif attr.tensors:
+            for sub_t in attr.tensors:
+                _hash_tensor_proto(hasher, b"nd:a:ts", sub_t, base_dir, stream_fn)
+        elif attr.HasField("sparse_tensor"):
+            _hash_sparse_tensor_proto(hasher, b"nd:a:sp", attr.sparse_tensor, base_dir, stream_fn)
+        elif attr.sparse_tensors:
+            for sp in attr.sparse_tensors:
+                _hash_sparse_tensor_proto(hasher, b"nd:a:sps", sp, base_dir, stream_fn)
+        elif attr.HasField("g"):
+            _hash_graph_proto(hasher, attr.g, base_dir, stream_fn)
+        elif attr.graphs:
+            for sub_g in attr.graphs:
+                _hash_graph_proto(hasher, sub_g, base_dir, stream_fn)
         else:
-            hasher.update(init.SerializeToString(deterministic=True))
+            _hash_field(hasher, b"nd:a:pb:", attr.SerializeToString(deterministic=True))
+
+
+def _hash_graph_proto(
+    hasher: Any,
+    graph: Any,
+    base_dir: Path | None,
+    stream_fn: Any,
+) -> None:
+    _hash_str_field(hasher, b"g:name:", graph.name)
+    _hash_str_field(hasher, b"g:doc:", graph.doc_string)
+    for vi in graph.input:
+        _hash_field(hasher, b"in:", vi.SerializeToString(deterministic=True))
+    for vo in graph.output:
+        _hash_field(hasher, b"out:", vo.SerializeToString(deterministic=True))
+    for vi in graph.value_info:
+        _hash_field(hasher, b"vi:", vi.SerializeToString(deterministic=True))
+    for qa in graph.quantization_annotation:
+        _hash_field(hasher, b"qa:", qa.SerializeToString(deterministic=True))
+    for node in graph.node:
+        _hash_node_proto(hasher, node, base_dir, stream_fn)
+    for init in graph.initializer:
+        _hash_tensor_proto(hasher, b"init", init, base_dir, stream_fn)
+    for sp_init in graph.sparse_initializer:
+        _hash_sparse_tensor_proto(hasher, b"sp_init", sp_init, base_dir, stream_fn)
+
+
+def _stream_model_hash(model: ModelProto, *, base_dir: Path | None = None) -> str:
+    """Deterministically SHA-256 hash a ModelProto without hitting the 2 GiB protobuf limit."""
+    from markat.ponnx.external_data import stream_external_tensor_to_hash
+
+    hasher = hashlib.sha256()
+    _hash_str_field(hasher, b"ir:", str(model.ir_version))
+    _hash_str_field(hasher, b"pname:", model.producer_name)
+    _hash_str_field(hasher, b"pver:", model.producer_version)
+    _hash_str_field(hasher, b"dom:", model.domain)
+    _hash_str_field(hasher, b"mver:", str(model.model_version))
+    _hash_str_field(hasher, b"doc:", model.doc_string)
+    for opset in model.opset_import:
+        _hash_str_field(hasher, b"opset:d:", opset.domain)
+        _hash_str_field(hasher, b"opset:v:", str(opset.version))
+    for prop in model.metadata_props:
+        _hash_str_field(hasher, b"meta:k:", prop.key)
+        _hash_str_field(hasher, b"meta:v:", prop.value)
+    _hash_graph_proto(hasher, model.graph, base_dir, stream_external_tensor_to_hash)
+    for fn in model.functions:
+        _hash_str_field(hasher, b"fn:hdr:", f"{fn.domain}:{fn.name}:{fn.overload}:{fn.doc_string}")
+        for inp in fn.input:
+            _hash_str_field(hasher, b"fn:in:", inp)
+        for out in fn.output:
+            _hash_str_field(hasher, b"fn:out:", out)
+        for opset in fn.opset_import:
+            _hash_str_field(hasher, b"fn:opset:d:", opset.domain)
+            _hash_str_field(hasher, b"fn:opset:v:", str(opset.version))
+        for attr in fn.attribute:
+            _hash_str_field(hasher, b"fn:attr:", attr)
+        for ap in fn.attribute_proto:
+            _hash_field(hasher, b"fn:ap:", ap.SerializeToString(deterministic=True))
+        for prop in fn.metadata_props:
+            _hash_str_field(hasher, b"fn:meta:k:", prop.key)
+            _hash_str_field(hasher, b"fn:meta:v:", prop.value)
+        for node in fn.node:
+            _hash_node_proto(hasher, node, base_dir, stream_external_tensor_to_hash)
     return hasher.hexdigest()
 
 
@@ -150,8 +274,16 @@ def canonical_model_hash(model_path_or_proto: Path | str | ModelProto) -> str:
     )
 
     model = _load_model_proto(model_path_or_proto)
-    if estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES:
-        return _stream_model_hash(model)
+    base_dir = (
+        Path(model_path_or_proto).parent
+        if isinstance(model_path_or_proto, (Path, str))
+        else None
+    )
+    if (
+        estimate_proto_bytes(model) >= EXTERNAL_DATA_THRESHOLD_BYTES
+        or _has_external_data(model)
+    ):
+        return _stream_model_hash(model, base_dir=base_dir)
     payload = model.SerializeToString(deterministic=True)
     return hashlib.sha256(payload).hexdigest()
 
@@ -221,6 +353,87 @@ def _tensor_shape_and_dtype(value: Any) -> tuple[tuple[int, ...], str]:
     return tuple(int(d) for d in arr.shape), str(arr.dtype)
 
 
+def _normalize_provider_options(options: Any) -> tuple[tuple[str, str], ...]:
+    if not options:
+        return ()
+    if isinstance(options, Mapping):
+        return tuple(sorted((str(k), str(v)) for k, v in options.items()))
+    if isinstance(options, Sequence) and not isinstance(options, (str, bytes)):
+        pairs: list[tuple[str, str]] = []
+        for item in options:
+            if not isinstance(item, Sequence) or isinstance(item, (str, bytes)) or len(item) != 2:
+                raise ValueError(f"provider_options entries must be 2-tuples, got {item!r}")
+            pairs.append((str(item[0]), str(item[1])))
+        return tuple(sorted(pairs))
+    raise ValueError(
+        f"provider_options must be a mapping or sequence of pairs, got {type(options).__name__}"
+    )
+
+
+def _detect_tpu_device_name() -> str:
+    try:
+        import jax  # type: ignore[import-not-found]
+    except Exception:
+        return "tpu:unavailable"
+    try:
+        devices = jax.devices("tpu")
+    except Exception:
+        return "tpu:unavailable"
+    if not devices:
+        return "tpu:unavailable"
+    dev = devices[0]
+    kind = str(getattr(dev, "device_kind", "") or getattr(dev, "platform", "tpu")).strip()
+    return f"tpu:{kind}" if kind else "tpu:unknown"
+
+
+def _extract_provider_options_from_oracle(oracle: RuntimeOracle) -> tuple[tuple[str, str], ...]:
+    chain = iter_oracle_chain(oracle)
+    target: Any = chain[-1]
+
+    base_opts: list[tuple[str, str]] = []
+    providers = getattr(target, "providers", None)
+    if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
+        first = providers[0]
+        if isinstance(first, tuple) and len(first) == 2 and isinstance(first[1], Mapping):
+            base_opts.extend(_normalize_provider_options(first[1]))
+    else:
+        from markat.benchmark.oracle import JaxXlaOracle, RemoteHilOracle, TrtexecOracle
+
+        if isinstance(target, TrtexecOracle):
+            base_opts.extend(
+                _normalize_provider_options(
+                    {
+                        "extra_args": json.dumps(list(target.extra_args)),
+                        "timing_cache_file": str(target.timing_cache_file or ""),
+                        "trtexec_bin": str(target.trtexec_bin),
+                    }
+                )
+            )
+        elif isinstance(target, JaxXlaOracle):
+            base_opts.extend(
+                _normalize_provider_options(
+                    {
+                        "backend": str(target.backend or ""),
+                        "converter": str(target.converter),
+                    }
+                )
+            )
+        elif isinstance(target, RemoteHilOracle):
+            base_opts.extend(_normalize_provider_options({"target": str(target.target)}))
+        else:
+            opts = getattr(target, "provider_options", None)
+            if isinstance(opts, Mapping):
+                base_opts.extend(_normalize_provider_options(opts))
+
+    from markat.benchmark.runner import _extract_session_config_entries
+
+    session_cfg = _extract_session_config_entries(oracle)
+    if session_cfg:
+        for k, v in sorted(session_cfg.items()):
+            base_opts.append((f"__session_config__:{k}", v))
+    return _normalize_provider_options(base_opts)
+
+
 @dataclass(frozen=True)
 class HardwareFingerprint:
     """Deterministic hardware and execution-provider identity."""
@@ -251,12 +464,17 @@ class HardwareFingerprint:
         """Detect the current host hardware fingerprint for *ep_name*."""
         canonical_ep = canonical_ep_name(ep_name)
         resolved_version = ep_version or str(getattr(ort, "__version__", "unknown"))
-        cpu = platform.processor() or platform.node() or "unknown"
         os_name = platform.system() or "unknown"
         arch = platform.machine() or "unknown"
+        cpu = platform.processor() or arch or "unknown"
         if device_name is None:
-            if canonical_ep == "CUDAExecutionProvider" and torch.cuda.is_available():
+            if (
+                canonical_ep in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+                and torch.cuda.is_available()
+            ):
                 resolved_device = torch.cuda.get_device_name(0)
+            elif canonical_ep == "JaxXlaExecutionProvider":
+                resolved_device = _detect_tpu_device_name()
             elif canonical_ep == "CPUExecutionProvider":
                 resolved_device = "cpu"
             else:
@@ -310,6 +528,10 @@ class TimingCacheKey:
     ep_name: str
     ep_version: str
     device_fingerprint: str
+    provider_options: tuple[tuple[str, str], ...] = ()
+    warmup_iters: int = 0
+    timed_iters: int = 0
+    enable_profiling: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.subgraph_hash, str) or not self.subgraph_hash:
@@ -320,8 +542,17 @@ class TimingCacheKey:
             raise ValueError("ep_version must be a non-empty string")
         if not isinstance(self.device_fingerprint, str) or not self.device_fingerprint:
             raise ValueError("device_fingerprint must be a non-empty string")
+        if isinstance(self.warmup_iters, bool) or not isinstance(self.warmup_iters, int) or self.warmup_iters < 0:
+            raise ValueError(f"warmup_iters must be an integer >= 0, got {self.warmup_iters!r}")
+        if isinstance(self.timed_iters, bool) or not isinstance(self.timed_iters, int) or self.timed_iters < 0:
+            raise ValueError(f"timed_iters must be an integer >= 0, got {self.timed_iters!r}")
+        if not isinstance(self.enable_profiling, bool):
+            raise ValueError(f"enable_profiling must be a bool, got {self.enable_profiling!r}")
         object.__setattr__(
             self, "input_shapes", _normalize_input_shapes(self.input_shapes)
+        )
+        object.__setattr__(
+            self, "provider_options", _normalize_provider_options(self.provider_options)
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -335,17 +566,34 @@ class TimingCacheKey:
             "ep_name": self.ep_name,
             "ep_version": self.ep_version,
             "device_fingerprint": self.device_fingerprint,
+            "provider_options": [[k, v] for k, v in self.provider_options],
+            "warmup_iters": self.warmup_iters,
+            "timed_iters": self.timed_iters,
+            "enable_profiling": self.enable_profiling,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TimingCacheKey:
         """Deserialize a :class:`TimingCacheKey` from a dictionary."""
+        raw_warmup = data.get("warmup_iters", 0)
+        raw_timed = data.get("timed_iters", 0)
+        raw_prof = data.get("enable_profiling", False)
+        if isinstance(raw_warmup, bool) or not isinstance(raw_warmup, int) or raw_warmup < 0:
+            raise ValueError(f"warmup_iters must be an integer >= 0, got {raw_warmup!r}")
+        if isinstance(raw_timed, bool) or not isinstance(raw_timed, int) or raw_timed < 0:
+            raise ValueError(f"timed_iters must be an integer >= 0, got {raw_timed!r}")
+        if not isinstance(raw_prof, bool):
+            raise ValueError(f"enable_profiling must be a bool, got {raw_prof!r}")
         return cls(
             subgraph_hash=str(data["subgraph_hash"]),
             input_shapes=data["input_shapes"],
             ep_name=str(data["ep_name"]),
             ep_version=str(data["ep_version"]),
             device_fingerprint=str(data["device_fingerprint"]),
+            provider_options=_normalize_provider_options(data.get("provider_options", ())),
+            warmup_iters=raw_warmup,
+            timed_iters=raw_timed,
+            enable_profiling=raw_prof,
         )
 
     def cache_id(self) -> str:
@@ -482,9 +730,16 @@ class TimingCache:
 
     def _load_disk_entries(self) -> None:
         for path in sorted(self._entries_dir.glob("*.json")):
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            record = _CacheRecord.from_dict(raw)
-            self._index_record(record.key.cache_id(), record)
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                record = _CacheRecord.from_dict(raw)
+                self._index_record(record.key.cache_id(), record)
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                warnings.warn(
+                    f"Skipping corrupt timing cache entry {path}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
     def get(self, key: TimingCacheKey) -> LatencyStats | None:
         """Return cached :class:`LatencyStats` for *key*, or ``None`` on a miss."""
@@ -495,11 +750,19 @@ class TimingCache:
         if self.cache_dir is not None:
             path = self._entry_path(key_id)
             if path.is_file():
-                record = _CacheRecord.from_dict(
-                    json.loads(path.read_text(encoding="utf-8"))
-                )
-                self._index_record(key_id, record)
-                return record.stats
+                try:
+                    record = _CacheRecord.from_dict(
+                        json.loads(path.read_text(encoding="utf-8"))
+                    )
+                    self._index_record(key_id, record)
+                    return record.stats
+                except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                    warnings.warn(
+                        f"Ignoring corrupt timing cache entry {path}: {exc}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    return None
         return None
 
     def has(self, key: TimingCacheKey) -> bool:
@@ -514,7 +777,7 @@ class TimingCache:
         op_signature: Sequence[str] = (),
         metadata: Mapping[str, Any] | None = None,
     ) -> Path | None:
-        """Store *stats* under *key* in memory and on disk (when ``cache_dir`` is set)."""
+        """Store *stats* under *key* in memory and atomically on disk (when ``cache_dir`` is set)."""
         key_id = key.cache_id()
         record = _CacheRecord(
             key=key,
@@ -527,10 +790,25 @@ class TimingCache:
             return None
         self._entries_dir.mkdir(parents=True, exist_ok=True)
         path = self._entry_path(key_id)
-        path.write_text(
-            json.dumps(record.to_dict(), sort_keys=True, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        payload = json.dumps(record.to_dict(), sort_keys=True, indent=2) + "\n"
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self._entries_dir),
+                prefix=f".{key_id}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(payload)
+                tmp_file.flush()
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
         return path
 
     def size(self) -> int:
@@ -553,14 +831,18 @@ class TimingCache:
         *,
         ep_name: str | None = None,
         ep_version: str | None = None,
+        provider_options: Any = (),
+        match_any_provider_options: bool = False,
         base_weights: Mapping[str, Any] | None = None,
         candidates_by_group: Mapping[str, Sequence[ModelProto]] | None = None,
     ) -> WarmStartPriors:
         """Transfer candidate latency priors from cached runs onto *ponnx_model*.
 
         Matches each choice-group candidate in *ponnx_model* against cached
-        measurements on the same hardware/EP by exact ``subgraph_hash`` first,
-        then by exact ``op_signature``, and finally by op-type Jaccard overlap.
+        measurements on the same hardware/EP/provider_options strictly by exact
+        ``(subgraph_hash, input_shapes)`` equality. Defaults to exact empty
+        ``provider_options=()`` matching; pass
+        ``match_any_provider_options=True`` to explicitly wildcard options.
         """
         if isinstance(fingerprint, HardwareFingerprint):
             dev_fp = fingerprint.fingerprint_id()
@@ -571,11 +853,21 @@ class TimingCache:
             target_ep = ep_name
             target_ep_ver = ep_version
 
+        target_opts: tuple[tuple[str, str], ...] | None = (
+            None
+            if match_any_provider_options
+            else _normalize_provider_options(() if provider_options is None else provider_options)
+        )
+
         def _hw_matches(rec: _CacheRecord) -> bool:
             return (
                 rec.key.device_fingerprint == dev_fp
                 and (target_ep is None or rec.key.ep_name == target_ep)
                 and (target_ep_ver is None or rec.key.ep_version == target_ep_ver)
+                and (target_opts is None or rec.key.provider_options == target_opts)
+                and not rec.key.enable_profiling
+                and math.isfinite(rec.stats.p50_ms)
+                and rec.stats.p50_ms > 0.0
             )
 
         matching_records = [rec for rec in self._records.values() if _hw_matches(rec)]
@@ -631,79 +923,57 @@ def _predict_candidate_latency(
     by_op_signature: Mapping[tuple[str, ...], Mapping[str, _CacheRecord]] | None = None,
     hw_filter: Any | None = None,
 ) -> float | None:
+    """Match candidate latency strictly by exact ``(subgraph_hash, input_shapes)``."""
+    _ = by_op_signature
     if not records:
         return None
     cand_hash = canonical_model_hash(cand_model)
+    cand_shapes = extract_input_shapes(cand_model, None)
+    if not cand_shapes:
+        return None
     if by_subgraph_hash is not None:
         hash_bucket = by_subgraph_hash.get(cand_hash)
-        if hash_bucket:
-            exact_hash = [
-                rec.stats.p50_ms
-                for rec in hash_bucket.values()
-                if hw_filter is None or hw_filter(rec)
-            ]
-            if exact_hash:
-                return float(np.median(exact_hash))
-    else:
-        exact_hash = [
-            rec.stats.p50_ms for rec in records if rec.key.subgraph_hash == cand_hash
+        if not hash_bucket:
+            return None
+        exact_matches = [
+            rec.stats.p50_ms
+            for rec in hash_bucket.values()
+            if (hw_filter is None or hw_filter(rec))
+            and rec.key.input_shapes == cand_shapes
+            and not rec.key.enable_profiling
+            and math.isfinite(rec.stats.p50_ms)
+            and rec.stats.p50_ms > 0.0
         ]
-        if exact_hash:
-            return float(np.median(exact_hash))
-
-    cand_ops = extract_op_signature(cand_model)
-    if not cand_ops:
-        return None
-
-    if by_op_signature is not None:
-        sig_bucket = by_op_signature.get(cand_ops)
-        if sig_bucket:
-            exact_sig = [
-                rec.stats.p50_ms
-                for rec in sig_bucket.values()
-                if hw_filter is None or hw_filter(rec)
-            ]
-            if exact_sig:
-                return float(np.median(exact_sig))
     else:
-        exact_sig = [
-            rec.stats.p50_ms for rec in records if rec.op_signature == cand_ops
+        exact_matches = [
+            rec.stats.p50_ms
+            for rec in records
+            if rec.key.subgraph_hash == cand_hash
+            and rec.key.input_shapes == cand_shapes
+            and not rec.key.enable_profiling
+            and math.isfinite(rec.stats.p50_ms)
+            and rec.stats.p50_ms > 0.0
         ]
-        if exact_sig:
-            return float(np.median(exact_sig))
-
-    cand_set = set(cand_ops)
-    best_score = 0.0
-    best_latencies: list[float] = []
-    for rec in records:
-        if not rec.op_signature:
-            continue
-        rec_set = set(rec.op_signature)
-        union = cand_set | rec_set
-        if not union:
-            continue
-        jaccard = len(cand_set & rec_set) / len(union)
-        if jaccard > best_score:
-            best_score = jaccard
-            best_latencies = [rec.stats.p50_ms]
-        elif jaccard > 0.0 and jaccard == best_score:
-            best_latencies.append(rec.stats.p50_ms)
-
-    if best_score > 0.0 and best_latencies:
-        return float(np.median(best_latencies))
+    if exact_matches:
+        return float(np.median(exact_matches))
     return None
 
 
 def _infer_ep_from_oracle(oracle: RuntimeOracle) -> str:
-    ep_name = getattr(oracle, "ep_name", None)
-    if isinstance(ep_name, str) and ep_name.strip():
-        return canonical_ep_name(ep_name)
-    providers = getattr(oracle, "providers", None)
-    if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
-        first = providers[0]
-        if isinstance(first, tuple) and first:
-            return canonical_ep_name(str(first[0]))
-        return canonical_ep_name(str(first))
+    for obj in iter_oracle_chain(oracle):
+        if isinstance(obj, CachedRuntimeOracle):
+            fp_ep = str(obj.fingerprint.ep_name).strip()
+            if fp_ep:
+                return canonical_ep_name(fp_ep)
+        ep_name = getattr(obj, "ep_name", None)
+        if isinstance(ep_name, str) and ep_name.strip():
+            return canonical_ep_name(ep_name)
+        providers = getattr(obj, "providers", None)
+        if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)) and providers:
+            first = providers[0]
+            if isinstance(first, tuple) and first:
+                return canonical_ep_name(str(first[0]))
+            return canonical_ep_name(str(first))
     return "CPUExecutionProvider"
 
 
@@ -737,6 +1007,19 @@ class CachedRuntimeOracle:
         """Return cached :class:`LatencyStats` on hit or measure via wrapped oracle."""
         model = _load_model_proto(model_path_or_proto)
         serialized_payload: bytes | None = None
+        is_path = isinstance(model_path_or_proto, (Path, str))
+        has_ext = _has_external_data(model)
+        if has_ext and not is_path:
+            # External-data ModelProto without base_dir cannot have tensor
+            # content hashed reliably; bypass caching rather than collide keys.
+            self.misses += 1
+            return self.oracle.benchmark(
+                model,
+                input_feed,
+                warmup_iters=warmup_iters,
+                timed_iters=timed_iters,
+                enable_profiling=enable_profiling,
+            )
         if isinstance(model_path_or_proto, ModelProto):
             from markat.ponnx.materializer import (
                 EXTERNAL_DATA_THRESHOLD_BYTES,
@@ -749,13 +1032,17 @@ class CachedRuntimeOracle:
                 serialized_payload = model.SerializeToString(deterministic=True)
                 subgraph_hash = hashlib.sha256(serialized_payload).hexdigest()
         else:
-            subgraph_hash = canonical_model_hash(model)
+            subgraph_hash = canonical_model_hash(model_path_or_proto)
         key = TimingCacheKey(
             subgraph_hash=subgraph_hash,
             input_shapes=extract_input_shapes(model, input_feed),
             ep_name=self.fingerprint.ep_name,
             ep_version=self.fingerprint.ep_version,
             device_fingerprint=self.fingerprint.fingerprint_id(),
+            provider_options=_extract_provider_options_from_oracle(self.oracle),
+            warmup_iters=int(warmup_iters),
+            timed_iters=int(timed_iters),
+            enable_profiling=bool(enable_profiling),
         )
         cached = self.cache.get(key)
         if cached is not None:
@@ -764,10 +1051,12 @@ class CachedRuntimeOracle:
 
         self.misses += 1
         oracle_arg: Any = model
-        if (
+        if is_path and has_ext:
+            oracle_arg = model_path_or_proto
+        elif (
             serialized_payload is not None
             and isinstance(self.oracle, OrtEpOracle)
-            and not _has_external_data(model)
+            and not has_ext
         ):
             oracle_arg = serialized_payload
         stats = self.oracle.benchmark(

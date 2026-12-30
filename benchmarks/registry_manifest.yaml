@@ -1,0 +1,964 @@
+schema: markat-registry-manifest/v1
+# Declarative release verification manifest for every runnable real-weight model
+# tracked in docs/model_registry.md.
+#
+# Required fields per model entry:
+#   key               unique identifier used in proof shards & docs rendering
+#   repo              Hugging Face repo ID or upstream source identifier
+#   domain            workload domain label
+#   loader            loader family dispatched by scripts/release_registry_gate.py
+#   input_shape       static example input tensor shape (list of positive ints)
+#   min_sqnr_db       strict executed-output SQNR floor (dB) vs FP32 reference
+#   min_cosine        strict executed-output cosine similarity floor vs FP32 reference
+#   required_backends subset of [cuda, trt, openvino, cpu, tpu]
+#   colab_gpu         Google Colab GPU tier for remote execution (T4, L4, G4, A100, or H100)
+#   notes             exact checkpoint/submodule/runtime physics notes
+
+models:
+  # --- Section 1: Autonomous Vehicle Perception, Prediction & ML Planning ---
+  - key: wayformer_perceiver_b16
+    repo: GALLERVICH/WayFormer-head
+    domain: av_prediction
+    loader: av_wayformer
+    input_shape: [16, 192, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "brier_fde=1.45.ckpt, 2 trained self-attn+FFN blocks, B=16, L=192, D=256"
+
+  - key: wayformer_perceiver_b64
+    repo: GALLERVICH/WayFormer-head
+    domain: av_prediction
+    loader: av_wayformer
+    input_shape: [64, 192, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "brier_fde=1.45.ckpt, 2 trained self-attn+FFN blocks, B=64, L=192, D=256"
+
+  - key: sparsedrive_backbone
+    repo: hous-lab/sparsedrive-trt-edge
+    domain: av_backbone
+    loader: av_onnx
+    input_shape: [6, 3, 384, 704]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "sparsedrive_backbone.onnx (175 nodes), direct ONNX-to-.ponnx import"
+
+  - key: hivt_mlp_decoder_n512
+    repo: ZikangZhou/HiVT
+    domain: av_prediction
+    loader: av_hivt_decoder
+    input_shape: [512, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "HiVT MLPDecoder, N=512, C=256, K=6, T=30"
+
+  - key: hivt_temporal_encoder
+    repo: ZikangZhou/HiVT
+    domain: av_prediction
+    loader: av_hivt_temporal
+    input_shape: [20, 256, 128]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "HiVT TemporalEncoder stack, T=20, N=256, C=128, L=4"
+
+  - key: qcnet_mlp_layer_n4096
+    repo: ZikangZhou/QCNet
+    domain: av_prediction
+    loader: av_qcnet_mlp
+    input_shape: [4096, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "QCNet MLPLayer, N=4096, 256->1024->256"
+
+  - key: diffusion_planner_encoder
+    repo: AutowareFoundation/diffusion_planner
+    domain: av_planning
+    loader: av_onnx
+    input_shape: [1]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "diffusion_planner_encoder.onnx (1,530 nodes, 28.8 MB); multi-input ONNX (input_shape [1] is a schema placeholder, real feeds are derived from ONNX graph inputs)"
+
+  - key: bevformer_tiny
+    repo: AXERA-TECH/bevformer
+    domain: av_perception
+    loader: av_onnx
+    input_shape: [1, 6, 3, 480, 800]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "bevformer_tiny_fixed.onnx (1,450 nodes), multi-stage max_chunk_nodes=64"
+
+  - key: uniad_stage6
+    repo: PeterBaker/uniad-trt-model
+    domain: av_planning
+    loader: av_onnx
+    input_shape: [1]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "stage6.onnx (366 nodes, 12.9 MB); multi-input ONNX (input_shape [1] is a schema placeholder, real feeds are derived from ONNX graph inputs)"
+
+  - key: qcnet_mlp_layer_n2048
+    repo: ZikangZhou/QCNet
+    domain: av_prediction
+    loader: av_qcnet_mlp
+    input_shape: [2048, 128]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "QCNet MLPLayer, N=2048, 128->512->128"
+
+  - key: hivt_mlp_decoder_n128
+    repo: ZikangZhou/HiVT
+    domain: av_prediction
+    loader: av_hivt_decoder
+    input_shape: [128, 128]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "HiVT MLPDecoder, N=128, C=128, K=6, T=30"
+
+  - key: openpilot_supercombo
+    repo: commaai/openpilot_driving_models
+    domain: av_e2e_driving
+    loader: av_onnx
+    input_shape: [1, 12, 128, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: L4
+    notes: "big_driving_supercombo.onnx; exceeds T4 12 GB CPU RAM, runs on L4/A100"
+
+  # --- Section 2: Vision Backbones, Foundation & Dense Prediction ---
+  - key: dinov2_base
+    repo: facebook/dinov2-base
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu, tpu]
+    colab_gpu: T4
+    notes: "DINOv2 base; TPU v5e1 verified in registry section 3"
+
+  - key: vit_base_patch16_224
+    repo: google/vit-base-patch16-224
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "ViT-B/16 ImageNet pretrained"
+
+  - key: eva02_base_patch14_448
+    repo: timm/eva02_base_patch14_448.mim_in22k_ft_in22k_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 448, 448]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "EVA-02 base 448x448"
+
+  - key: convnext_small_384
+    repo: timm/convnext_small.fb_in22k_ft_in1k_384
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 384, 384]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "ConvNeXt-Small 384x384"
+
+  - key: mit_b2
+    repo: nvidia/mit-b2
+    domain: dense_segmentation
+    loader: hf_image
+    input_shape: [1, 3, 512, 512]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "SegFormer MiT-B2 backbone 512x512"
+
+  - key: depth_anything_v2_small
+    repo: depth-anything/Depth-Anything-V2-Small-hf
+    domain: dense_depth
+    loader: hf_depth
+    input_shape: [1, 3, 518, 518]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Depth Anything V2 Small relative depth 518x518"
+
+  - key: convnext_tiny_224
+    repo: facebook/convnext-tiny-224
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "ConvNeXt-Tiny 224x224"
+
+  - key: eva02_tiny_patch14_336
+    repo: timm/eva02_tiny_patch14_336.mim_in22k_ft_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 336, 336]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "EVA-02 Tiny 336x336"
+
+  - key: deit_small_patch16_224
+    repo: facebook/deit-small-patch16-224
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "DeiT-Small patch16 224x224"
+
+  - key: swinv2_tiny_256
+    repo: microsoft/swinv2-tiny-patch4-window16-256
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 256, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "SwinV2-Tiny window16 256x256"
+
+  - key: poolformerv2_s12
+    repo: timm/poolformerv2_s12.sail_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "PoolFormerV2-S12 224x224"
+
+  - key: mobilevit_small
+    repo: apple/mobilevit-small
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 256, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "MobileViT-Small 256x256"
+
+  - key: convnextv2_pico
+    repo: timm/convnextv2_pico.fcmae_ft_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "ConvNeXtV2-Pico 224x224"
+
+  - key: cvt_13
+    repo: microsoft/cvt-13
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "CvT-13 224x224"
+
+  - key: deit_tiny_patch16_224
+    repo: facebook/deit-tiny-patch16-224
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu, tpu]
+    colab_gpu: T4
+    notes: "DeiT-Tiny patch16; TPU v5e1 verified in registry section 3"
+
+  - key: mobilenetv4_conv_medium
+    repo: timm/mobilenetv4_conv_medium.e500_r256_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 256, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "MobileNetV4-Conv-Medium 256x256"
+
+  - key: ghostnet_100
+    repo: timm/ghostnet_100.in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "GhostNet-100 224x224"
+
+  - key: mobilenet_v2_1_0_224
+    repo: google/mobilenet_v2_1.0_224
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu, tpu]
+    colab_gpu: T4
+    notes: "MobileNetV2 1.0 224x224; TPU v5e1 verified in registry section 3"
+
+  - key: repvit_m2_3
+    repo: timm/repvit_m2_3.dist_450e_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "RepViT-M2.3 224x224"
+
+  - key: densenet121
+    repo: timm/densenet121.ra_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "DenseNet-121 224x224"
+
+  - key: repvit_m1
+    repo: timm/repvit_m1.dist_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "RepViT-M1 224x224"
+
+  - key: edgenext_small
+    repo: timm/edgenext_small.usi_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "EdgeNeXt-Small 224x224"
+
+  - key: fastvit_t8
+    repo: timm/fastvit_t8.apple_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 256, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "FastViT-T8 256x256"
+
+  - key: efficientnet_b3
+    repo: google/efficientnet-b3
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 300, 300]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Pending re-verification after PR #746 fail-closed parity gate"
+
+  - key: regnety_032
+    repo: timm/regnety_032.ra_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Pending re-verification after PR #746 fail-closed parity gate"
+
+  - key: segformer_b2
+    repo: nvidia/segformer-b2-finetuned-ade-512-512
+    domain: dense_segmentation
+    loader: hf_seg
+    input_shape: [1, 3, 512, 512]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Full repo ID reconciled with docs/model_registry.md; pending re-verification after PR #746/#747 dtype guards"
+
+  - key: segformer_b0
+    repo: nvidia/segformer-b0-finetuned-ade-512-512
+    domain: dense_segmentation
+    loader: hf_seg
+    input_shape: [1, 3, 512, 512]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Full repo ID reconciled with docs/model_registry.md; pending re-verification after PR #746/#747 dtype guards"
+
+  - key: swin_tiny_224
+    repo: microsoft/swin-tiny-patch4-window7-224
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Swin-Tiny patch4 window7 224x224"
+
+  - key: coatnet_nano
+    repo: timm/coatnet_nano_rw_224.sw_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Full repo ID reconciled with docs/model_registry.md; pending re-verification after PR #746/#747 dtype guards"
+
+  - key: resnet_50
+    repo: microsoft/resnet-50
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu, tpu]
+    colab_gpu: T4
+    notes: "ResNet-50; TPU v5e1 verified in registry section 3"
+
+  # --- Section 3: Additional Verified GPU (L4 / T4) Entries ---
+  - key: dinov2_small
+    repo: facebook/dinov2-small
+    domain: vision_backbone
+    loader: hf_image
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "DINOv2 small; verified on Tesla T4 and NVIDIA L4"
+
+  - key: convnext_tiny_timm
+    repo: timm/convnext_tiny.in12k_ft_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "timm ConvNeXt-Tiny IN12k->IN1k"
+
+  # --- Section 7.1: Detection, Robotics, Audio & Edge Backbones (Phase 1) ---
+  - key: mobilenetv3_large_100
+    repo: timm/mobilenetv3_large_100.ra_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "MobileNetV3-Large 100 224x224"
+
+  - key: mobilenetv4_hybrid_medium
+    repo: timm/mobilenetv4_hybrid_medium.e500_r224_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "MobileNetV4-Hybrid-Medium 224x224"
+
+  - key: tiny_vit_5m_224
+    repo: timm/tiny_vit_5m_224.dist_in22k_ft_in1k
+    domain: vision_backbone
+    loader: timm
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "TinyViT-5M 224x224"
+
+  - key: moonshine_tiny_encoder
+    repo: moonshine-ai/moonshine-tiny
+    domain: audio_speech
+    loader: hf_audio
+    input_shape: [1, 16000]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "encoder submodule, 1s 16kHz raw waveform"
+
+  - key: depth_anything_v2_metric_outdoor_small
+    repo: depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf
+    domain: dense_depth
+    loader: hf_depth
+    input_shape: [1, 3, 518, 518]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Metric outdoor monocular depth 518x518"
+
+  - key: sam2_1_hiera_tiny
+    repo: facebook/sam2.1-hiera-tiny
+    domain: dense_segmentation
+    loader: hf_sam_vision
+    input_shape: [1, 3, 1024, 1024]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "SAM 2.1 Hiera-Tiny vision_encoder 1024x1024"
+
+  - key: whisper_tiny_encoder
+    repo: openai/whisper-tiny
+    domain: audio_speech
+    loader: hf_audio
+    input_shape: [1, 80, 3000]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "encoder submodule, 80x3000 log-Mel spectrogram"
+
+  - key: ast_audioset
+    repo: MIT/ast-finetuned-audioset-10-10-0.4593
+    domain: audio_speech
+    loader: hf_audio
+    input_shape: [1, 1024, 128]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Audio Spectrogram Transformer 1024x128"
+
+  - key: vitpose_base_simple
+    repo: usyd-community/vitpose-base-simple
+    domain: human_pose
+    loader: hf_pose
+    input_shape: [1, 3, 256, 192]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "ViTPose-Base-Simple 256x192"
+
+  - key: rtdetr_v2_r18vd
+    repo: PekingU/rtdetr_v2_r18vd
+    domain: object_detection
+    loader: hf_det
+    input_shape: [1, 3, 640, 640]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, cpu]
+    colab_gpu: T4
+    notes: "RT-DETRv2 R18vd 640x640; OpenVINO EP excluded in excluded_known_blockers (rtdetr_v2_r18vd_openvino: Cos(7) float64 positional embedding, #779)"
+
+  - key: siglip2_base_patch16_224
+    repo: google/siglip2-base-patch16-224
+    domain: edge_vlm
+    loader: hf_vlm_vision
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: L4
+    notes: "vision_model submodule; OOM on 12 GB T4 CPU RAM, assigned L4"
+
+  # --- Section 7.2: Embodied Robotics Policies & Visual SLAM (Phase 2) ---
+  - key: act_aloha_insertion
+    repo: lerobot/act_aloha_sim_insertion_human
+    domain: robotics_policy
+    loader: lerobot
+    input_shape: [1, 3, 480, 640]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "LeRobot ACT ALOHA insertion policy"
+
+  - key: act_aloha_transfer_cube
+    repo: lerobot/act_aloha_sim_transfer_cube_human
+    domain: robotics_policy
+    loader: lerobot
+    input_shape: [1, 3, 480, 640]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "LeRobot ACT ALOHA transfer cube policy"
+
+  - key: diffusion_pusht_unet
+    repo: lerobot/diffusion_pusht
+    domain: robotics_policy
+    loader: lerobot
+    input_shape: [1, 1, 256]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: L4
+    notes: "unet_step submodule; OOM on 12 GB T4 CPU RAM, assigned L4"
+
+  - key: superpoint_dense
+    repo: magic-leap-community/superpoint
+    domain: slam_keypoint
+    loader: slam_keypoint
+    input_shape: [1, 1, 480, 640]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "SuperPoint dense keypoint/descriptor extractor"
+
+  - key: smolvla_base_vision
+    repo: lerobot/smolvla_base
+    domain: robotics_vla
+    loader: lerobot
+    input_shape: [1, 3, 512, 512]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "vision_model submodule of SmolVLA-base"
+
+  # --- Section 7.3: Detection, VLM, Audio, Time-Series & SLMs (Phase 3) ---
+  - key: yolos_tiny
+    repo: hustvl/yolos-tiny
+    domain: object_detection
+    loader: hf_det
+    input_shape: [1, 3, 512, 512]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "YOLOS-Tiny ViT object detector"
+
+  - key: clip_vit_base_patch16
+    repo: openai/clip-vit-base-patch16
+    domain: edge_vlm
+    loader: hf_clip_vis
+    input_shape: [1, 3, 224, 224]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "vision_model submodule; v1.2 measured CUDA 56.88 dB / TRT10 47.22 dB"
+
+  - key: clap_htsat_audio
+    repo: laion/clap-htsat-unfused
+    domain: audio_speech
+    loader: hf_audio
+    input_shape: [1, 1, 1001, 64]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "audio_model submodule of CLAP HTSAT"
+
+  - key: smolvlm_256m_vision
+    repo: HuggingFaceTB/SmolVLM-256M-Instruct
+    domain: edge_vlm
+    loader: hf_vlm_vision
+    input_shape: [1, 3, 512, 512]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "vision_model submodule of SmolVLM-256M-Instruct"
+
+  - key: chronos_t5_tiny_encoder
+    repo: amazon/chronos-t5-tiny
+    domain: timeseries_slm
+    loader: hf_timeseries
+    input_shape: [1, 64]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "encoder submodule of Chronos-T5-Tiny"
+
+  - key: smollm2_135m_instruct
+    repo: HuggingFaceTB/SmolLM2-135M-Instruct
+    domain: timeseries_slm
+    loader: hf_slm
+    input_shape: [1, 64]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, openvino, cpu]
+    colab_gpu: L4
+    notes: "prefill; v1.2 RMSNorm FP32 fence achieves 70.39 dB CUDA; TRT10 excluded in excluded_known_blockers (smollm2_135m_instruct_trt: global trt_fp16_enable overrides FP32 RMSNorm reductions to 0.19 dB, #779); OOM on T4 12.7 GB CPU RAM"
+
+  - key: wav2vec2_base_960h
+    repo: facebook/wav2vec2-base-960h
+    domain: audio_speech
+    loader: hf_audio
+    input_shape: [1, 16000]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Wav2Vec2-Base 960h 1s 16kHz audio"
+
+  - key: sam2_1_hiera_small
+    repo: facebook/sam2.1-hiera-small
+    domain: dense_segmentation
+    loader: hf_sam_vision
+    input_shape: [1, 3, 1024, 1024]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "SAM 2.1 Hiera-Small vision_encoder 1024x1024"
+
+  - key: depth_anything_v2_metric_indoor_small
+    repo: depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf
+    domain: dense_depth
+    loader: hf_depth
+    input_shape: [1, 3, 518, 518]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Metric indoor monocular depth 518x518"
+
+  - key: hubert_base_ls960
+    repo: facebook/hubert-base-ls960
+    domain: audio_speech
+    loader: hf_audio
+    input_shape: [1, 16000]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "HuBERT-Base LS960 1s 16kHz audio"
+
+  - key: owlvit_base_patch16
+    repo: google/owlvit-base-patch16
+    domain: edge_vlm
+    loader: hf_vlm_vision
+    input_shape: [1, 3, 768, 768]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "vision_model submodule 768x768"
+
+  - key: upernet_convnext_tiny
+    repo: openmmlab/upernet-convnext-tiny
+    domain: dense_segmentation
+    loader: hf_seg
+    input_shape: [1, 3, 512, 512]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "UPerNet ConvNeXt-Tiny semantic segmentation 512x512"
+
+  - key: deformable_detr
+    repo: SenseTime/deformable-detr
+    domain: object_detection
+    loader: hf_det
+    input_shape: [1, 3, 800, 800]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Deformable-DETR 800x800"
+
+  - key: whisper_small_encoder
+    repo: openai/whisper-small
+    domain: audio_speech
+    loader: hf_audio
+    input_shape: [1, 80, 3000]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "encoder submodule, 80x3000 log-Mel spectrogram"
+
+  - key: mask2former_swin_tiny
+    repo: facebook/mask2former-swin-tiny-coco-panoptic
+    domain: dense_segmentation
+    loader: hf_seg
+    input_shape: [1, 3, 384, 384]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "Mask2Former Swin-Tiny COCO panoptic"
+
+  - key: detr_resnet_50
+    repo: facebook/detr-resnet-50
+    domain: object_detection
+    loader: hf_det
+    input_shape: [1, 3, 800, 800]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "DETR ResNet-50 800x800"
+
+  - key: vitpose_plus_small
+    repo: usyd-community/vitpose-plus-small
+    domain: human_pose
+    loader: hf_pose
+    input_shape: [1, 3, 256, 192]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "ViTPose+-Small with dataset_index=0, 256x192"
+
+  - key: dpt_hybrid_midas
+    repo: Intel/dpt-hybrid-midas
+    domain: dense_depth
+    loader: hf_depth
+    input_shape: [1, 3, 384, 384]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: L4
+    notes: "DPT-Hybrid MiDaS 384x384; OOM on 12 GB T4 CPU RAM, assigned L4"
+
+  - key: qwen2_5_0_5b_instruct
+    repo: Qwen/Qwen2.5-0.5B-Instruct
+    domain: timeseries_slm
+    loader: hf_slm
+    input_shape: [1, 64]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: A100
+    notes: "prefill >2 GiB external data; requires >16 GB RAM (A100 tier)"
+
+  # --- Section 8.3: v1.2 Added Edge VLM ---
+  - key: smolvlm2_500m_video_vision
+    repo: HuggingFaceTB/SmolVLM2-500M-Video-Instruct
+    domain: edge_vlm
+    loader: hf_vlm_vision
+    input_shape: [1, 3, 512, 512]
+    min_sqnr_db: 35.0
+    min_cosine: 0.999
+    required_backends: [cuda, trt, openvino, cpu]
+    colab_gpu: T4
+    notes: "vision_model submodule; v1.2 verified 2.695x CUDA, 0 parity rejections"
+
+excluded_known_blockers:
+  - key: qcnet_fourier_embedding
+    repo: ZikangZhou/QCNet
+    domain: av_prediction
+    blocker_type: export_fail
+    reason: "Tracked #779 (no dedicated open sub-issue): torch.stack(act_0) site-boundary metadata gap (list of tensors missing element specs)"
+
+  - key: sparsedrive_heads
+    repo: hous-lab/sparsedrive-trt-edge
+    domain: av_planning
+    blocker_type: custom_op
+    reason: "Tracked #779 (no dedicated open sub-issue): requires TensorRT plugin custom_op:DeformableAggregationPlugin (sparsedrive_head/map/motion_plan_sim.onnx)"
+
+  - key: uniad_stage1
+    repo: PeterBaker/uniad-trt-model
+    domain: av_perception
+    blocker_type: custom_op
+    reason: "Tracked #779 (no dedicated open sub-issue): requires mmcv:ModulatedDeformConv2d / mmcv:MultiScaleDeformableAttention (stage1.onnx)"
+
+  - key: diffusion_planner_decoder
+    repo: AutowareFoundation/diffusion_planner
+    domain: av_planning
+    blocker_type: input_shape
+    reason: "Tracked #779 (no dedicated open sub-issue): dummy zero/ones sampled_trajectories shape mismatch inside /dit/Reshape_1 and /model/decoder/Reshape_2 (diffusion_planner_decoder.onnx / diffusion_planner.onnx)"
+
+  - key: fastvit_sa12
+    repo: timm/fastvit_sa12.apple_in1k
+    domain: vision_backbone
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (relaxed 6.0 dB / 0.89 floor removed): ORT CUDA EP FP32 baseline exhibits 6.25 dB vs PyTorch (CPU=109.60 dB, FX=999.00 dB)"
+
+  - key: efficientformerv2_s0
+    repo: timm/efficientformerv2_s0.snap_dist_in1k
+    domain: vision_backbone
+    blocker_type: fp16_parity
+    reason: "Tracked #779 (relaxed 24.0 dB / 0.998 floor removed): measured T4 FP16 CUDA 25.61 dB, TRT10 24.38 dB / cos 0.998206 below strict 35.0 dB / 0.999 floor"
+
+  - key: dfine_small_coco
+    repo: ustc-community/dfine-small-coco
+    domain: object_detection
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (relaxed 22.0 dB / 0.997 floor removed): TRT10 FP16 22.80 dB / cos 0.997416 below strict 35.0 dB / 0.999 floor; OpenVINO EP fails on Cos(7) float64 positional embedding"
+
+  - key: lightglue_superpoint
+    repo: ETH-CVG/lightglue_superpoint
+    domain: slam_matcher
+    blocker_type: fp16_parity
+    reason: "Tracked #779 (relaxed 28.0 dB floor removed): measured T4 TRT10 FP16 29.07 dB / cos 0.999381 below strict 35.0 dB / 0.999 floor"
+
+  - key: rtdetr_v2_r18vd_openvino
+    repo: PekingU/rtdetr_v2_r18vd
+    domain: object_detection
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (openvino backend excluded while cuda/trt/cpu remain gated at 35.0 dB / 0.999): OpenVINO EP fails on Cos(7) float64 positional embedding"
+
+  - key: smollm2_135m_instruct_trt
+    repo: HuggingFaceTB/SmolLM2-135M-Instruct
+    domain: timeseries_slm
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (trt backend excluded while cuda/openvino/cpu remain gated at 35.0 dB / 0.999): global TRT10 trt_fp16_enable=True overrides FP32 RMSNorm reduction fence (0.19 dB)"

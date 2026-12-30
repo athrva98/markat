@@ -15,7 +15,7 @@ import torch.fx as fx
 import torch.nn as nn
 
 from markat.calibration.profiler import CalibrationProfiler, _output_reference_tensor
-from markat.config import SimplificationConfig
+from markat.config import _LEGACY_MODE_DEPRECATION_MSG, SimplificationConfig
 from markat.cost_model import RooflineCostModel
 from markat.diagnostics.provenance import (
     ALLOCATOR_META,
@@ -162,9 +162,7 @@ class MarkatSimplifier:
         config: SimplificationConfig | None = None,
         *,
         calibration_cache: dict[tuple[Any, ...], Any] | None = None,
-        timing_cache: Any | None = None,
         cost_surrogate: Any | None = None,
-        fingerprint: Any | None = None,
     ) -> None:
         self.config = config or SimplificationConfig()
         self.cost_model = RooflineCostModel(self.config.hardware)
@@ -174,14 +172,8 @@ class MarkatSimplifier:
             sensitivity_estimator=self.config.quantization.sensitivity_estimator,
         )
         self._calibration_cache = calibration_cache
-        self.timing_cache = (
-            timing_cache if timing_cache is not None else self.config.timing_cache
-        )
         self.cost_surrogate = (
             cost_surrogate if cost_surrogate is not None else self.config.cost_surrogate
-        )
-        self.fingerprint = (
-            fingerprint if fingerprint is not None else self.config.fingerprint
         )
 
     def _calibration_cache_key(
@@ -317,6 +309,15 @@ class MarkatSimplifier:
         disables the listed graph-rewrite keys and forces the listed layers
         back to FP32 while replaying the pipeline. ``None`` runs every pass.
         """
+        if (
+            not self.config.unified_egraph_mode or not self.config.algebraic.unified_egraph_mode
+        ) and not self.config.algebraic._legacy_mode_warned:
+            self.config.algebraic._legacy_mode_warned = True
+            warnings.warn(
+                _LEGACY_MODE_DEPRECATION_MSG,
+                DeprecationWarning,
+                stacklevel=2,
+            )
         norm_example = _normalize_input_tuple(example_inputs)
         cal_batches = _normalize_calibration_batches(calibration_data, norm_example)
         if norm_example is None and cal_batches:
@@ -753,16 +754,12 @@ def simplify(
     dynamic_shapes: Any | None = None,
     bisect_selection: Any | None = None,
     *,
-    timing_cache: Any | None = None,
     cost_surrogate: Any | None = None,
-    fingerprint: Any | None = None,
 ) -> tuple[fx.GraphModule, SimplificationReport]:
     """Simplify a PyTorch model algebraically, structurally, and with mixed-precision quantization."""
     return MarkatSimplifier(
         config=config,
-        timing_cache=timing_cache,
         cost_surrogate=cost_surrogate,
-        fingerprint=fingerprint,
     ).simplify(
         model,
         example_inputs=example_inputs,

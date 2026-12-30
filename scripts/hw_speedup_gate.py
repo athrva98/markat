@@ -12,8 +12,8 @@ using :data:`markat.benchmark.oracle.ORACLE_PRESETS` (``cpu_mlas``,
 Supports:
 * Local execution on CPU/GPU/TPU backends via :func:`create_oracle` (or
   :class:`MockRuntimeOracle` with ``--oracle mock`` for deterministic smoke runs).
-* Headless ``google-colab-cli`` dispatch (``--dispatch colab --gpu T4|L4|A100``
-  or ``--dispatch colab --tpu v5e1``) with ``colab usage`` preflight,
+* Headless ``google-colab-cli`` dispatch (``--dispatch colab --gpu T4|L4|G4|A100|H100``
+  or ``--dispatch colab --tpu v5e1|v6e1``) with ``colab usage`` preflight,
   ``colab new`` / ``colab upload`` / ``colab exec`` / ``colab download`` /
   ``colab stop`` (or ``colab run``) and automatic VM teardown.
 * Emitting a structured ``markat-hw-speedup-proof/v1`` JSON proof + Markdown
@@ -34,6 +34,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -68,10 +69,17 @@ from markat.benchmark.oracle import (  # noqa: E402
     ORACLE_PRESETS,
     RuntimeOracle,
     compare_latencies,
+    compute_latency_stats,
     create_oracle,
+    unwrap_oracle,
 )
 from markat.ponnx import export_ponnx, materialize_onnx, validate_ponnx  # noqa: E402
-from markat.resolve import resolve_ponnx  # noqa: E402
+from markat.ponnx.materializer import (  # noqa: E402
+    EXTERNAL_DATA_THRESHOLD_BYTES,
+    estimate_proto_bytes,
+)
+from markat.resolve import canonical_model_hash, resolve_ponnx  # noqa: E402
+from markat.resolve.trt import is_trt_backend, resolve_trt_cache_dir  # noqa: E402
 
 PROOF_SCHEMA = "markat-hw-speedup-proof/v1"
 VALID_PRESETS: tuple[str, ...] = tuple(ORACLE_PRESETS.keys())
@@ -210,6 +218,153 @@ def _bind_input_feed(
     }
 
 
+def _compute_output_parity(
+    ref_outputs: Sequence[np.ndarray],
+    cand_outputs: Sequence[np.ndarray],
+) -> tuple[float, float, bool]:
+    """Compute strict per-output parity ``(min_sqnr_db, min_cosine, all_finite)``."""
+    if not ref_outputs or len(ref_outputs) != len(cand_outputs):
+        return (float("-inf"), 0.0, False)
+    min_sqnr = 150.0
+    min_cos = 1.0
+    for ref_arr, cand_arr in zip(ref_outputs, cand_outputs):
+        ref_np = np.asarray(ref_arr)
+        cand_np = np.asarray(cand_arr)
+        ref_is_float = bool(np.issubdtype(ref_np.dtype, np.floating))
+        cand_is_float = bool(np.issubdtype(cand_np.dtype, np.floating))
+        if ref_is_float != cand_is_float:
+            return (float("-inf"), 0.0, False)
+        if not ref_is_float:
+            if ref_np.dtype != cand_np.dtype or ref_np.shape != cand_np.shape or not bool(
+                np.array_equal(ref_np, cand_np)
+            ):
+                return (float("-inf"), 0.0, False)
+            continue
+        r = ref_np.astype(np.float64, copy=False).reshape(-1)
+        g = cand_np.astype(np.float64, copy=False).reshape(-1)
+        if r.shape != g.shape or not (
+            bool(np.isfinite(r).all()) and bool(np.isfinite(g).all())
+        ):
+            return (float("-inf"), 0.0, False)
+        diff = r - g
+        sig_pow = float(np.dot(r, r))
+        noise_pow = float(np.dot(diff, diff))
+        sqnr = (
+            150.0
+            if noise_pow == 0.0
+            else float(10.0 * math.log10(max(sig_pow, 1e-30) / noise_pow))
+        )
+        denom = float(np.linalg.norm(r) * np.linalg.norm(g))
+        cos = 1.0 if denom == 0.0 else float(np.dot(r, g) / denom)
+        min_sqnr = min(min_sqnr, sqnr)
+        min_cos = min(min_cos, cos)
+    return (min_sqnr, min_cos, True)
+
+
+def _save_model_to_temp_if_large(
+    model: Any,
+    tmp_dir: Path,
+    stem: str,
+) -> Any:
+    """Return *model* directly when small, else a saved external-data ``.onnx`` path."""
+    if estimate_proto_bytes(model) < EXTERNAL_DATA_THRESHOLD_BYTES:
+        return model
+    import onnx
+
+    out_path = tmp_dir / f"{stem}.onnx"
+    clone = onnx.ModelProto()
+    clone.CopyFrom(model)
+    onnx.save_model(
+        clone,
+        str(out_path),
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location=f"{stem}.onnx.data",
+        size_threshold=1024,
+    )
+    return out_path
+
+
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _paired_interleaved_benchmark(
+    oracle: RuntimeOracle,
+    base_target: Any,
+    cand_target: Any,
+    feed: dict[str, np.ndarray],
+    *,
+    warmup_iters: int,
+    timed_iters: int,
+    alpha: float,
+    seed: int,
+) -> tuple[LatencyStats, LatencyStats]:
+    """Benchmark ``(base, cand)`` in alternating order to cancel thermal/boost drift."""
+    live_oracle = unwrap_oracle(oracle)
+    base_samples: list[float] = []
+    cand_samples: list[float] = []
+    for idx in range(timed_iters):
+        if idx % 2 == 0:
+            bs = live_oracle.benchmark(base_target, feed, warmup_iters=warmup_iters, timed_iters=1)
+            cs = live_oracle.benchmark(cand_target, feed, warmup_iters=warmup_iters, timed_iters=1)
+        else:
+            cs = live_oracle.benchmark(cand_target, feed, warmup_iters=warmup_iters, timed_iters=1)
+            bs = live_oracle.benchmark(base_target, feed, warmup_iters=warmup_iters, timed_iters=1)
+        base_samples.extend(bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),))
+        cand_samples.extend(cs.samples_ms if cs.samples_ms else (float(cs.p50_ms),))
+    return (
+        compute_latency_stats(base_samples, alpha=alpha, seed=seed),
+        compute_latency_stats(cand_samples, alpha=alpha, seed=seed),
+    )
+
+
+def _run_outputs_strict(
+    target: Any,
+    feed: dict[str, np.ndarray],
+    oracle: RuntimeOracle,
+    preset_name: str,
+) -> list[np.ndarray]:
+    live_oracle = unwrap_oracle(oracle)
+    run_fn = getattr(live_oracle, "run_outputs", None)
+    if callable(run_fn):
+        return [np.asarray(o) for o in run_fn(target, feed)]
+    if isinstance(live_oracle, MockRuntimeOracle):
+        if ORACLE_PRESETS[preset_name].ep_name != "CPUExecutionProvider":
+            raise RuntimeError(
+                f"MockRuntimeOracle cannot execute parity check for non-CPU preset {preset_name!r}"
+            )
+        import onnxruntime as ort
+
+        src = target.SerializeToString() if hasattr(target, "SerializeToString") else str(target)
+        sess = ort.InferenceSession(src, providers=["CPUExecutionProvider"])
+        return [np.asarray(o) for o in sess.run(None, feed)]
+    import onnxruntime as ort
+
+    providers = getattr(live_oracle, "providers", None) or [ORACLE_PRESETS[preset_name].ep_name]
+    primary_ep = providers[0][0] if isinstance(providers[0], tuple) else providers[0]
+    if primary_ep == "OpenVINOExecutionProvider":
+        from markat.backends.probe import maybe_add_openvino_win_libs
+
+        maybe_add_openvino_win_libs([primary_ep])
+    from markat.benchmark.runner import _clone_session_options, _extract_session_config_entries
+
+    merged_cfg = _extract_session_config_entries(oracle)
+    cfg_entries = merged_cfg if merged_cfg else None
+    sess_opts = _clone_session_options(
+        getattr(live_oracle, "session_options", None),
+        session_config_entries=cfg_entries,
+        disable_cpu_ep_fallback=(primary_ep != "CPUExecutionProvider"),
+    )
+    src = target.SerializeToString() if hasattr(target, "SerializeToString") else str(target)
+    sess = ort.InferenceSession(src, sess_options=sess_opts, providers=[providers[0]])
+    active = [str(p) for p in sess.get_providers()]
+    if not active or active[0] != primary_ep:
+        raise RuntimeError(
+            f"Requested EP {primary_ep!r} is not active first for parity check (active: {active})"
+        )
+    return [np.asarray(o) for o in sess.run(None, feed)]
+
+
 def measure_model_on_backend(
     model_name: str,
     preset_name: str,
@@ -225,8 +380,18 @@ def measure_model_on_backend(
     bootstrap_resamples: int = 1000,
     seed: int | None = None,
     fallback_to_cpu: bool = False,
+    trt_cache_dir: Path | str | None = None,
+    target_profile: Any | None = None,
+    probe_ep: bool = False,
+    min_sqnr_db: float | None = None,
+    min_cosine: float | None = None,
 ) -> dict[str, Any]:
     """Export, resolve, and benchmark Baseline vs Legacy AOT vs Resolved."""
+    if fallback_to_cpu:
+        raise ValueError(
+            "Backend emulation / fallback_to_cpu=True is forbidden; "
+            "resolve .ponnx on its exact target Execution Provider."
+        )
     if preset_name not in ORACLE_PRESETS:
         raise ValueError(
             f"Unknown backend preset {preset_name!r}; expected one of {VALID_PRESETS}"
@@ -257,59 +422,90 @@ def measure_model_on_backend(
     legacy_aot_onnx, _ = materialize_onnx(ponnx_model, legacy_choices)
     feed = _bind_input_feed(baseline_onnx, inputs)
 
-    active_oracle = (
-        oracle
-        if oracle is not None
-        else create_oracle(
-            preset_name,
-            fallback_to_cpu=fallback_to_cpu,
-            alpha=alpha,
+    resolved_trt_dir: Path | None = None
+    tmp_trt_handle = None
+    if oracle is None and is_trt_backend(preset_name):
+        resolved_trt_dir, tmp_trt_handle = resolve_trt_cache_dir(None, trt_cache_dir)
+    try:
+        active_oracle = (
+            oracle
+            if oracle is not None
+            else create_oracle(
+                preset_name,
+                fallback_to_cpu=fallback_to_cpu,
+                alpha=alpha,
+                trt_cache_dir=resolved_trt_dir,
+            )
         )
-    )
 
-    resolve_result = resolve_ponnx(
-        ponnx_model,
-        backend=preset_name,
-        budget=budget,
-        input_feed=feed,
-        oracle=active_oracle,
-        initial_iters=initial_iters,
-        max_iters=max_iters,
-        warmup_iters=warmup_iters,
-        seed=effective_seed,
-    )
-
-    baseline_bytes = baseline_onnx.SerializeToString()
-    legacy_bytes = legacy_aot_onnx.SerializeToString()
-    winning_bytes = resolve_result.winning_model.SerializeToString()
-
-    baseline_stats = active_oracle.benchmark(
-        baseline_onnx,
-        feed,
-        warmup_iters=warmup_iters,
-        timed_iters=timed_iters,
-    )
-    legacy_stats = (
-        baseline_stats
-        if legacy_bytes == baseline_bytes
-        else active_oracle.benchmark(
-            legacy_aot_onnx,
-            feed,
+        resolve_result = resolve_ponnx(
+            ponnx_model,
+            backend=preset_name,
+            budget=budget,
+            input_feed=feed,
+            oracle=active_oracle,
+            initial_iters=initial_iters,
+            max_iters=max_iters,
             warmup_iters=warmup_iters,
             timed_iters=timed_iters,
+            seed=effective_seed,
+            trt_cache_dir=trt_cache_dir if resolved_trt_dir is None else resolved_trt_dir,
+            target_profile=target_profile,
+            probe_ep=probe_ep,
+            min_sqnr_db=min_sqnr_db,
+            min_cosine=min_cosine,
         )
-    )
-    if winning_bytes == baseline_bytes:
-        resolved_stats = baseline_stats
-    elif winning_bytes == legacy_bytes:
-        resolved_stats = legacy_stats
-    else:
-        resolved_stats = active_oracle.benchmark(
-            resolve_result.winning_model,
-            feed,
-            warmup_iters=warmup_iters,
-            timed_iters=timed_iters,
-        )
+
+        baseline_hash = canonical_model_hash(baseline_onnx)
+        legacy_hash = canonical_model_hash(legacy_aot_onnx)
+        winning_hash = canonical_model_hash(resolve_result.winning_model)
+
+        with tempfile.TemporaryDirectory(prefix="markat_hw_gate_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            base_target = _save_model_to_temp_if_large(baseline_onnx, tmp_path, "baseline")
+            leg_target = _save_model_to_temp_if_large(legacy_aot_onnx, tmp_path, "legacy_aot")
+            win_target = _save_model_to_temp_if_large(
+                resolve_result.winning_model, tmp_path, "resolved"
+            )
+
+            if winning_hash == baseline_hash:
+                baseline_stats = active_oracle.benchmark(
+                    base_target, feed, warmup_iters=warmup_iters, timed_iters=timed_iters
+                )
+                resolved_stats = baseline_stats
+            else:
+                baseline_stats, resolved_stats = _paired_interleaved_benchmark(
+                    active_oracle,
+                    base_target,
+                    win_target,
+                    feed,
+                    warmup_iters=warmup_iters,
+                    timed_iters=timed_iters,
+                    alpha=alpha,
+                    seed=effective_seed,
+                )
+
+            if legacy_hash == baseline_hash:
+                legacy_stats = baseline_stats
+            elif legacy_hash == winning_hash:
+                legacy_stats = resolved_stats
+            else:
+                legacy_stats = active_oracle.benchmark(
+                    leg_target, feed, warmup_iters=warmup_iters, timed_iters=timed_iters
+                )
+
+            ref_outputs = _run_outputs_strict(base_target, feed, active_oracle, preset_name)
+            got_outputs = _run_outputs_strict(win_target, feed, active_oracle, preset_name)
+            sqnr_db, cos, finite = _compute_output_parity(ref_outputs, got_outputs)
+    finally:
+        if tmp_trt_handle is not None:
+            tmp_trt_handle.cleanup()
+
+    parity_ok = finite
+    if min_sqnr_db is not None and sqnr_db < min_sqnr_db:
+        parity_ok = False
+    if min_cosine is not None and cos < min_cosine:
+        parity_ok = False
 
     vs_baseline = compare_latencies(
         baseline_stats,
@@ -338,6 +534,10 @@ def measure_model_on_backend(
         "resolved": _stats_to_dict(resolved_stats),
         "vs_baseline": _comparison_to_dict(vs_baseline),
         "vs_legacy_aot": _comparison_to_dict(vs_legacy_aot),
+        "sqnr_db": float(sqnr_db),
+        "cos": float(cos),
+        "finite": bool(finite),
+        "parity_ok": bool(parity_ok),
         "regressed_vs_baseline": regressed,
         "fell_back_to_baseline": bool(
             resolve_result.stage2_result.fell_back_to_baseline
@@ -352,6 +552,7 @@ def build_proof_payload(
     models: Sequence[str],
     dispatch: str = "local",
     accelerator: str = "local",
+    oracle_mode: str = "auto",
     alpha: float = DEFAULT_ALPHA,
     git_sha: str | None = None,
 ) -> dict[str, Any]:
@@ -362,6 +563,7 @@ def build_proof_payload(
         "git_sha": git_sha if git_sha is not None else _probe_git_sha(),
         "dispatch": dispatch,
         "accelerator": accelerator,
+        "oracle_mode": oracle_mode,
         "alpha": float(alpha),
         "backends": list(backends),
         "models": list(models),
@@ -493,10 +695,21 @@ def validate_proof_payload(
     git_sha = payload.get("git_sha")
     if not isinstance(git_sha, str) or not git_sha.strip():
         raise ProofValidationError("Proof missing non-empty 'git_sha'")
-    if expected_sha is not None and git_sha != expected_sha:
+    if strict and not _GIT_SHA_RE.fullmatch(git_sha.strip()):
+        raise ProofValidationError(
+            f"Proof 'git_sha' must be a 40-character hex SHA under --strict validation, got {git_sha!r}"
+        )
+    if expected_sha is not None and git_sha.strip().lower() != expected_sha.strip().lower():
         raise ProofValidationError(
             f"Proof git_sha {git_sha!r} does not match expected {expected_sha!r}"
         )
+    if strict:
+        oracle_mode = payload.get("oracle_mode")
+        if oracle_mode != "auto":
+            raise ProofValidationError(
+                f"Proof oracle_mode={oracle_mode!r} is rejected under --strict validation "
+                "(only exact 'auto' is allowed)"
+            )
     alpha = _check_finite_nonneg(payload.get("alpha"), "alpha")
     if not (0.0 < alpha < 1.0):
         raise ProofValidationError(f"alpha must be in (0, 1), got {alpha}")
@@ -528,6 +741,23 @@ def validate_proof_payload(
         _validate_comparison_block(
             entry.get("vs_legacy_aot"), f"{label}.vs_legacy_aot"
         )
+        if strict:
+            if entry.get("finite") is not True:
+                raise ProofValidationError(
+                    f"{label}.finite must be strictly True under --strict validation, "
+                    f"got {entry.get('finite')!r}"
+                )
+            if entry.get("parity_ok") is not True:
+                raise ProofValidationError(
+                    f"{label}.parity_ok must be strictly True under --strict validation, "
+                    f"got {entry.get('parity_ok')!r}"
+                )
+            _check_finite_num(entry.get("sqnr_db"), f"{label}.sqnr_db")
+            cos_val = _check_finite_num(entry.get("cos"), f"{label}.cos")
+            if not (-1.0 - 1e-6 <= cos_val <= 1.0 + 1e-6):
+                raise ProofValidationError(
+                    f"{label}.cos must be in [-1.0 - 1e-6, 1.0 + 1e-6], got {cos_val!r}"
+                )
         regressed = bool(
             vs_base["is_significant"]
             and not vs_base["is_faster"]
@@ -889,14 +1119,18 @@ def dispatch_colab(
             return plan
 
         _run_checked(plan["new"], "new")
+        exec_error: BaseException | None = None
         try:
             _run_checked(plan["upload"], "upload")
             _run_checked(plan["exec"], "exec")
             _run_checked(plan["download_json"], "download_json")
             _run_checked(plan["download_md"], "download_md")
+        except BaseException as exc:
+            exec_error = exc
+            raise
         finally:
             stop_proc = exec_cmd(plan["stop"])
-            if stop_proc.returncode != 0:
+            if stop_proc.returncode != 0 and exec_error is None:
                 raise RuntimeError(
                     f"Colab stop failed (exit={stop_proc.returncode}): "
                     f"{stop_proc.stderr or stop_proc.stdout}"
@@ -919,6 +1153,11 @@ def run_local_sweep(
     bootstrap_resamples: int = 1000,
     seed: int | None = None,
     fallback_to_cpu: bool = False,
+    trt_cache_dir: Path | str | None = None,
+    target_profile: Any | None = None,
+    probe_ep: bool = False,
+    min_sqnr_db: float | None = None,
+    min_cosine: float | None = None,
 ) -> dict[str, Any]:
     """Run local multi-backend measurements and return a proof payload."""
     if not backends:
@@ -954,6 +1193,11 @@ def run_local_sweep(
                     bootstrap_resamples=bootstrap_resamples,
                     seed=seed,
                     fallback_to_cpu=fallback_to_cpu,
+                    trt_cache_dir=trt_cache_dir,
+                    target_profile=target_profile,
+                    probe_ep=probe_ep,
+                    min_sqnr_db=min_sqnr_db,
+                    min_cosine=min_cosine,
                 )
             )
     return build_proof_payload(
@@ -962,6 +1206,7 @@ def run_local_sweep(
         models=models,
         dispatch="local",
         accelerator="local",
+        oracle_mode=oracle_mode,
         alpha=alpha,
     )
 
@@ -1083,7 +1328,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             warmup_iters=args.warmup,
             timed_iters=args.iters,
         )
-        if args.strict and args.json_out.is_file():
+        if args.strict:
+            if not args.json_out.is_file():
+                print(
+                    f"STRICT GATE FAILED: expected proof JSON not found at {args.json_out}",
+                    file=sys.stderr,
+                )
+                return 1
             try:
                 verify_proof_file(args.json_out, strict=True)
             except ProofValidationError as exc:

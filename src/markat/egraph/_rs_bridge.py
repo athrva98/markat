@@ -32,7 +32,6 @@ from __future__ import annotations
 import copy
 import math
 import os
-import warnings
 from typing import Any
 
 from markat.egraph.core import (
@@ -60,11 +59,14 @@ def rust_extension_available() -> bool:
 
 def default_egraph_threads(backend: Any = None) -> int:
     """Return the default worker thread count reported by the Rust extension."""
-    module = _rs if backend is None else backend
+    module = _require_rs_module(backend)
     fn = getattr(module, "default_num_threads", None)
-    if callable(fn):
-        return max(1, int(fn()))
-    return 1
+    if not callable(fn):
+        raise RuntimeError(
+            "markat._egraph_rs is missing required 'default_num_threads' entry point; "
+            "rebuild it with `maturin develop --release`"
+        )
+    return max(1, int(fn()))
 
 
 # Name prefixes of the slot-algebra rule families (section 10 of the standard
@@ -137,7 +139,12 @@ def classify_rule_tier(name: str, backend: Any = None) -> str:
     """Return ``'tier1'`` or ``'tier2'`` for a rule name via Rust (MKT-1802)."""
     if not isinstance(name, str):
         raise TypeError(f"rule name must be a string, got {type(name).__name__}")
-    return str(_require_rs_module(backend).RustEGraph.classify_rule_tier(name))
+    tier = str(_require_rs_module(backend).RustEGraph.classify_rule_tier(name))
+    if tier not in ("tier1", "tier2"):
+        raise ValueError(
+            f"invalid rule tier {tier!r} returned for rule {name!r}; expected 'tier1' or 'tier2'"
+        )
+    return tier
 
 
 def partition_rules_by_tier(
@@ -614,10 +621,13 @@ class EGraphEngine:
 
     def class_error_bound(self, cid: int) -> float | None:
         """Return the approximation error bound for e-class ``cid``."""
-        if hasattr(self._graph, "class_error_bound"):
-            return self._graph.class_error_bound(cid)
-        self._ensure_synced()
-        return self._classes[self.find(cid)].meta.error_bound
+        fn = getattr(self._graph, "class_error_bound", None)
+        if not callable(fn):
+            raise RuntimeError(
+                "markat._egraph_rs.RustEGraph is missing required 'class_error_bound' method; "
+                "rebuild it with `maturin develop --release`"
+            )
+        return fn(cid)
 
     def set_protected_patterns(self, patterns: Any) -> None:
         """Configure precision-lock protection patterns (MKT-230, MKT-1803)."""

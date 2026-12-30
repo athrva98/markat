@@ -49,6 +49,10 @@ def _make_synthetic_result(
         "resolved": gate._stats_to_dict(r_stats),
         "vs_baseline": gate._comparison_to_dict(vs_base),
         "vs_legacy_aot": gate._comparison_to_dict(vs_leg),
+        "sqnr_db": 45.0,
+        "cos": 0.9999,
+        "finite": True,
+        "parity_ok": True,
         "regressed_vs_baseline": gate._is_statistically_significant_regression(vs_base),
         "fell_back_to_baseline": False,
     }
@@ -72,6 +76,8 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
     json_out = tmp_path / "proof.json"
     md_out = tmp_path / "proof.md"
 
+    # Mock oracle is strictly CPU-only (U2R3-F-002); emits valid proof payload and Markdown report,
+    # and --strict MUST reject mock proofs (U2-F-011).
     rc = gate.main(
         [
             "--dispatch",
@@ -80,7 +86,6 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
             "mock",
             "--backends",
             "cpu_mlas",
-            "tpu_xla",
             "--models",
             "av_trajectory",
             "vision_resnet_like",
@@ -102,7 +107,6 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
             str(json_out),
             "--md-out",
             str(md_out),
-            "--strict",
         ]
     )
     assert rc == 0
@@ -111,7 +115,8 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
 
     payload = json.loads(json_out.read_text(encoding="utf-8"))
     assert payload["schema"] == gate.PROOF_SCHEMA
-    assert payload["summary"]["total_runs"] == 4
+    assert payload["oracle_mode"] == "mock"
+    assert payload["summary"]["total_runs"] == 2
     assert payload["summary"]["regressions_vs_baseline"] == 0
     assert payload["summary"]["zero_regression_passed"] is True
     for row in payload["results"]:
@@ -132,18 +137,46 @@ def test_local_sweep_mock_oracle_emits_valid_proof_and_markdown(tmp_path: Path) 
     md_text = md_out.read_text(encoding="utf-8")
     assert gate.PROOF_SCHEMA in md_text
     assert "av_trajectory" in md_text
-    assert "tpu_xla" in md_text
+    assert "cpu_mlas" in md_text
 
-    verify_rc = gate.main(
-        [
-            "--verify-proof",
-            str(json_out),
-            "--expected-sha",
-            payload["git_sha"],
-            "--strict",
-        ]
+    # Mock oracle for non-CPU backend MUST be rejected (U2R3-F-002).
+    with pytest.raises(ValueError, match="MockRuntimeOracle"):
+        gate.run_local_sweep(
+            backends=["tpu_xla"],
+            models=["av_trajectory"],
+            oracle_mode="mock",
+            budget=2,
+            max_k=2,
+            initial_iters=1,
+            max_iters=2,
+            warmup_iters=0,
+            timed_iters=3,
+        )
+
+    # Non-strict verify succeeds; --strict rejects oracle_mode='mock'.
+    assert (
+        gate.main(
+            [
+                "--verify-proof",
+                str(json_out),
+                "--expected-sha",
+                payload["git_sha"],
+            ]
+        )
+        == 0
     )
-    assert verify_rc == 0
+    assert (
+        gate.main(
+            [
+                "--verify-proof",
+                str(json_out),
+                "--expected-sha",
+                payload["git_sha"],
+                "--strict",
+            ]
+        )
+        == 1
+    )
 
 
 def test_zero_regression_strict_pass_and_fail(tmp_path: Path) -> None:
@@ -261,42 +294,64 @@ def test_verify_proof_file_errors(tmp_path: Path) -> None:
 
 
 def test_colab_command_construction_and_target_validation(tmp_path: Path) -> None:
-    assert gate.validate_colab_target("L4", None) == ("gpu", "L4")
-    assert gate.validate_colab_target(None, "v5e1") == ("tpu", "v5e1")
+    assert gate.VALID_COLAB_GPUS == ("T4", "L4", "G4", "A100", "H100")
+    assert gate.VALID_COLAB_TPUS == ("v5e1", "v6e1")
+
+    for gpu_name in ("T4", "L4", "G4", "A100", "H100"):
+        assert gate.validate_colab_target(gpu_name, None) == ("gpu", gpu_name)
+    for tpu_name in ("v5e1", "v6e1"):
+        assert gate.validate_colab_target(None, tpu_name) == ("tpu", tpu_name)
 
     with pytest.raises(ValueError, match="not both"):
         gate.validate_colab_target("T4", "v5e1")
+    with pytest.raises(ValueError, match="not both"):
+        gate.validate_colab_target("G4", "v6e1")
     with pytest.raises(ValueError, match="requires either --gpu or --tpu"):
         gate.validate_colab_target(None, None)
-    with pytest.raises(ValueError, match="Unsupported Colab GPU"):
-        gate.validate_colab_target("K80", None)
-    with pytest.raises(ValueError, match="Unsupported Colab TPU"):
-        gate.validate_colab_target(None, "v2-8")
+    for bad_gpu in ("K80", "g4", "h100", ""):
+        with pytest.raises(ValueError, match="Unsupported Colab GPU"):
+            gate.validate_colab_target(bad_gpu, None)
+    for bad_tpu in ("v2-8", "V6E1", "v6e-1", ""):
+        with pytest.raises(ValueError, match="Unsupported Colab TPU"):
+            gate.validate_colab_target(None, bad_tpu)
 
-    session_plan = gate.build_colab_commands(
-        gpu="A100",
-        tpu=None,
-        backends=["gpu_cuda", "gpu_trt"],
-        models=["av_trajectory"],
-        local_json=tmp_path / "out.json",
-        local_md=tmp_path / "out.md",
-        colab_mode="session",
-        strict=True,
-    )
-    assert session_plan["preflight"] == ["colab", "usage"]
-    assert session_plan["new"] == ["colab", "new", "--gpu", "A100"]
-    assert session_plan["stop"] == ["colab", "stop"]
-    assert session_plan["exec"][:3] == ["colab", "exec", "-f"]
-    assert "--strict" in session_plan["gate_cmd"]
+    for gpu_name in ("G4", "A100", "H100"):
+        session_plan = gate.build_colab_commands(
+            gpu=gpu_name,
+            tpu=None,
+            backends=["gpu_cuda", "gpu_trt"],
+            models=["av_trajectory"],
+            local_json=tmp_path / "out.json",
+            local_md=tmp_path / "out.md",
+            colab_mode="session",
+            strict=True,
+        )
+        assert session_plan["preflight"] == ["colab", "usage"]
+        assert session_plan["accelerator"] == gpu_name
+        assert session_plan["new"] == ["colab", "new", "--gpu", gpu_name]
+        assert session_plan["stop"] == ["colab", "stop"]
+        assert session_plan["exec"][:3] == ["colab", "exec", "-f"]
+        assert "--strict" in session_plan["gate_cmd"]
 
-    run_plan = gate.build_colab_commands(
-        gpu=None,
-        tpu="v5e1",
-        backends=["tpu_xla"],
-        models=["av_trajectory"],
-        colab_mode="run",
-    )
-    assert run_plan["run"][:4] == ["colab", "run", "--tpu", "v5e1"]
+    for tpu_name in ("v5e1", "v6e1"):
+        run_plan = gate.build_colab_commands(
+            gpu=None,
+            tpu=tpu_name,
+            backends=["tpu_xla"],
+            models=["av_trajectory"],
+            colab_mode="run",
+        )
+        assert run_plan["accelerator"] == tpu_name
+        assert run_plan["run"][:4] == ["colab", "run", "--tpu", tpu_name]
+
+    with pytest.raises(ValueError, match="Unsupported colab_mode"):
+        gate.build_colab_commands(
+            gpu="H100",
+            tpu=None,
+            backends=["gpu_cuda"],
+            models=["av_trajectory"],
+            colab_mode="invalid",
+        )
 
 
 def test_colab_dispatch_runs_sequence_and_always_stops_on_failure(tmp_path: Path) -> None:

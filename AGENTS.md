@@ -32,7 +32,8 @@ Markat exports quantized models for **safety-critical automotive and robotics wo
 - **Design changes are not masked as patches.** Numerics-changing fixes must be versioned with the appropriate semver bump and land with re-measured floors.
 - **Green CI before AND after merge is mandatory.** Both the PR check suite and the post-merge `main` run are the author's responsibility.
 - **No releases until all current issues are fixed.** No version bump, release tag, or package publish is permitted while known bugs, `< 1.00x` regressions, unwired or un-ablated `.yaml` target profiles, or open review findings/nits remain.
-- **No backend emulation (exact target EP only).** Every `.ponnx` artifact MUST be resolved strictly on the exact target Execution Provider with zero CPU fallback or cross-EP emulation.
+- **No backend emulation (exact target EP only).** A `.ponnx` artifact MUST ONLY be resolved using the exact target Execution Provider it is meant for. Emulating TensorRT with CUDA, OpenVINO with CPU, or silently falling back from any non-CPU Execution Provider to another Execution Provider (including `CPUExecutionProvider`) is strictly forbidden. `fallback_to_cpu=True` is rejected; missing target providers or sessions that drop the requested primary EP MUST fail loudly.
+- **Release Gate — Full Model Registry Verification.** Every release PR that bumps `version` in `pyproject.toml` or `crates/markat-egraph/Cargo.toml` MUST refresh `benchmarks/release_registry_proof.json` (`markat-release-registry-proof/v1`) and `docs/model_registry.md` across **all** runnable models in `benchmarks/registry_manifest.yaml` via `scripts/release_registry_gate.py` (using `google-colab-cli` for GPU TensorRT 10 / CUDA and Cloud TPU `v5e1`, plus local CPU / OpenVINO), with 100% model/backend coverage, zero emulation (`emulated=false`, `fallback_to_cpu=false`), exact native EP activation, finite outputs, `speedup >= 1.0`, and parity meeting every manifest `min_sqnr_db` / `min_cosine` floor. No release may merge with a missing, stale, partial, emulated, or regressed registry proof.
 
 ---
 
@@ -108,6 +109,14 @@ When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_g
 - **Canonical Protected Review Prompt:** Every reviewer subagent MUST be invoked using the **exact verbatim prompt** in `docs/policy/review_agent_prompt.md`. Modifying, paraphrasing, softening, or bypassing that prompt is a policy violation (and edits to it require `@athrva98` approval under Hard HALT #3).
 - **Mandatory Full Code-Path Audit:** Reviewers MUST read and trace ALL code paths leading INTO and OUT OF every changed function (every caller, callee, fallback, error path, config/YAML consumer, cache key, serialization/materialization boundary, CLI flag, and runtime execution path) — never just diff hunks.
 - **Address ALL Comments Including Nits (Zero Open Findings):** There are NO "non-blocking nits". Every finding — blockers AND nits — MUST be fixed and re-verified on the final tree (`0` open findings) before a reviewer may issue `APPROVE`.
+- **Adversarial Review Mandate ("Wreck Havoc on the Code"):** reviewers MUST
+  assume defects and theatrical/unwired code exist until proven absent with
+  evidence. A rubber-stamp or summary-level pass is a policy violation.
+  Reviewers MUST issue `changes` (automatic REJECT) on any of the following:
+  1. Any dead or unwired config or target `.yaml` field ("theatrical architecture")
+  2. Any cross-EP shortcut or backend emulation (emulating TRT with CUDA, OpenVINO with CPU, falling back silently from a non-CPU EP to CPU, tuning on EP A and claiming numbers on EP B without resolving on EP B, or pinning `cand=1` instead of `resolve_ponnx()`)
+  3. Any unaddressed `< 1.00x` regression or hidden SQNR collapse on any targeted EP
+  4. Unexercised code paths, weakened invariants, or missing boundary/failure-mode tests
 - **Reviewer execution discipline:** reviewers NEVER run long tasks themselves
   (no full-suite re-runs, fuzz campaigns, or sleeps). Their verdict is based on
   reading the full traced paths and diff plus the implementer's evidence, and at most 2-3 targeted
@@ -115,7 +124,7 @@ When a change requires CUDA GPU or TPU verification (e.g., `scripts/real_model_g
   ("RUN: <command>") and the raw output is shared back for the verdict.
 - The reviewer agent runs on the **local tree**, before anything is pushed.
 - **The reviewer also reads `README.md` and affected `docs/` and reviews the drafted PR body** (before anything is
-  pushed): Section-4 headers complete (including `## Docs & README Check` and `## Phase 5 Review` with `Review prompt path`, `Review prompt SHA-256`, `All comments & nits resolved: yes (0 open)`, and concrete `Adversarial findings checked`); the Plan-ticket reference present with
+  pushed): Section-4 headers complete (including `## Docs & README Check` and `## Phase 5 Review` with `Review prompt path`, `Review prompt SHA-256`, `All comments & nits resolved: yes (0 open)`, and concrete `- **Adversarial findings checked:**` audit items); the Plan-ticket reference present with
   the tracking issue linked; the raw Phase-4 outputs pasted verbatim (not
   summarized); no AI tool names or customer project names. A stale `README.md`/`docs/` page or body defect is a
   blocking finding — catching it pre-push avoids burning a CI cycle on a
@@ -224,7 +233,7 @@ not after review.
 - **Review prompt SHA-256:** <64-hex sha256 of docs/policy/review_agent_prompt.md>
 - **Verdict:** approve
 - **All comments & nits resolved:** yes (0 open)
-- **Adversarial findings checked:** <concrete traced code-path audit items verified>
+- **Adversarial findings checked:** <concrete adversarial traced code-path audit items verified (dead/unwired config or target YAML fields, cross-EP shortcuts, < 1.00x regressions or SQNR collapse, unexercised paths and boundary/failure-mode tests)>
 - **Review comments:** <concrete findings checked and every blocker and nit resolved>
 
 ## Governance Checklist
@@ -247,6 +256,7 @@ An automated agent may squash-merge a PR autonomously once **ALL** of the follow
 5. **PR Body Schema** (Section 4) is complete with raw, unedited command outputs.
 6. **Tests are behavioral:** New/updated tests explicitly assert the happy path, fallback path, and invalid/boundary inputs.
 7. **A reviewer's recorded approval exists** on the final tree (Phase 5).
+8. **Release Model Registry Gate (on version-bump PRs):** `benchmarks/release_registry_proof.json` and `docs/model_registry.md` are refreshed in the same PR and pass strict validation via `scripts/release_registry_gate.py --verify-proof ... --strict` against `benchmarks/registry_manifest.yaml`.
 
 If **any** single condition fails or is uncertain, **do not merge** — fix the failing gate first.
 
@@ -254,7 +264,7 @@ If **any** single condition fails or is uncertain, **do not merge** — fix the 
 
 ## 6. Mechanical Enforcement & Delivery Rules
 
-- **Enforcement:** `scripts/policy_check.py` enforces Section 3 (diff & AST scanning), Section 4 (PR body schema validation), and coverage/workflow invariants in CI.
+- **Enforcement:** `scripts/policy_check.py` enforces Section 3 (diff & AST scanning), Section 4 (PR body schema validation), coverage/workflow invariants, and the Release Model Registry Gate (`benchmarks/registry_manifest.yaml`, `benchmarks/release_registry_proof.json`, `docs/model_registry.md`) in CI.
 - **Branch protection:** `main` requires a PR, all 4 checks, an up-to-date branch, and linear history. Force-pushes and branch deletion are disabled for everyone, including administrators.
 - **No overrides:** There are no label, CLI, or local bypasses. To change a rule, open a dedicated PR modifying `AGENTS.md` and `scripts/policy_check.py`.
 - **Remote write scope:** Agents may push to feature branches, open PRs, and squash-merge compliant PRs. Issues, releases, deployments, force-pushes, and other remote writes require explicit human approval.

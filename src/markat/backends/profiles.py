@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -44,19 +45,41 @@ _VALID_YAML_KEYS: frozenset[str] = frozenset(
         "int8_kernels",
         "conv_dtypes",
         "matmul_dtypes",
+        "supports_fp64_trig",
         "ponnx_precision_candidates",
         "allowed_schemes",
+        "hardware",
+        "epilogue_producers",
+        "epilogue_consumers",
+        "epilogue_rebate_copies",
+        "reformat_producers",
+        "reformat_consumers",
+        "reformat_edge_copies",
+        "enable_nvdla_stem_checks",
+        "max_peak_memory_bytes",
     }
 )
 _REQUIRED_YAML_KEYS: frozenset[str] = frozenset({"name", "ep_name", "qdq_dialect"})
+_VALID_HARDWARE_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "peak_tflops_fp32",
+        "memory_bandwidth_gbps",
+        "kernel_launch_overhead_us",
+    }
+)
 
 
 class QDQDialect(str, Enum):
     """ONNX QuantizeLinear / DequantizeLinear schema expected by downstream EPs."""
 
+    #: Active: ORT CPU/CUDA/OpenVINO/TPU profiles supporting standard QDQ schemas.
     ORT_DYNAMIC_AND_STATIC = "ort_dynamic_and_static"
+    #: Active: TensorRT GPU/Orin profiles requiring static symmetric INT8 QDQ.
     TRT_STATIC_SYMMETRIC_INT8 = "trt_static_symmetric_int8"
+    #: Active: TensorRT Thor (SM100 Blackwell) profile supporting FP8 E4M3 and INT8 QDQ.
     TRT_FP8_AND_INT8 = "trt_fp8_and_int8"
+    #: Active: Qualcomm QNN HTP profile requiring static asymmetric QDQ.
     QNN_STATIC_ASYMMETRIC = "qnn_static_asymmetric"
 
 
@@ -197,7 +220,7 @@ class TargetBackendProfile:
     #: Expand bounded static ``scan`` regions instead of emitting ONNX ``Scan``.
     #: Required by execution providers that forbid ``Loop``/``Scan``.
     unroll_fixed_scan: bool = False
-    opset_version: int = 19
+    opset_version: int = 18
     hardware: HardwareProfile = field(default_factory=HardwareProfile)
     allowed_schemes: list[QuantScheme] = field(
         default_factory=lambda: [
@@ -219,6 +242,11 @@ class TargetBackendProfile:
     #: ``Gemm`` compute. bfloat16 is listed only where the EP has a BF16 GEMM
     #: kernel; a bfloat16 Linear is refused everywhere else.
     matmul_dtypes: frozenset[torch.dtype] = frozenset({torch.float32})
+    #: Whether the execution provider executes ``Cos``/``Sin`` in ``float64``.
+    #: OpenVINO EP CPU rejects opset-7 ``Cos`` over ``DOUBLE`` inputs (e.g.
+    #: sinusoidal positional embeddings in RT-DETR v2 / D-FINE); setting this
+    #: to ``False`` gates the float32 downcast in ``export_ponnx()``.
+    supports_fp64_trig: bool = True
     #: Quantized graph representation the provider consumes: explicit QDQ
     #: pairs, QOperator kernels (``QLinearConv``/``QGemm``), or both.
     quant_format: Literal["qdq", "qoperator", "both"] = "qdq"
@@ -266,9 +294,10 @@ class TargetBackendProfile:
         ep_name = str(data["ep_name"])
         ops = (
             _STANDARD_ACCELERATOR_ONNX_OPS
-            if ep_name == "QnnExecutionProvider"
+            if ep_name == "QNNExecutionProvider"
             else _STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF
         )
+        hw_data = data["hardware"]
         return cls(
             name=str(data["name"]),
             ep_name=ep_name,
@@ -277,14 +306,29 @@ class TargetBackendProfile:
             fmha_min_block_sparsity=float(data["fmha_min_block_sparsity"]),
             allow_dynamic_quant=bool(data["allow_dynamic_quant"]),
             prefer_custom_sparse_plugin=bool(data["prefer_custom_sparse_plugin"]),
+            enable_nvdla_stem_checks=bool(data["enable_nvdla_stem_checks"]),
             unroll_fixed_scan=bool(data["unroll_fixed_scan"]),
             opset_version=int(data["opset_version"]),
+            hardware=HardwareProfile(
+                name=str(hw_data["name"]),
+                peak_tflops_fp32=float(hw_data["peak_tflops_fp32"]),
+                memory_bandwidth_gbps=float(hw_data["memory_bandwidth_gbps"]),
+                kernel_launch_overhead_us=float(hw_data["kernel_launch_overhead_us"]),
+            ),
             supported_onnx_ops=ops,
             allowed_schemes=allowed_schemes,
             conv_dtypes=conv_dtypes,
             matmul_dtypes=matmul_dtypes,
+            supports_fp64_trig=bool(data["supports_fp64_trig"]),
             quant_format=data["quant_format"],
             int8_kernels=bool(data["int8_kernels"]),
+            epilogue_producers=frozenset(data["epilogue_producers"]),
+            epilogue_consumers=frozenset(data["epilogue_consumers"]),
+            epilogue_rebate_copies=float(data["epilogue_rebate_copies"]),
+            reformat_producers=frozenset(data["reformat_producers"]),
+            reformat_consumers=frozenset(data["reformat_consumers"]),
+            reformat_edge_copies=float(data["reformat_edge_copies"]),
+            max_peak_memory_bytes=data["max_peak_memory_bytes"],
             ponnx_precision_candidates=tuple(data["ponnx_precision_candidates"]),
             qdq_symmetry=str(data["qdq_symmetry"]),
         )
@@ -305,9 +349,45 @@ class TargetBackendProfile:
         return cls.from_yaml("cuda_gpu")
 
     @classmethod
+    def tensorrt_gpu(cls) -> TargetBackendProfile:
+        """NVIDIA TensorRT EP GPU profile backed by ``targets/tensorrt_gpu.yaml``."""
+        return cls.from_yaml("tensorrt_gpu")
+
+    @classmethod
     def tpu_xla(cls) -> TargetBackendProfile:
         """TPU / XLA profile backed by ``targets/tpu_xla.yaml``."""
         return cls.from_yaml("tpu_xla")
+
+    @classmethod
+    def for_backend(cls, backend_or_ep: str) -> TargetBackendProfile:
+        """Resolve a backend alias or ONNX Runtime EP name to its ``TargetBackendProfile``."""
+        if not isinstance(backend_or_ep, str) or not backend_or_ep.strip():
+            raise ValueError(f"Unknown backend or execution provider: {backend_or_ep!r}")
+        key = backend_or_ep.strip().lower()
+        if key in ("cpu", "mlas", "cpu_mlas", "cpuexecutionprovider"):
+            return cls.mlas_cpu()
+        if key in ("openvino", "cpu_openvino", "openvinoexecutionprovider"):
+            return cls.openvino_ep_cpu()
+        if key in ("cuda", "gpu_cuda", "cudaexecutionprovider"):
+            return cls.cuda_gpu()
+        if key in ("trt", "tensorrt", "gpu_trt", "tensorrtexecutionprovider"):
+            return cls.tensorrt_gpu()
+        if key in (
+            "tpu",
+            "xla",
+            "jax",
+            "tpu_xla",
+            "jax_xla",
+            "xlaexecutionprovider",
+            "jaxxlaexecutionprovider",
+        ):
+            return cls.tpu_xla()
+        if key in ("qnn", "qnnexecutionprovider"):
+            return cls.qnn_htp()
+        raise ValueError(
+            f"Unknown backend or execution provider {backend_or_ep!r}; "
+            "expected one of cpu/mlas, openvino, cuda, trt/tensorrt, tpu/xla, qnn"
+        )
 
     @classmethod
     def tensorrt_orin(cls, enable_nvdla_stems: bool = False) -> TargetBackendProfile:
@@ -323,7 +403,7 @@ class TargetBackendProfile:
             prefer_custom_sparse_plugin=True,
             enable_nvdla_stem_checks=enable_nvdla_stems,
             unroll_fixed_scan=True,
-            opset_version=19,
+            opset_version=18,
             supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
             hardware=HardwareProfile(
                 name="nvidia_orin_sm87",
@@ -400,83 +480,13 @@ class TargetBackendProfile:
 
     @classmethod
     def qnn_htp(cls) -> TargetBackendProfile:
-        """Qualcomm Hexagon Tensor Processor (Snapdragon Ride / Robotics RB5/RB6 via QNN EP)."""
-        return cls(
-            name="qualcomm_qnn_htp",
-            ep_name="QnnExecutionProvider",
-            qdq_dialect=QDQDialect.QNN_STATIC_ASYMMETRIC,
-            tile_alignment=32,
-            fmha_min_block_sparsity=0.50,
-            # DynamicQuantizeLinear forces catastrophic CPU fallback on Hexagon HTP!
-            allow_dynamic_quant=False,
-            prefer_custom_sparse_plugin=False,
-            unroll_fixed_scan=True,
-            opset_version=19,
-            hardware=HardwareProfile(
-                name="qualcomm_htp",
-                peak_tflops_fp32=6.0,
-                memory_bandwidth_gbps=136.0,
-                kernel_launch_overhead_us=2.0,
-            ),
-            allowed_schemes=[
-                QuantScheme.FP32,
-                QuantScheme.FP16,
-                QuantScheme.INT8_STATIC_QDQ,
-            ],
-            # Hexagon HTP: FP16/FP32 float ops, no BF16; INT8 via QDQ lowering.
-            conv_dtypes=frozenset({torch.float32, torch.float16}),
-            matmul_dtypes=frozenset({torch.float32, torch.float16}),
-            quant_format="qdq",
-            int8_kernels=True,
-            # HTP fuses Conv/Bias/activation epilogues natively; no separate
-            # reformat edge charge is declared (layout views stay at the
-            # legacy view rate).
-            epilogue_producers=_EPILOGUE_PRODUCER_OPS,
-            epilogue_consumers=_EPILOGUE_CONSUMER_OPS,
-            epilogue_rebate_copies=2.0,
-            reformat_producers=_REFORMAT_PRODUCER_OPS,
-            reformat_consumers=_REFORMAT_CONSUMER_OPS,
-            reformat_edge_copies=0.0,
-        )
+        """Qualcomm Hexagon Tensor Processor profile backed by ``targets/qnn_htp.yaml``."""
+        return cls.from_yaml("qnn_htp")
 
     @classmethod
     def openvino_cpu(cls) -> TargetBackendProfile:
-        """x86 AVX-512 / AMX or ARM Neoverse robotics IPC via OpenVINO / ORT CPU EP."""
-        return cls(
-            name="openvino_or_ort_cpu",
-            ep_name="CPUExecutionProvider",
-            qdq_dialect=QDQDialect.ORT_DYNAMIC_AND_STATIC,
-            tile_alignment=8,
-            fmha_min_block_sparsity=0.25,
-            allow_dynamic_quant=True,
-            prefer_custom_sparse_plugin=False,
-            opset_version=19,
-            supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
-            hardware=HardwareProfile.cpu_avx512(),
-            allowed_schemes=[
-                QuantScheme.FP32,
-                QuantScheme.FP16,
-                QuantScheme.INT8_STATIC_QDQ,
-                QuantScheme.INT8_DYNAMIC,
-            ],
-            # OpenVINO / ORT CPU over plain AVX-512: FP32/FP16 GEMM and Conv.
-            # BF16 GEMM needs AVX512_BF16/AMX, which this base CPU EP does not
-            # declare (ORT CPU rejects a BF16 Gemm as NOT_IMPLEMENTED), so BF16
-            # is deliberately absent. A future ``openvino_amx``/BF16 profile can
-            # add it once it also declares the matching ISA.
-            conv_dtypes=frozenset({torch.float32, torch.float16}),
-            matmul_dtypes=frozenset({torch.float32, torch.float16}),
-            quant_format="qdq",
-            int8_kernels=True,
-            # ORT/OpenVINO fuse MatMul+Bias into Gemm and Conv+Bias+activation
-            # epilogues; layout views keep the legacy view-rate pricing.
-            epilogue_producers=_EPILOGUE_PRODUCER_OPS,
-            epilogue_consumers=_EPILOGUE_CONSUMER_OPS,
-            epilogue_rebate_copies=2.0,
-            reformat_producers=_REFORMAT_PRODUCER_OPS,
-            reformat_consumers=_REFORMAT_CONSUMER_OPS,
-            reformat_edge_copies=0.0,
-        )
+        """OpenVINO EP CPU profile backed by ``targets/openvino_cpu.yaml``."""
+        return cls.from_yaml("openvino_cpu")
 
 
 #: Capability descriptor used whenever ``target_backend`` is ``None``.
@@ -491,7 +501,7 @@ _GENERIC_ORT_CPU_PROFILE = TargetBackendProfile(
     name="generic_ort_cpu",
     ep_name="CPUExecutionProvider",
     qdq_dialect=QDQDialect.ORT_DYNAMIC_AND_STATIC,
-    opset_version=19,
+    opset_version=18,
     supported_onnx_ops=_STANDARD_ACCELERATOR_ONNX_OPS_WITH_IF,
     conv_dtypes=frozenset({torch.float32, torch.float16}),
     matmul_dtypes=frozenset({torch.float32, torch.float16}),
@@ -532,6 +542,104 @@ def list_builtin_target_yamls() -> tuple[str, ...]:
     return tuple(sorted(p.stem for p in _TARGETS_DIR.glob("*.yaml")))
 
 
+def _require_bool(loaded: dict[str, Any], key: str, default: bool, path: Path) -> bool:
+    if key not in loaded:
+        return default
+    val = loaded[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"Field {key!r} must be a bool in {path}, got {val!r}")
+    return val
+
+
+def _require_int(
+    loaded: dict[str, Any], key: str, default: int, path: Path, *, min_value: int | None = None
+) -> int:
+    if key not in loaded:
+        return default
+    val = loaded[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Field {key!r} must be an int in {path}, got {val!r}")
+    if min_value is not None and val < min_value:
+        raise ValueError(f"Field {key!r} must be >= {min_value} in {path}, got {val!r}")
+    return val
+
+
+def _require_float(
+    loaded: dict[str, Any],
+    key: str,
+    default: float,
+    path: Path,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if key not in loaded:
+        return default
+    val = loaded[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Field {key!r} must be a float in {path}, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Field {key!r} must be finite in {path}, got {val!r}")
+    if strictly_positive and fval <= 0.0:
+        raise ValueError(f"Field {key!r} must be > 0 in {path}, got {val!r}")
+    if min_value is not None and fval < min_value:
+        raise ValueError(f"Field {key!r} must be >= {min_value} in {path}, got {val!r}")
+    if max_value is not None and fval > max_value:
+        raise ValueError(f"Field {key!r} must be <= {max_value} in {path}, got {val!r}")
+    return fval
+
+
+def _require_str_list(
+    loaded: dict[str, Any],
+    key: str,
+    default: list[str],
+    path: Path,
+    *,
+    allow_empty: bool = True,
+) -> list[str]:
+    if key not in loaded:
+        return list(default)
+    val = loaded[key]
+    if not isinstance(val, list) or not all(isinstance(item, str) and item.strip() for item in val):
+        raise ValueError(f"Field {key!r} must be a list of non-empty strings in {path}, got {val!r}")
+    if not allow_empty and not val:
+        raise ValueError(f"Field {key!r} must be a non-empty list in {path}")
+    return list(val)
+
+
+def _validate_hardware_dict(loaded: dict[str, Any], path: Path) -> dict[str, Any]:
+    if "hardware" not in loaded:
+        return {
+            "name": "generic_accelerator",
+            "peak_tflops_fp32": 20.0,
+            "memory_bandwidth_gbps": 600.0,
+            "kernel_launch_overhead_us": 3.5,
+        }
+    raw = loaded["hardware"]
+    if not isinstance(raw, dict):
+        raise ValueError(f"Field 'hardware' must be a mapping in {path}, got {raw!r}")
+    unknown_hw = sorted(set(raw.keys()) - _VALID_HARDWARE_KEYS)
+    if unknown_hw:
+        raise ValueError(f"Unknown hardware key(s) in {path}: {unknown_hw}")
+    hw_name = raw.get("name", "generic_accelerator")
+    if not isinstance(hw_name, str) or not hw_name.strip():
+        raise ValueError(f"Field 'hardware.name' must be a non-empty string in {path}, got {hw_name!r}")
+    return {
+        "name": hw_name,
+        "peak_tflops_fp32": _require_float(
+            raw, "peak_tflops_fp32", 20.0, path, strictly_positive=True
+        ),
+        "memory_bandwidth_gbps": _require_float(
+            raw, "memory_bandwidth_gbps", 600.0, path, strictly_positive=True
+        ),
+        "kernel_launch_overhead_us": _require_float(
+            raw, "kernel_launch_overhead_us", 3.5, path, min_value=0.0
+        ),
+    }
+
+
 def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
     """Load and strictly validate a declarative target capability YAML descriptor."""
     raw_target = Path(target)
@@ -555,49 +663,202 @@ def load_target_capability_yaml(target: str | Path) -> dict[str, Any]:
     if missing:
         raise ValueError(f"Missing required key(s) in {path}: {missing}")
 
-    # Validate enums and element lists strictly.
-    QDQDialect(str(loaded["qdq_dialect"]))
-    quant_format = str(loaded.get("quant_format", "qdq"))
-    if quant_format not in ("qdq", "qoperator", "both"):
+    name = loaded["name"]
+    ep_name = loaded["ep_name"]
+    qdq_dialect = loaded["qdq_dialect"]
+    for req_key, req_val in (("name", name), ("ep_name", ep_name), ("qdq_dialect", qdq_dialect)):
+        if not isinstance(req_val, str) or not req_val.strip():
+            raise ValueError(f"Field {req_key!r} must be a non-empty string in {path}, got {req_val!r}")
+
+    # Validate enums, scalar types, ranges, and element lists strictly.
+    QDQDialect(qdq_dialect)
+    quant_format = loaded.get("quant_format", "qdq")
+    if not isinstance(quant_format, str) or quant_format not in ("qdq", "qoperator", "both"):
         raise ValueError(f"Invalid quant_format {quant_format!r} in {path}")
-    qdq_symmetry = str(loaded.get("qdq_symmetry", "symmetric_per_channel"))
-    if qdq_symmetry not in _VALID_QDQ_SYMMETRIES:
+    qdq_symmetry = loaded.get("qdq_symmetry", "symmetric_per_channel")
+    if not isinstance(qdq_symmetry, str) or qdq_symmetry not in _VALID_QDQ_SYMMETRIES:
         raise ValueError(f"Invalid qdq_symmetry {qdq_symmetry!r} in {path}")
 
-    conv_dtypes = list(loaded.get("conv_dtypes", ["float32"]))
-    matmul_dtypes = list(loaded.get("matmul_dtypes", ["float32"]))
+    conv_dtypes = _require_str_list(loaded, "conv_dtypes", ["float32"], path, allow_empty=False)
+    matmul_dtypes = _require_str_list(loaded, "matmul_dtypes", ["float32"], path, allow_empty=False)
     for dtype_name in (*conv_dtypes, *matmul_dtypes):
         if dtype_name not in _ALLOWED_DTYPE_NAMES:
             raise ValueError(f"Invalid dtype {dtype_name!r} in {path}")
     if "bfloat16" in conv_dtypes:
         raise ValueError(f"ONNX Conv does not admit bfloat16 in {path}")
 
-    ponnx_precs = list(loaded.get("ponnx_precision_candidates", ["fp16"]))
-    for prec in ponnx_precs:
-        if prec not in _VALID_PONNX_PRECISIONS:
-            raise ValueError(f"Invalid ponnx precision candidate {prec!r} in {path}")
-
-    allowed_schemes = list(loaded.get("allowed_schemes", ["fp32"]))
+    allowed_schemes = _require_str_list(
+        loaded, "allowed_schemes", ["fp32"], path, allow_empty=False
+    )
     for scheme in allowed_schemes:
-        QuantScheme(str(scheme))
+        QuantScheme(scheme)
+
+    tile_alignment = _require_int(loaded, "tile_alignment", 1, path, min_value=1)
+    fmha_min_block_sparsity = _require_float(
+        loaded, "fmha_min_block_sparsity", 0.25, path, min_value=0.0, max_value=1.0
+    )
+    allow_dynamic_quant = _require_bool(
+        loaded, "allow_dynamic_quant", "int8_dynamic" in allowed_schemes, path
+    )
+    prefer_custom_sparse_plugin = _require_bool(loaded, "prefer_custom_sparse_plugin", False, path)
+    enable_nvdla_stem_checks = _require_bool(loaded, "enable_nvdla_stem_checks", False, path)
+    unroll_fixed_scan = _require_bool(loaded, "unroll_fixed_scan", False, path)
+    opset_version = _require_int(loaded, "opset_version", 18, path, min_value=7)
+    int8_kernels = _require_bool(loaded, "int8_kernels", False, path)
+
+    ponnx_to_scheme = {
+        "fp16": "fp16",
+        "bf16": "bf16",
+        "int8_dynamic": "int8_dynamic",
+        "int8_static_qdq": "int8_static_qdq",
+        "int8_qdq": "int8_weight_only",
+    }
+    if "ponnx_precision_candidates" in loaded:
+        ponnx_precs = _require_str_list(
+            loaded, "ponnx_precision_candidates", [], path, allow_empty=True
+        )
+        seen_precs: set[str] = set()
+        for prec in ponnx_precs:
+            if prec not in _VALID_PONNX_PRECISIONS:
+                raise ValueError(f"Invalid ponnx precision candidate {prec!r} in {path}")
+            if prec in seen_precs:
+                raise ValueError(f"Duplicate ponnx precision candidate {prec!r} in {path}")
+            seen_precs.add(prec)
+    else:
+        ponnx_precs = []
+        for prec in ("fp16", "bf16", "int8_qdq", "int8_dynamic", "int8_static_qdq"):
+            if ponnx_to_scheme[prec] not in allowed_schemes:
+                continue
+            if prec == "fp16" and "float16" not in matmul_dtypes and "float16" not in conv_dtypes:
+                continue
+            if prec == "bf16" and "bfloat16" not in matmul_dtypes:
+                continue
+            if prec in ("int8_qdq", "int8_dynamic", "int8_static_qdq") and not int8_kernels:
+                continue
+            if prec == "int8_dynamic" and not allow_dynamic_quant:
+                continue
+            ponnx_precs.append(prec)
+
+    supports_fp64_trig = _require_bool(loaded, "supports_fp64_trig", True, path)
+    hardware = _validate_hardware_dict(loaded, path)
+    epilogue_producers = _require_str_list(loaded, "epilogue_producers", [], path)
+    epilogue_consumers = _require_str_list(loaded, "epilogue_consumers", [], path)
+    epilogue_rebate_copies = _require_float(
+        loaded, "epilogue_rebate_copies", 0.0, path, min_value=0.0
+    )
+    reformat_producers = _require_str_list(loaded, "reformat_producers", [], path)
+    reformat_consumers = _require_str_list(loaded, "reformat_consumers", [], path)
+    reformat_edge_copies = _require_float(
+        loaded, "reformat_edge_copies", 0.0, path, min_value=0.0
+    )
+    max_peak_memory_bytes: float | None = None
+    if loaded.get("max_peak_memory_bytes") is not None:
+        max_peak_memory_bytes = _require_float(
+            loaded, "max_peak_memory_bytes", 0.0, path, strictly_positive=True
+        )
+
+    # Cross-field consistency checks enforced unconditionally across explicit and derived fields.
+    if (
+        qdq_dialect
+        in (
+            QDQDialect.TRT_STATIC_SYMMETRIC_INT8.value,
+            QDQDialect.TRT_FP8_AND_INT8.value,
+        )
+        and qdq_symmetry != "symmetric_per_channel"
+    ):
+        raise ValueError(
+            f"Inconsistent YAML {path}: qdq_dialect={qdq_dialect!r} requires "
+            f"qdq_symmetry='symmetric_per_channel', got {qdq_symmetry!r}"
+        )
+    if (
+        qdq_dialect == QDQDialect.QNN_STATIC_ASYMMETRIC.value
+        and qdq_symmetry != "asymmetric_static"
+    ):
+        raise ValueError(
+            f"Inconsistent YAML {path}: qdq_dialect={qdq_dialect!r} requires "
+            f"qdq_symmetry='asymmetric_static', got {qdq_symmetry!r}"
+        )
+    if quant_format in ("qoperator", "both") and not int8_kernels:
+        raise ValueError(
+            f"Inconsistent YAML {path}: quant_format={quant_format!r} requires int8_kernels=True"
+        )
+    if quant_format == "qoperator" and any(
+        p in ponnx_precs for p in ("int8_qdq", "int8_static_qdq")
+    ):
+        raise ValueError(
+            f"Inconsistent YAML {path}: quant_format='qoperator' conflicts with QDQ precision "
+            "candidates in ponnx_precision_candidates"
+        )
+    if not int8_kernels and (
+        any(
+            s in allowed_schemes for s in ("int8_static_qdq", "int8_dynamic", "int8_weight_only")
+        )
+        or any(p in ponnx_precs for p in ("int8_qdq", "int8_dynamic", "int8_static_qdq"))
+    ):
+        raise ValueError(
+            f"Inconsistent YAML {path}: int8_kernels=False conflicts with INT8 scheme or precision candidate"
+        )
+    if "fp16" in ponnx_precs and "float16" not in matmul_dtypes and "float16" not in conv_dtypes:
+        raise ValueError(
+            f"Inconsistent YAML {path}: 'fp16' in ponnx_precision_candidates requires 'float16' in matmul_dtypes or conv_dtypes"
+        )
+    if "bf16" in ponnx_precs and "bfloat16" not in matmul_dtypes:
+        raise ValueError(
+            f"Inconsistent YAML {path}: 'bf16' in ponnx_precision_candidates requires 'bfloat16' in matmul_dtypes"
+        )
+    for prec in ponnx_precs:
+        req_scheme = ponnx_to_scheme[prec]
+        if req_scheme not in allowed_schemes:
+            raise ValueError(
+                f"Inconsistent YAML {path}: {prec!r} in ponnx_precision_candidates "
+                f"requires {req_scheme!r} in allowed_schemes"
+            )
+    if "fp16" in allowed_schemes and "float16" not in matmul_dtypes and "float16" not in conv_dtypes:
+        raise ValueError(
+            f"Inconsistent YAML {path}: 'fp16' in allowed_schemes requires 'float16' in matmul_dtypes or conv_dtypes"
+        )
+    if "bf16" in allowed_schemes and "bfloat16" not in matmul_dtypes:
+        raise ValueError(
+            f"Inconsistent YAML {path}: 'bf16' in allowed_schemes requires 'bfloat16' in matmul_dtypes"
+        )
+    if allow_dynamic_quant and "int8_dynamic" not in allowed_schemes:
+        raise ValueError(
+            f"Inconsistent YAML {path}: allow_dynamic_quant=True requires 'int8_dynamic' in allowed_schemes"
+        )
+    if not allow_dynamic_quant and (
+        "int8_dynamic" in allowed_schemes or "int8_dynamic" in ponnx_precs
+    ):
+        raise ValueError(
+            f"Inconsistent YAML {path}: allow_dynamic_quant=False conflicts with int8_dynamic"
+        )
 
     return {
-        "name": str(loaded["name"]),
-        "ep_name": str(loaded["ep_name"]),
-        "qdq_dialect": str(loaded["qdq_dialect"]),
-        "tile_alignment": int(loaded.get("tile_alignment", 1)),
-        "fmha_min_block_sparsity": float(loaded.get("fmha_min_block_sparsity", 0.25)),
-        "allow_dynamic_quant": bool(loaded.get("allow_dynamic_quant", True)),
-        "prefer_custom_sparse_plugin": bool(loaded.get("prefer_custom_sparse_plugin", False)),
-        "unroll_fixed_scan": bool(loaded.get("unroll_fixed_scan", False)),
-        "opset_version": int(loaded.get("opset_version", 19)),
+        "name": name,
+        "ep_name": ep_name,
+        "qdq_dialect": qdq_dialect,
+        "tile_alignment": tile_alignment,
+        "fmha_min_block_sparsity": fmha_min_block_sparsity,
+        "allow_dynamic_quant": allow_dynamic_quant,
+        "prefer_custom_sparse_plugin": prefer_custom_sparse_plugin,
+        "enable_nvdla_stem_checks": enable_nvdla_stem_checks,
+        "unroll_fixed_scan": unroll_fixed_scan,
+        "opset_version": opset_version,
         "quant_format": quant_format,
         "qdq_symmetry": qdq_symmetry,
-        "int8_kernels": bool(loaded.get("int8_kernels", False)),
+        "int8_kernels": int8_kernels,
         "conv_dtypes": conv_dtypes,
         "matmul_dtypes": matmul_dtypes,
+        "supports_fp64_trig": supports_fp64_trig,
         "ponnx_precision_candidates": ponnx_precs,
         "allowed_schemes": allowed_schemes,
+        "hardware": hardware,
+        "epilogue_producers": epilogue_producers,
+        "epilogue_consumers": epilogue_consumers,
+        "epilogue_rebate_copies": epilogue_rebate_copies,
+        "reformat_producers": reformat_producers,
+        "reformat_consumers": reformat_consumers,
+        "reformat_edge_copies": reformat_edge_copies,
+        "max_peak_memory_bytes": max_peak_memory_bytes,
     }
 
 

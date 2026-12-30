@@ -157,14 +157,44 @@ def test_build_whole_site_precision_candidate_bf16_and_guards() -> None:
         )
         is None
     )
-    # Valid bf16 with UNDEFINED Conv input, untracked weight, Constant, Resize, Cast
+    # Conv-only BF16 is illegal under the ONNX schema (returns None).
+    assert (
+        _build_whole_site_precision_candidate(
+            g,
+            precision="bf16",
+            base_weights={},
+            recipe_table=recipe_table,
+            site_recipes=site_recipes,
+            site_id="s0",
+            cand_idx=1,
+            act_input_names=["x"],
+            weight_names_set={"w_untracked"},
+        )
+        is None
+    )
+    # Valid bf16 MatMul with UNDEFINED input, untracked weight, Constant, Resize, Cast
+    g_mm = helper.make_graph(
+        [
+            helper.make_node("Constant", [], ["c_out"], name="c1", value=c_val),
+            helper.make_node("Constant", [], ["r_sc_out"], name="rc", value=r_sc),
+            helper.make_node("MatMul", ["x", "w_untracked"], ["mm"], name="mm1"),
+            helper.make_node("Cast", ["mm"], ["mm_f32"], name="cst1", to=TensorProto.FLOAT),
+            helper.make_node("Resize", ["mm_f32", "", "r_sc_out"], ["y"], name="rsz"),
+        ],
+        "bf16_mm_site",
+        [
+            helper.make_tensor_value_info("x", TensorProto.UNDEFINED, [1, 3, 4, 4]),
+            helper.make_tensor_value_info("w_untracked", TensorProto.FLOAT, [4, 4]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 3, 8, 8])],
+    )
     cand = _build_whole_site_precision_candidate(
-        g,
+        g_mm,
         precision="bf16",
         base_weights={},
         recipe_table=recipe_table,
         site_recipes=site_recipes,
-        site_id="s0",
+        site_id="s0_mm",
         cand_idx=1,
         act_input_names=["x"],
         weight_names_set={"w_untracked"},

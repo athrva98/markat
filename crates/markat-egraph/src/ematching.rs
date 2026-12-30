@@ -185,7 +185,9 @@ fn match_candidates_ro(
 /// Parallel candidate-class variant of [`ematch_delta_ro`].
 ///
 /// Candidate roots are collected in ascending class-id order and fanned out
-/// across scoped threads when `num_threads > 1` and `candidates.len() >= 64`.
+/// across scoped threads when `num_threads > 1` and
+/// `candidates.len() >= PAR_CANDIDATE_MIN` (`1024`), assigning at least
+/// `PAR_CANDIDATES_PER_THREAD` (`512`) candidates per worker thread.
 /// Results are flattened in exact candidate order, guaranteeing bit-for-bit
 /// identical matches and intra-iteration rule semantics across thread counts.
 pub fn ematch_delta_ro_with_threads(
@@ -338,5 +340,29 @@ fn match_in_class_delta(
                 out.extend(partial);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::ENode;
+
+    #[test]
+    fn ematch_delta_ro_matches_compressed_snapshot() {
+        let mut eg = EGraph::new();
+        let x = eg.add(ENode::new("x", vec![], vec![]), None);
+        let y = eg.add(ENode::new("y", vec![], vec![]), None);
+        let _add = eg.add(ENode::new("add", vec![x, y], vec![]), None);
+        eg.compress_uf();
+        let pat = Pattern::Op(
+            "add".to_string(),
+            vec![Pattern::Var("a".to_string()), Pattern::Var("b".to_string())],
+        );
+        let (matches, inspected) = ematch_delta_ro(&eg, &pat, 0);
+        assert_eq!(matches.len(), 1);
+        assert!(inspected >= 1);
+        let (empty_matches, _) = ematch_delta_ro(&eg, &pat, u64::MAX);
+        assert!(empty_matches.is_empty());
     }
 }
