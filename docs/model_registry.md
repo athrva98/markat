@@ -399,7 +399,7 @@ All measurements in this section were executed strictly on each target's **exact
 
 ### 9.1 Controlled `.yaml` Target Profile Ablations (All 5 Native EPs)
 
-Paired `with_yaml` vs `no_yaml` `resolve_ponnx()` runs across 6 representative models on every native EP (raw JSON outputs archived outside git). All failures and variance are reported verbatim:
+Paired `with_yaml` vs `no_yaml` `resolve_ponnx()` runs across 6 representative models on every native EP (raw JSON outputs archived outside git). **Provenance:** recorded on the pre-Phase-2-RCA baseline commit **`20876f4`** (before `297741e` `HardSwish` jaxort lowering and `ef4960d` OpenVINO `IsNaN` lowering; note that the 6-model ablation JSONs use the short alias `deit_small_224` for `deit_small_patch16_224`). All failures and variance are reported verbatim:
 
 #### TensorRT 10 EP (`Tesla T4`) (`colab_ablation_trt.json`)
 
@@ -469,7 +469,7 @@ Paired `with_yaml` vs `no_yaml` `resolve_ponnx()` runs across 6 representative m
 
 ### 9.2 Exact-EP Zero-Emulation Re-Benchmark Summary
 
-Aggregated from **29 shard JSONs** covering **297 unique `(model, backend)` pairs** across **74 exported models** (sorted by run timestamp so re-verified runs override stale rows; zero emulation, `fallback_to_cpu=False`, `session.disable_cpu_ep_fallback="1"`).
+Aggregated from **29 shard JSONs** covering **297 unique `(model, backend)` pairs** across **74 exported models** (sorted by run timestamp so re-verified runs override stale rows; zero emulation, `fallback_to_cpu=False`, `session.disable_cpu_ep_fallback="1"`). **Provenance:** shards executed across the Phase 2 RCA branch **`142eaf8..c7a3ec4`** (with Section 9.3 live TPU diagnostic at **`f669a73`**). Because these shards include the post-`20876f4` RCA fixes (`297741e` `HardSwish` jaxort lowering, `ef4960d` OpenVINO `IsNaN` lowering, `4d0ff15` OpenVINO `Mish` lowering, `c197c40` jaxort `HardSigmoid`/`Slice`), models that errored in Section 9.1 (such as `mobilenetv3_large_100@tpu` and `deit_small_patch16_224@openvino`, aliased as `deit_small_224` in Section 9.1) appear with measured execution rows in Section 9.4.
 
 | Backend | Total | `ok` | `failed` | `error` | `timeout` |
 |---|---:|---:|---:|---:|---:|

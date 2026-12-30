@@ -949,7 +949,9 @@ def test_oracle_ep_error_openvino_inline_trtexec_hil_and_jax_lower(
     import json
     import sys
 
-    assert oracle_mod._is_ep_execution_error(RuntimeError("boom")) is True
+    assert oracle_mod._is_ep_execution_error(oracle_mod.EpCandidateExecutionError("boom")) is True
+    assert oracle_mod._is_ep_execution_error(oracle_mod.EpProviderMismatchError("ep missing")) is False
+    assert oracle_mod._is_ep_execution_error(RuntimeError("arbitrary runtime bug")) is False
     assert oracle_mod._is_ep_execution_error(ValueError("prog bug")) is False
 
     # _inline_external_data_for_openvino passthrough & actual inline

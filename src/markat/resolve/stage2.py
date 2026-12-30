@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 import tempfile
 from typing import Any
+import warnings
 
 import numpy as np
 import onnx
@@ -67,6 +68,8 @@ class Stage2ResolutionResult:
     rejected_for_parity: int = 0
     bisect_probes_used: int = 0
     winning_site_overrides: dict[str, int] = field(default_factory=dict)
+    dropped_trials: int = 0
+    dropped_trial_reasons: list[str] = field(default_factory=list)
 
 
 _unwrap_inner_oracle = unwrap_oracle
@@ -1155,6 +1158,8 @@ def _resolve_whole_graph_disk_backed(
         fell_back_to_baseline: bool,
         rejected_for_parity: int,
         bisect_probes_used: int = 0,
+        dropped_trials: int = 0,
+        dropped_trial_reasons: Sequence[str] = (),
     ) -> Stage2ResolutionResult:
         clean_overrides = _canonical_site_overrides(choices, site_overrides, site_to_group)
         mat_arg = _materialize_arg(choices, clean_overrides)
@@ -1208,6 +1213,8 @@ def _resolve_whole_graph_disk_backed(
             rejected_for_parity=rejected_for_parity,
             bisect_probes_used=bisect_probes_used,
             winning_site_overrides=dict(clean_overrides),
+            dropped_trials=dropped_trials,
+            dropped_trial_reasons=list(dropped_trial_reasons),
         )
 
     def _materialize_to_path(
@@ -1268,6 +1275,8 @@ def _resolve_whole_graph_disk_backed(
     evaluations_used = 0
     rejected_for_parity = 0
     bisect_probes_used = 0
+    dropped_trials = 0
+    dropped_trial_reasons: list[str] = []
     bisect_probe_cache: dict[
         tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
         bool,
@@ -1331,7 +1340,7 @@ def _resolve_whole_graph_disk_backed(
         label: str,
         site_overrides: Mapping[str, int] | None = None,
     ) -> tuple[Path | None, LatencyStats] | Any | None:
-        nonlocal evaluations_used
+        nonlocal evaluations_used, dropped_trials
         clean_overrides = _canonical_site_overrides(choices, site_overrides, site_to_group)
         key = _config_key(group_ids, choices, clean_overrides)
         if key in eval_cache:
@@ -1351,6 +1360,14 @@ def _resolve_whole_graph_disk_backed(
                 workspace.remove_file(cand_path)
                 raise
             workspace.remove_file(cand_path)
+            reason = f"{label}: {type(exc).__name__}: {exc}"
+            dropped_trials += 1
+            dropped_trial_reasons.append(reason)
+            warnings.warn(
+                f"Stage-2 dropping candidate trial ({reason})",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             evaluations_used += 1
             eval_cache[key] = None
             return _FAILED_TRIAL
@@ -1451,6 +1468,8 @@ def _resolve_whole_graph_disk_backed(
                 fell_back_to_baseline=True,
                 rejected_for_parity=rejected_for_parity,
                 bisect_probes_used=bisect_probes_used,
+                dropped_trials=dropped_trials,
+                dropped_trial_reasons=dropped_trial_reasons,
             )
         if init_eval is _FAILED_TRIAL:
             fell_back_from_init = True
@@ -1719,6 +1738,8 @@ def _resolve_whole_graph_disk_backed(
         fell_back_to_baseline=fell_back_to_baseline,
         rejected_for_parity=rejected_for_parity,
         bisect_probes_used=bisect_probes_used,
+        dropped_trials=dropped_trials,
+        dropped_trial_reasons=dropped_trial_reasons,
     )
 
 
@@ -1911,6 +1932,8 @@ def resolve_whole_graph(
     evaluations_used = 0
     rejected_for_parity = 0
     bisect_probes_used = 0
+    dropped_trials = 0
+    dropped_trial_reasons: list[str] = []
     bisect_probe_cache: dict[
         tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
         bool,
@@ -1981,7 +2004,7 @@ def resolve_whole_graph(
         site_overrides: Mapping[str, int] | None = None,
         enable_profiling: bool = False,
     ) -> tuple[ModelProto | None, LatencyStats] | Any | None:
-        nonlocal evaluations_used
+        nonlocal evaluations_used, dropped_trials
         clean_overrides = _canonical_site_overrides(choices, site_overrides, site_to_group)
         key = _config_key(group_ids, choices, clean_overrides)
         if key in eval_cache:
@@ -1999,6 +2022,14 @@ def resolve_whole_graph(
         except Exception as exc:
             if is_baseline_trial or not _is_ep_execution_error(exc):
                 raise
+            reason = f"{dict(choices)}: {type(exc).__name__}: {exc}"
+            dropped_trials += 1
+            dropped_trial_reasons.append(reason)
+            warnings.warn(
+                f"Stage-2 dropping candidate trial ({reason})",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             evaluations_used += 1
             eval_cache[key] = None
             return _FAILED_TRIAL
@@ -2390,4 +2421,6 @@ def resolve_whole_graph(
         rejected_for_parity=rejected_for_parity,
         bisect_probes_used=bisect_probes_used,
         winning_site_overrides=dict(best_site_overrides),
+        dropped_trials=dropped_trials,
+        dropped_trial_reasons=dropped_trial_reasons,
     )

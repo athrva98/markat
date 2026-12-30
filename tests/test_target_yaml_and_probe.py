@@ -801,9 +801,11 @@ def test_screener_and_stage2_discard_failing_non_baseline_but_fail_on_baseline()
 
     class _PartialFailOracle:
         def benchmark(self, target: Any, _feed: Any, **_kw: Any) -> Any:
+            from markat.benchmark.oracle import EpCandidateExecutionError
+
             ops = {n.op_type for n in target.graph.node}
             if "Tanh" in ops:
-                raise RuntimeError("simulated EP node failure")
+                raise EpCandidateExecutionError("simulated EP node failure")
             if "Sigmoid" in ops:
                 return compute_latency_stats([1.0, 1.0, 1.0])
             return compute_latency_stats([5.0, 5.0, 5.0])
@@ -826,8 +828,10 @@ def test_screener_and_stage2_discard_failing_non_baseline_but_fail_on_baseline()
 
     class _BaseFailOracle:
         def benchmark(self, target: Any, _feed: Any, **_kw: Any) -> Any:
+            from markat.benchmark.oracle import EpCandidateExecutionError
+
             if "Relu" in {n.op_type for n in target.graph.node}:
-                raise RuntimeError("baseline crashed")
+                raise EpCandidateExecutionError("baseline crashed")
             return compute_latency_stats([1.0, 1.0, 1.0])
 
     with pytest.raises(RuntimeError, match="baseline crashed"):

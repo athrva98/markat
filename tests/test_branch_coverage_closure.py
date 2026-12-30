@@ -1276,9 +1276,11 @@ def test_stage2_disk_backed_and_in_memory_branches() -> None:
             self.calls = 0
 
         def benchmark(self, model_path_or_proto: object, _feed: object, **_kw: object) -> object:
+            from markat.benchmark.oracle import EpCandidateExecutionError
+
             self.calls += 1
             if self.fail_c1 and self.calls == 2:
-                raise RuntimeError("transient candidate fail")
+                raise EpCandidateExecutionError("transient candidate fail")
             # Return fast latency for non-base candidates so accept/bisect paths run.
             if self.calls == 1:
                 return compute_latency_stats([10.0, 10.1, 10.2])
@@ -1333,11 +1335,17 @@ def test_oracle_create_oracle_hil_spill_and_trtexec_stdout(
 
     # create_oracle presets: jax_xla, cpu with provider_options, trt with trt_cache_dir
     j_o = oracle_mod.create_oracle("tpu")
-    assert isinstance(j_o, oracle_mod.JaxXlaOracle)
+    assert isinstance(j_o, oracle_mod.JaxXlaOracle) and j_o.backend == "tpu" and j_o.matmul_precision == "high"
     c_o = oracle_mod.create_oracle("cpu", provider_options={"arena_extend_strategy": "kSameAsRequested"})
-    assert isinstance(c_o, oracle_mod.OrtEpOracle)
+    assert isinstance(c_o, oracle_mod.OrtEpOracle) and c_o.providers == [
+        ("CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})
+    ]
     t_o = oracle_mod.create_oracle("trt", trt_cache_dir=tmp_path / "trt_c")
-    assert isinstance(t_o, oracle_mod.OrtEpOracle)
+    assert (
+        isinstance(t_o, oracle_mod.OrtEpOracle)
+        and t_o.providers[0][0] == "TensorrtExecutionProvider"
+        and t_o.providers[0][1]["trt_engine_cache_path"] == str(tmp_path / "trt_c" / "engine_cache")
+    )
 
     # RemoteHilOracle large-proto external-data spill path
     m = helper.make_model(
@@ -2192,7 +2200,7 @@ def test_wave9_micro_guards_resolve_and_ponnx(
         opset_imports=[helper.make_opsetid("", 18)],
     )
     imp_p, imp_rep = import_onnx_to_ponnx(m_imp)
-    assert len(imp_p.graph.output) == 1 and imp_rep.choice_site_count >= 0
+    assert len(imp_p.graph.output) == 1 and imp_rep.choice_site_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -2250,7 +2258,7 @@ def test_wave10_export_ponnx_multi_profile_and_calibration() -> None:
         enable_precision_choices=False,
         max_k=3,
     )
-    assert rep_np.total_candidates >= 0 and len(proto_np.graph.output) == 1
+    assert rep_np.total_candidates == 4 and rep_np.choice_site_count == 2 and len(proto_np.graph.output) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -2442,7 +2450,7 @@ def test_wave11_surgical_stage2_folding_and_specializer() -> None:
     tp_no_raw.name = "nr"
     tp_no_raw.data_type = TensorProto.UNDEFINED
     tp_no_raw.dims.extend([2])
-    assert s2_mod._tensor_proto_byte_count(tp_no_raw) >= 0
+    assert s2_mod._tensor_proto_byte_count(tp_no_raw) == 8
 
     # stage2: _build_group_cost_vecs skips missing gid / empty candidates
     g_empty = helper.make_graph(
@@ -2761,7 +2769,7 @@ def test_wave12_surgical_multistream_specializer_exporter(
     # _try_rewrite_eager_attention_to_sdpa wrapper call on plain linear
     gm_id_sp = fx.symbolic_trace(nn.Linear(2, 2).eval())
     ev_sp, dec_sp = sp_mod._try_rewrite_eager_attention_to_sdpa(gm_id_sp)
-    assert ev_sp == [] and isinstance(dec_sp, list)
+    assert ev_sp == [] and dec_sp == []
 
     # exporter: _buffer_content_sig zero-storage / RuntimeError + _module_config_sig cycle
     assert exp_mod._buffer_content_sig(torch.empty(2, device="meta"))[0] == "meta"
@@ -2897,7 +2905,7 @@ def test_wave13_surgical_diffcover_closure(
         ir_version=10,
         opset_imports=[helper.make_opsetid("", 18)],
     )
-    assert isinstance(trt_mod._extract_precision_indices(m_dup_cs, "fp16"), dict)
+    assert trt_mod._extract_precision_indices(m_dup_cs, "fp16") == {}
 
     # cache: _detect_tpu_device_name exception fallback
     class _BrokenJax:
@@ -2908,16 +2916,11 @@ def test_wave13_surgical_diffcover_closure(
     assert ca_mod._detect_tpu_device_name() == "tpu:unavailable"
     monkeypatch.undo()
 
-    # screener: _to_tensor_proto bfloat16 path (skip if ml_dtypes absent? No, check dynamically via view)
-    try:
-        import ml_dtypes
+    import ml_dtypes
 
-        bf_arr = np.array([1.0, 2.0], dtype=ml_dtypes.bfloat16)
-        tp_bf = sc_mod._to_tensor_proto("bf_w", bf_arr)
-        assert tp_bf.data_type == TensorProto.BFLOAT16 and len(tp_bf.raw_data) == 4
-    except ImportError:
-        tp_f = sc_mod._to_tensor_proto("f_w", np.array([1.0, 2.0], dtype=np.float32))
-        assert tp_f.data_type == TensorProto.FLOAT
+    bf_arr = np.array([1.0, 2.0], dtype=ml_dtypes.bfloat16)
+    tp_bf = sc_mod._to_tensor_proto("bf_w", bf_arr)
+    assert tp_bf.data_type == TensorProto.BFLOAT16 and len(tp_bf.raw_data) == 4
 
     # verifier: _compute_output_fidelity non-finite scale + both zeros (cos=1.0)
     m_inf, msg_inf = vf_mod._compute_output_fidelity(
@@ -3100,7 +3103,7 @@ def test_wave14_surgical_folding_edge_paths() -> None:
 
     gm_ra = fx.symbolic_trace(_ReluAdd().eval())
     ev_ra = fold_mod.fold_constants(gm_ra)
-    assert isinstance(ev_ra, list)
+    assert ev_ra == [] and any(n.target is torch.relu for n in gm_ra.graph.nodes)
 
     # _fold_conv_bn_meta_skip: BatchNorm2d on meta device is left untouched
     class _MetaBn(nn.Module):
@@ -3142,3 +3145,252 @@ def test_wave14_surgical_folding_edge_paths() -> None:
     gf_sp.output(sp_n)
     gm_sp = fx.GraphModule(nn.Module(), gf_sp)
     assert fold_mod.fold_constants(gm_sp) == []
+
+
+# ---------------------------------------------------------------------------
+# 20. Phase 5 Round-1 regression tests (F-002, F-003, F-004, F-007, F-010, F-011)
+# ---------------------------------------------------------------------------
+
+
+def test_phase5_f003_f010_ep_error_narrowing_and_screener_round_state() -> None:
+    from markat.benchmark.oracle import (
+        EpCandidateExecutionError,
+        EpProviderMismatchError,
+        compute_latency_stats,
+    )
+    from markat.ponnx.schema import PONNX_DOMAIN, PONNX_OPSET_VERSION, make_choice_site_node
+    from markat.resolve.screener import Stage1ScreeningResult, screen_choice_groups
+    from markat.resolve.stage2 import resolve_whole_graph
+
+    g_b0 = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["y"])],
+        "c0",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+    )
+    g_b1 = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        "c1",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+    )
+    m_cs = helper.make_model(
+        helper.make_graph(
+            [
+                make_choice_site_node(
+                    site_id="s0",
+                    choice_group_id="g0",
+                    candidates=[g_b0, g_b1],
+                    candidate_meta=[{"precision": "fp32", "is_baseline": True}, {"precision": "fp32"}],
+                    inputs=["x"],
+                    outputs=["y"],
+                )
+            ],
+            "m_cs",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    feed = {"x": np.ones((1, 2), dtype=np.float32)}
+
+    # F-003: EpProviderMismatchError and arbitrary RuntimeError are NEVER swallowed in Stage 1 or Stage 2.
+    class _RaiseOracle:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+            self.ep_name = "CUDAExecutionProvider"
+
+        def benchmark(self, target: Any, *_a: Any, **_kw: Any) -> Any:
+            ops = {n.op_type for n in target.graph.node}
+            if "Relu" in ops:
+                raise self._exc
+            return compute_latency_stats([1.0, 1.0])
+
+    for fatal_exc in (EpProviderMismatchError("no CUDA"), RuntimeError("unrelated bug")):
+        with pytest.raises(type(fatal_exc)):
+            screen_choice_groups(
+                m_cs, _RaiseOracle(fatal_exc), feed, allow_unscreened_groups=True, seed=0
+            )
+        s1_init = Stage1ScreeningResult(
+            winner_choices={"g0": 1}, rankings={"g0": [1, 0]}, relative_latency_shares={"g0": 1.0}
+        )
+        with pytest.raises(type(fatal_exc)):
+            resolve_whole_graph(
+                m_cs,
+                s1_init,
+                _RaiseOracle(fatal_exc),
+                feed,
+                check_output_finite=False,
+            )
+
+    # F-003: EpCandidateExecutionError drops non-baseline candidate with warning + telemetry.
+    with pytest.warns(RuntimeWarning, match="Stage-1 dropping candidate 1"):
+        s1_drop = screen_choice_groups(
+            m_cs,
+            _RaiseOracle(EpCandidateExecutionError("kernel unsupported")),
+            feed,
+            allow_unscreened_groups=True,
+            seed=0,
+        )
+    assert s1_drop.rankings["g0"] == [0]
+    assert "kernel unsupported" in s1_drop.dropped_candidates["g0"][1]
+
+    s1_for_s2 = Stage1ScreeningResult(
+        winner_choices={"g0": 1}, rankings={"g0": [1, 0]}, relative_latency_shares={"g0": 1.0}
+    )
+    with pytest.warns(RuntimeWarning, match="Stage-2 dropping candidate trial"):
+        s2_drop = resolve_whole_graph(
+            m_cs,
+            s1_for_s2,
+            _RaiseOracle(EpCandidateExecutionError("kernel unsupported")),
+            feed,
+            check_output_finite=False,
+        )
+    assert s2_drop.dropped_trials == 1
+    assert any("kernel unsupported" in r for r in s2_drop.dropped_trial_reasons)
+    assert s2_drop.winning_choices == {"g0": 0}
+
+    # F-010: round-1 shuffled order where non-baseline (1) fails BEFORE baseline (0) fails.
+    class _BothFailRound1:
+        ep_name = "CPUExecutionProvider"
+
+        def benchmark(self, target: Any, *_a: Any, **_kw: Any) -> Any:
+            ops = {n.op_type for n in target.graph.node}
+            raise EpCandidateExecutionError("relu fail" if "Relu" in ops else "base fail")
+
+    with pytest.warns(RuntimeWarning, match="Stage-1"):
+        s1_r1 = screen_choice_groups(
+            m_cs, _BothFailRound1(), feed, allow_unscreened_groups=True, seed=0
+        )
+    assert s1_r1.early_stopped["g0"] == {}
+    assert s1_r1.rankings["g0"] == [0, 1]
+    assert s1_r1.rounds_run["g0"] == 0
+    assert 0 in s1_r1.dropped_candidates["g0"]
+
+    # F-010: round-2 baseline failure preserves completed round-1 stats and rounds_run == 1.
+    class _FailBaseRound2:
+        ep_name = "CPUExecutionProvider"
+
+        def __init__(self) -> None:
+            self.base_calls = 0
+
+        def benchmark(self, target: Any, *_a: Any, **_kw: Any) -> Any:
+            ops = {n.op_type for n in target.graph.node}
+            if "Relu" not in ops:
+                self.base_calls += 1
+                if self.base_calls >= 2:
+                    raise EpCandidateExecutionError("base round 2 fail")
+            return compute_latency_stats([1.0, 2.0] if "Relu" in ops else [0.9, 1.9])
+
+    with pytest.warns(RuntimeWarning, match="on round 2"):
+        s1_r2 = screen_choice_groups(
+            m_cs,
+            _FailBaseRound2(),
+            feed,
+            allow_unscreened_groups=True,
+            initial_iters=2,
+            max_iters=4,
+            seed=0,
+        )
+    assert s1_r2.rounds_run["g0"] == 1
+    assert 0 in s1_r2.candidate_stats["g0"]
+    assert 1 in s1_r2.candidate_stats["g0"]
+    assert s1_r2.winner_choices["g0"] == 0
+
+
+def test_phase5_f004_f007_f011_f002_regressions(tmp_path: Path) -> None:
+    import hashlib
+    import sys
+
+    import onnx
+
+    from markat.backends.profiles import TargetBackendProfile
+    from markat.benchmark.oracle import _inline_external_data_for_openvino
+    from markat.config import QuantizationConfig, QuantScheme, SimplificationConfig, _DEFAULT_CANDIDATE_SCHEMES
+    from markat.ponnx.external_data import write_model_external_streaming
+    from markat.ponnx.materializer import materialize_onnx
+
+    # F-004: omitted candidate_schemes adopts target_backend.allowed_schemes (includes FP16);
+    # explicit list equal to _DEFAULT_CANDIDATE_SCHEMES is intersected (excludes FP16).
+    cuda_prof = TargetBackendProfile.from_yaml("cuda_gpu")
+    cfg_default = SimplificationConfig(target_backend=cuda_prof)
+    assert QuantScheme.FP16 in cfg_default.quantization.candidate_schemes
+    cfg_explicit = SimplificationConfig(
+        target_backend=cuda_prof,
+        quantization=QuantizationConfig(candidate_schemes=list(_DEFAULT_CANDIDATE_SCHEMES)),
+    )
+    assert QuantScheme.FP16 not in cfg_explicit.quantization.candidate_schemes
+    assert QuantScheme.FP32 in cfg_explicit.quantization.candidate_schemes
+
+    # F-007: materialize_onnx preserves Mish; OpenVINO session preparation lowers Mish.
+    m_mish = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Mish", ["x"], ["y"])],
+            "mish_g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    mat_mish, _ = materialize_onnx(m_mish, {})
+    assert [n.op_type for n in mat_mish.graph.node] == ["Mish"]
+    raw_mish = mat_mish.SerializeToString()
+    assert _inline_external_data_for_openvino(raw_mish, "CUDAExecutionProvider") == raw_mish
+    ov_bytes = _inline_external_data_for_openvino(raw_mish, "OpenVINOExecutionProvider")
+    assert isinstance(ov_bytes, bytes)
+    ov_m = onnx.load_from_string(ov_bytes)
+    assert [n.op_type for n in ov_m.graph.node] == ["Softplus", "Tanh", "Mul"]
+
+    # F-011: truncated external sidecar raises ValueError("Short read ...").
+    w_arr = np.arange(16, dtype=np.int64).reshape(4, 4)
+    m_ext = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["w"], ["y"])],
+            "ext_short",
+            [],
+            [helper.make_tensor_value_info("y", TensorProto.INT64, [4, 4])],
+            initializer=[numpy_helper.from_array(w_arr, "w")],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    # Mark tensor external pointing to a truncated sidecar
+    ext_path = tmp_path / "short.onnx"
+    data_path = tmp_path / "short.onnx.data"
+    write_model_external_streaming(m_ext, ext_path)
+    ext_skel = onnx.load(str(ext_path), load_external_data=False)
+    for init in ext_skel.graph.initializer:
+        init.data_location = TensorProto.EXTERNAL
+        del init.external_data[:]
+        init.external_data.add(key="location", value="short.onnx.data")
+        init.external_data.add(key="offset", value="0")
+        init.external_data.add(key="length", value="128")
+    data_path.write_bytes(b"\x00" * 16)
+    with pytest.raises(ValueError, match="Short read for external tensor"):
+        write_model_external_streaming(ext_skel, tmp_path / "out_short.onnx", source_dir=tmp_path)
+
+    # F-002: policy_check normalizes CRLF to LF for Review prompt SHA-256.
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    import scripts.policy_check as pc
+
+    prompt_bytes_lf = (repo_root / pc.REVIEW_PROMPT_PATH).read_bytes().replace(b"\r\n", b"\n")
+    expected_lf_sha = hashlib.sha256(prompt_bytes_lf).hexdigest()
+    assert expected_lf_sha == "aa84db84d899f8a727c3e89a58f97cb6d32deb2948e10bef8b25ba4fffe99326"
+    # Verify validate_pr_body accepts LF digest even on CRLF Windows checkout.
+    sample_body = (
+        "## Phase 5 Review\n"
+        "- **Reviewer:** Test Reviewer\n"
+        f"- **Review prompt path:** {pc.REVIEW_PROMPT_PATH}\n"
+        f"- **Review prompt SHA-256:** {expected_lf_sha}\n"
+        "- **Reviewed SHA:** 1234567\n"
+        "- **Verdict:** approve\n"
+        "- **All comments & nits resolved:** yes (0 open)\n"
+        "- **Adversarial findings checked:** verified paths\n"
+        "- **Review comments:** Clean round\n"
+    )
+    errs = pc.validate_pr_body(sample_body)
+    assert not any("Review prompt SHA-256" in e for e in errs)

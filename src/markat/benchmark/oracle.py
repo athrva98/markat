@@ -455,9 +455,23 @@ def _provider_name(entry: str | tuple[str, dict[str, Any]]) -> str:
     return entry[0] if isinstance(entry, tuple) else entry
 
 
+class EpProviderMismatchError(RuntimeError):
+    """Raised when the requested native EP is unavailable or not active first."""
+
+
+class EpCandidateExecutionError(RuntimeError):
+    """Raised when a single candidate fails to load or execute on the target EP."""
+
+
 def _is_ep_execution_error(exc: BaseException) -> bool:
-    """Return True for runtime/ORT execution or load errors (never programming errors)."""
-    if isinstance(exc, RuntimeError):
+    """Return True only for concrete candidate EP execution/load failures.
+
+    Never classifies provider-mismatch/CPU-fallback errors or arbitrary
+    ``RuntimeError`` instances as droppable candidate errors.
+    """
+    if isinstance(exc, EpProviderMismatchError):
+        return False
+    if isinstance(exc, EpCandidateExecutionError):
         return True
     try:
         import onnxruntime as _ort
@@ -486,19 +500,39 @@ def _inline_external_data_for_openvino(
     session_source: bytes | str,
     primary_ep: str,
 ) -> bytes | str:
-    """Inline <1.8 GiB external-data .onnx files for OpenVINO EP CWD path resolution."""
-    if primary_ep != "OpenVINOExecutionProvider" or not isinstance(session_source, str):
+    """Prepare ONNX sessions strictly for OpenVINO EP (inline <1.8 GiB external data and lower Mish)."""
+    if primary_ep != "OpenVINOExecutionProvider":
         return session_source
     from markat.ponnx.external_data import model_total_weight_bytes
-    from markat.ponnx.materializer import EXTERNAL_DATA_THRESHOLD_BYTES
+    from markat.ponnx.materializer import (
+        EXTERNAL_DATA_THRESHOLD_BYTES,
+        _lower_mish_to_softplus_tanh,
+        _model_contains_op,
+    )
+
+    if isinstance(session_source, bytes):
+        if b"Mish" not in session_source:
+            return session_source
+        proto = onnx.load_from_string(session_source)
+        if _model_contains_op(proto, "Mish"):
+            _lower_mish_to_softplus_tanh(proto)
+            return proto.SerializeToString()
+        return session_source
 
     skeleton = onnx.load(session_source, load_external_data=False)
-    if not _has_external_data(skeleton):
+    has_ext = _has_external_data(skeleton)
+    has_mish = _model_contains_op(skeleton, "Mish")
+    if not has_ext and not has_mish:
         return session_source
-    base_dir = Path(session_source).parent
-    if model_total_weight_bytes(skeleton, base_dir=base_dir) >= EXTERNAL_DATA_THRESHOLD_BYTES:
-        return session_source
-    inlined = onnx.load(session_source, load_external_data=True)
+    if has_ext:
+        base_dir = Path(session_source).parent
+        if model_total_weight_bytes(skeleton, base_dir=base_dir) >= EXTERNAL_DATA_THRESHOLD_BYTES:
+            return session_source
+        inlined = onnx.load(session_source, load_external_data=True)
+    else:
+        inlined = skeleton
+    if has_mish:
+        _lower_mish_to_softplus_tanh(inlined)
     return inlined.SerializeToString()
 
 
@@ -599,7 +633,7 @@ class OrtEpOracle:
             return
         hint = _PROVIDER_INSTALL_HINTS.get(primary)
         hint_msg = f" Install with: {hint}." if hint else ""
-        raise RuntimeError(
+        raise EpProviderMismatchError(
             f"Requested primary ONNX Runtime execution provider {primary!r} is not "
             f"available in this environment (requested: {requested}, available: {available})."
             f"{hint_msg}"
@@ -690,7 +724,7 @@ class OrtEpOracle:
             if self.require_provider:
                 active_providers = [str(p) for p in session.get_providers()]
                 if not active_providers or active_providers[0] != primary_ep:
-                    raise RuntimeError(
+                    raise EpProviderMismatchError(
                         f"Requested primary ONNX Runtime execution provider {primary_ep!r} "
                         f"is not active first in the created InferenceSession "
                         f"(active: {active_providers}, requested: {session_providers})."

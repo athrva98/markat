@@ -654,6 +654,11 @@ def write_model_external_streaming(
         with src_path.open("rb") as src_f:
             src_f.seek(src_off)
             raw = src_f.read() if src_len is None else src_f.read(src_len)
+        if src_len is not None and len(raw) != src_len:
+            raise ValueError(
+                f"Short read for external tensor {tensor.name!r} from {src_path}: "
+                f"expected {src_len} bytes at offset {src_off}, got {len(raw)}"
+            )
         inline_tp = TensorProto()
         inline_tp.name = tensor.name
         inline_tp.data_type = tensor.data_type

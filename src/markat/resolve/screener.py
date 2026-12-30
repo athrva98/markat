@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 import onnx
@@ -58,6 +59,7 @@ class Stage1ScreeningResult:
     candidate_stats: dict[str, dict[int, LatencyStats]] = field(default_factory=dict)
     early_stopped: dict[str, dict[int, int]] = field(default_factory=dict)
     rounds_run: dict[str, int] = field(default_factory=dict)
+    dropped_candidates: dict[str, dict[int, str]] = field(default_factory=dict)
 
 
 def _to_torch_tensor(value: Any) -> torch.Tensor:
@@ -704,6 +706,7 @@ def screen_choice_groups(
     candidate_stats: dict[str, dict[int, LatencyStats]] = {}
     early_stopped: dict[str, dict[int, int]] = {}
     rounds_run: dict[str, int] = {}
+    dropped_candidates: dict[str, dict[int, str]] = {}
 
     for group_id in group_ids:
         temp_paths: list[Path] = []
@@ -774,6 +777,9 @@ def screen_choice_groups(
             group_unscreened = False
             while active:
                 num_rounds += 1
+                prev_stats = dict(stats_map)
+                prev_reached = dict(round_reached)
+                prev_stopped = dict(stopped_at)
                 eval_order = list(active)
                 if len(eval_order) > 1:
                     round_rng = np.random.default_rng(seed + num_rounds * 1009)
@@ -789,16 +795,40 @@ def screen_choice_groups(
                         )
                     except Exception as exc:
                         if cand_idx == 0 and allow_unscreened_groups and _is_ep_execution_error(exc):
-                            group_unscreened = True
+                            reason = f"{type(exc).__name__}: {exc}"
+                            dropped_candidates.setdefault(group_id, {})[cand_idx] = reason
+                            warnings.warn(
+                                f"Stage-1 baseline candidate 0 failed for group {group_id!r} "
+                                f"on round {num_rounds} ({reason})",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                            if num_rounds == 1:
+                                group_unscreened = True
+                                stopped_at.clear()
+                                break
+                            # Round >= 2: roll back aborted partial round so completed prior round stands intact.
+                            stats_map = prev_stats
+                            round_reached = prev_reached
+                            stopped_at = prev_stopped
+                            num_rounds -= 1
                             break
                         if cand_idx == 0 or not _is_ep_execution_error(exc):
                             raise
+                        reason = f"{type(exc).__name__}: {exc}"
+                        dropped_candidates.setdefault(group_id, {})[cand_idx] = reason
+                        warnings.warn(
+                            f"Stage-1 dropping candidate {cand_idx} for group {group_id!r} "
+                            f"({reason})",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                         failed_in_round.append(cand_idx)
                         stopped_at[cand_idx] = 0
                         continue
                     round_reached[cand_idx] = num_rounds
 
-                if group_unscreened:
+                if group_unscreened or (cand_idx == 0 and 0 in dropped_candidates.get(group_id, {})):
                     break
 
                 if failed_in_round:
@@ -893,4 +923,5 @@ def screen_choice_groups(
         candidate_stats=candidate_stats,
         early_stopped=early_stopped,
         rounds_run=rounds_run,
+        dropped_candidates=dropped_candidates,
     )

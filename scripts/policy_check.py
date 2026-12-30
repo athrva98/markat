@@ -2065,7 +2065,9 @@ def validate_pr_body(
                 "PR body '## Phase 5 Review' must specify a valid 64-hex '- **Review prompt SHA-256:**'"
             )
         elif prompt_file.is_file():
-            expected_sha = hashlib.sha256(prompt_file.read_bytes()).hexdigest()
+            expected_sha = hashlib.sha256(
+                prompt_file.read_bytes().replace(b"\r\n", b"\n")
+            ).hexdigest()
             if prompt_sha_val.lower() != expected_sha.lower():
                 errors.append(
                     f"PR body '## Phase 5 Review' Review prompt SHA-256 '{prompt_sha_val}' "

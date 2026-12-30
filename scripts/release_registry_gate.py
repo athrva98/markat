@@ -1578,7 +1578,12 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
                 f"WayFormer checkpoint {ckpt_path} in {repo!r} missing expected "
                 "'perceiver_encoder.self_attn_*.attention.q_proj.weight' keys"
             )
-        wf = _WayFormerEnc(max(len(sa_groups), 2))
+        wf = _WayFormerEnc(len(sa_groups))
+        if "perceiver_encoder.out_norm.weight" in sd and "perceiver_encoder.out_norm.bias" in sd:
+            wf.out_norm.weight.data.copy_(sd["perceiver_encoder.out_norm.weight"])
+            wf.out_norm.bias.data.copy_(sd["perceiver_encoder.out_norm.bias"])
+        else:
+            wf.out_norm = nn.Identity()
         for idx, grp in enumerate(sa_groups[: len(wf.blocks)]):
             blk = wf.blocks[idx]
             ap = f"{grp}.0.module"
@@ -1662,8 +1667,20 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
                 in_feats = int(pol.diffusion.unet.down_modules[0][0].cond_encoder[1].in_features)
                 step_dim = int(pol.config.diffusion_step_embed_dim)
                 cond_dim = in_feats - step_dim
-            except (AttributeError, IndexError, TypeError, ValueError):
+            except (AttributeError, IndexError, TypeError, ValueError) as exc:
+                import warnings
+
                 cond_dim = int(shape[-1])
+                warnings.warn(
+                    f"{key}: failed to infer diffusion_pusht cond_dim from UNet "
+                    f"({type(exc).__name__}: {exc}); falling back to shape[-1]={cond_dim}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            if cond_dim <= 0:
+                raise RuntimeError(
+                    f"{key}: invalid inferred diffusion_pusht cond_dim={cond_dim}"
+                )
 
             class _DiffWrap(nn.Module):
                 def __init__(self, inner: Any) -> None:

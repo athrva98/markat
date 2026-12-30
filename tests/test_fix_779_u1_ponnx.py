@@ -2184,7 +2184,9 @@ def test_materialize_lowers_isnan_to_not_equal_exact_parity() -> None:
 
 
 def test_materialize_lowers_mish_to_softplus_tanh_exact_parity() -> None:
-    """Mish(x) lowers to exact Mul(x, Tanh(Softplus(x))) during materialization for OpenVINO EP."""
+    """Mish(x) is preserved by materialize_onnx and lowered strictly for OpenVINO EP."""
+    from markat.benchmark.oracle import _inline_external_data_for_openvino
+
     x_vals = np.array([-100.0, -20.0, -3.0, -1.0, 0.0, 1.0, 3.0, 20.0, 100.0], dtype=np.float32)
     for onnx_dt, np_dt, tol in (
         (TensorProto.FLOAT, np.float32, 1e-5),
@@ -2198,13 +2200,20 @@ def test_materialize_lowers_mish_to_softplus_tanh_exact_parity() -> None:
         )
         m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
         mat, _ = materialize_onnx(m, {}, check_model=True)
-        ops = [n.op_type for n in mat.graph.node]
+        assert [n.op_type for n in mat.graph.node] == ["Mish"]
+
+        ov_bytes = _inline_external_data_for_openvino(
+            mat.SerializeToString(), "OpenVINOExecutionProvider"
+        )
+        assert isinstance(ov_bytes, bytes)
+        ov_m = onnx.load_from_string(ov_bytes)
+        ops = [n.op_type for n in ov_m.graph.node]
         assert "Mish" not in ops
         assert ops == ["Softplus", "Tanh", "Mul"]
 
         x_in = x_vals.astype(np_dt)
         ref = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x_in})[0]
-        got = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x_in})[0]
+        got = ort.InferenceSession(ov_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": x_in})[0]
         assert np.all(np.isfinite(got))
         np.testing.assert_allclose(got, ref, rtol=tol, atol=tol)
 

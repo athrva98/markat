@@ -307,7 +307,7 @@ def _valid_pr_body() -> str:
         "- **Reviewer:** independent-reviewer-01\n"
         "- **Reviewed SHA:** abc1234\n"
         "- **Review prompt path:** docs/policy/review_agent_prompt.md\n"
-        f"- **Review prompt SHA-256:** {hashlib.sha256((ROOT / 'docs/policy/review_agent_prompt.md').read_bytes()).hexdigest()}\n"
+        f"- **Review prompt SHA-256:** {hashlib.sha256((ROOT / 'docs/policy/review_agent_prompt.md').read_bytes().replace(b'\r\n', b'\n')).hexdigest()}\n"
         "- **Verdict:** approve\n"
         "- **All comments & nits resolved:** yes (0 open)\n"
         "- **Adversarial findings checked:** Verified no unwired YAML/config fields, no cross-EP shortcuts, no < 1.00x regressions, and boundary/failure-mode test coverage.\n"
@@ -385,7 +385,7 @@ def test_phase5_review_validation() -> None:
     assert any("Review prompt path" in e for e in policy.validate_pr_body(bad_prompt_path))
 
     # Invalid or mismatched prompt SHA-256 fails.
-    real_sha = hashlib.sha256((ROOT / "docs/policy/review_agent_prompt.md").read_bytes()).hexdigest()
+    real_sha = hashlib.sha256((ROOT / "docs/policy/review_agent_prompt.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     bad_prompt_sha = _valid_pr_body().replace(real_sha, "not-a-sha")
     assert any("valid 64-hex" in e for e in policy.validate_pr_body(bad_prompt_sha))
     wrong_prompt_sha = _valid_pr_body().replace(real_sha, "0" * 64)

@@ -612,6 +612,67 @@ def _evaluate_recipe_entry(
         active.remove(target_name)
 
 
+def _rewrite_op_in_model(
+    model: ModelProto,
+    op_type: str,
+    build_nodes: Any,
+) -> int:
+    """Replace single-input/single-output ``op_type`` nodes across graph, subgraphs, and functions."""
+    replaced = 0
+
+    def _collect_names(nodes: Sequence[NodeProto], used: set[str]) -> None:
+        for n in nodes:
+            for nm in n.input:
+                if nm:
+                    used.add(nm)
+            for nm in n.output:
+                if nm:
+                    used.add(nm)
+
+    def _rewrite_node_list(nodes: Any, used: set[str]) -> int:
+        local = 0
+        new_nodes: list[NodeProto] = []
+        for node in nodes:
+            for attr in node.attribute:
+                if attr.type == AttributeProto.GRAPH:
+                    local += _rewrite_graph(attr.g)
+                elif attr.type == AttributeProto.GRAPHS:
+                    for sub_g in attr.graphs:
+                        local += _rewrite_graph(sub_g)
+            if (
+                node.op_type == op_type
+                and node.domain in ("", "ai.onnx")
+                and len(node.input) == 1
+                and len(node.output) == 1
+            ):
+                new_nodes.extend(build_nodes(node, used))
+                local += 1
+            else:
+                new_nodes.append(node)
+        if local > 0:
+            del nodes[:]
+            nodes.extend(new_nodes)
+        return local
+
+    def _rewrite_graph(graph: GraphProto) -> int:
+        used: set[str] = set()
+        for vi in (*graph.input, *graph.output, *graph.value_info):
+            if vi.name:
+                used.add(vi.name)
+        for init in graph.initializer:
+            if init.name:
+                used.add(init.name)
+        _collect_names(graph.node, used)
+        return _rewrite_node_list(graph.node, used)
+
+    replaced += _rewrite_graph(model.graph)
+    for fn in model.functions:
+        used_fn: set[str] = set(fn.input) | set(fn.output)
+        _collect_names(fn.node, used_fn)
+        replaced += _rewrite_node_list(fn.node, used_fn)
+    return replaced
+
+
 def _lower_isnan_to_not_equal(model: ModelProto) -> int:
     """Lower ``IsNaN(x)`` to IEEE-754 identical ``Not(Equal(x, x))``.
 
@@ -619,83 +680,27 @@ def _lower_isnan_to_not_equal(model: ModelProto) -> int:
     ``Not(Equal(x, x))`` is bit-for-bit identical for all float dtypes and
     executes natively across OpenVINO, CUDA, TensorRT, MLAS, and JAX/XLA.
     """
-    replaced = 0
 
-    def _collect_names(nodes: Sequence[NodeProto], used: set[str]) -> None:
-        for n in nodes:
-            for nm in n.input:
-                if nm:
-                    used.add(nm)
-            for nm in n.output:
-                if nm:
-                    used.add(nm)
+    def _build(node: NodeProto, used: set[str]) -> list[NodeProto]:
+        x_name = node.input[0]
+        y_name = node.output[0]
+        stem = node.name or y_name
+        eq_out = _allocate_unique_name(f"{stem}_isnan_eq", used)
+        eq_node = helper.make_node(
+            "Equal",
+            [x_name, x_name],
+            [eq_out],
+            name=_allocate_unique_name(f"{stem}_eq", used),
+        )
+        not_node = helper.make_node(
+            "Not",
+            [eq_out],
+            [y_name],
+            name=_allocate_unique_name(f"{stem}_not", used),
+        )
+        return [eq_node, not_node]
 
-    def _unique_name(base: str, used: set[str]) -> str:
-        cand = base
-        idx = 0
-        while cand in used:
-            idx += 1
-            cand = f"{base}_{idx}"
-        used.add(cand)
-        return cand
-
-    def _rewrite_node_list(nodes: Any, used: set[str]) -> int:
-        local = 0
-        new_nodes: list[NodeProto] = []
-        for node in nodes:
-            for attr in node.attribute:
-                if attr.type == AttributeProto.GRAPH:
-                    local += _rewrite_graph(attr.g)
-                elif attr.type == AttributeProto.GRAPHS:
-                    for sub_g in attr.graphs:
-                        local += _rewrite_graph(sub_g)
-            if (
-                node.op_type == "IsNaN"
-                and node.domain in ("", "ai.onnx")
-                and len(node.input) == 1
-                and len(node.output) == 1
-            ):
-                x_name = node.input[0]
-                y_name = node.output[0]
-                eq_out = _unique_name(f"{node.name or y_name}_isnan_eq", used)
-                eq_node = helper.make_node(
-                    "Equal",
-                    [x_name, x_name],
-                    [eq_out],
-                    name=_unique_name(f"{node.name or y_name}_eq", used),
-                )
-                not_node = helper.make_node(
-                    "Not",
-                    [eq_out],
-                    [y_name],
-                    name=_unique_name(f"{node.name or y_name}_not", used),
-                )
-                new_nodes.extend((eq_node, not_node))
-                local += 1
-            else:
-                new_nodes.append(node)
-        if local > 0:
-            del nodes[:]
-            nodes.extend(new_nodes)
-        return local
-
-    def _rewrite_graph(graph: GraphProto) -> int:
-        used: set[str] = set()
-        for vi in (*graph.input, *graph.output, *graph.value_info):
-            if vi.name:
-                used.add(vi.name)
-        for init in graph.initializer:
-            if init.name:
-                used.add(init.name)
-        _collect_names(graph.node, used)
-        return _rewrite_node_list(graph.node, used)
-
-    replaced += _rewrite_graph(model.graph)
-    for fn in model.functions:
-        used_fn: set[str] = set(fn.input) | set(fn.output)
-        _collect_names(fn.node, used_fn)
-        replaced += _rewrite_node_list(fn.node, used_fn)
-    return replaced
+    return _rewrite_op_in_model(model, "IsNaN", _build)
 
 
 def _lower_mish_to_softplus_tanh(model: ModelProto) -> int:
@@ -703,94 +708,108 @@ def _lower_mish_to_softplus_tanh(model: ModelProto) -> int:
 
     OpenVINO EP leaves several ``Mish`` subgraphs on the default CPU EP (triggering
     ``disable_cpu_ep_fallback="1"`` failures on e.g. ``diffusion_pusht_unet``).
-    Expanding ``Mish`` to its ONNX definition executes strictly on OpenVINO EP
-    with identical semantics across FP32/FP16.
+    Called strictly for OpenVINO EP session preparation so non-OpenVINO backends
+    retain native fused ``Mish`` kernels.
     """
-    replaced = 0
 
-    def _collect_names(nodes: Sequence[NodeProto], used: set[str]) -> None:
-        for n in nodes:
-            for nm in n.input:
-                if nm:
-                    used.add(nm)
-            for nm in n.output:
-                if nm:
-                    used.add(nm)
+    def _build(node: NodeProto, used: set[str]) -> list[NodeProto]:
+        x_name = node.input[0]
+        y_name = node.output[0]
+        stem = node.name or y_name
+        sp_out = _allocate_unique_name(f"{stem}_mish_sp", used)
+        th_out = _allocate_unique_name(f"{stem}_mish_th", used)
+        sp_node = helper.make_node(
+            "Softplus",
+            [x_name],
+            [sp_out],
+            name=_allocate_unique_name(f"{stem}_sp", used),
+        )
+        th_node = helper.make_node(
+            "Tanh",
+            [sp_out],
+            [th_out],
+            name=_allocate_unique_name(f"{stem}_th", used),
+        )
+        mul_node = helper.make_node(
+            "Mul",
+            [x_name, th_out],
+            [y_name],
+            name=_allocate_unique_name(f"{stem}_mul", used),
+        )
+        return [sp_node, th_node, mul_node]
 
-    def _unique_name(base: str, used: set[str]) -> str:
-        cand = base
-        idx = 0
-        while cand in used:
-            idx += 1
-            cand = f"{base}_{idx}"
-        used.add(cand)
-        return cand
+    return _rewrite_op_in_model(model, "Mish", _build)
 
-    def _rewrite_node_list(nodes: Any, used: set[str]) -> int:
-        local = 0
-        new_nodes: list[NodeProto] = []
+
+def _model_contains_op(model: ModelProto, op_type: str) -> bool:
+    """Return True if ``op_type`` appears anywhere in ``model`` (subgraphs/functions included)."""
+
+    def _scan(nodes: Sequence[NodeProto]) -> bool:
         for node in nodes:
+            if node.op_type == op_type and node.domain in ("", "ai.onnx"):
+                return True
             for attr in node.attribute:
-                if attr.type == AttributeProto.GRAPH:
-                    local += _rewrite_graph(attr.g)
-                elif attr.type == AttributeProto.GRAPHS:
-                    for sub_g in attr.graphs:
-                        local += _rewrite_graph(sub_g)
-            if (
-                node.op_type == "Mish"
-                and node.domain in ("", "ai.onnx")
-                and len(node.input) == 1
-                and len(node.output) == 1
-            ):
-                x_name = node.input[0]
-                y_name = node.output[0]
-                stem = node.name or y_name
-                sp_out = _unique_name(f"{stem}_mish_sp", used)
-                th_out = _unique_name(f"{stem}_mish_th", used)
-                sp_node = helper.make_node(
-                    "Softplus",
-                    [x_name],
-                    [sp_out],
-                    name=_unique_name(f"{stem}_sp", used),
-                )
-                th_node = helper.make_node(
-                    "Tanh",
-                    [sp_out],
-                    [th_out],
-                    name=_unique_name(f"{stem}_th", used),
-                )
-                mul_node = helper.make_node(
-                    "Mul",
-                    [x_name, th_out],
-                    [y_name],
-                    name=_unique_name(f"{stem}_mul", used),
-                )
-                new_nodes.extend((sp_node, th_node, mul_node))
-                local += 1
-            else:
-                new_nodes.append(node)
-        if local > 0:
-            del nodes[:]
-            nodes.extend(new_nodes)
-        return local
+                if attr.type == AttributeProto.GRAPH and _scan(attr.g.node):
+                    return True
+                if attr.type == AttributeProto.GRAPHS and any(_scan(sg.node) for sg in attr.graphs):
+                    return True
+        return False
 
-    def _rewrite_graph(graph: GraphProto) -> int:
-        used: set[str] = set()
+    if _scan(model.graph.node):
+        return True
+    return any(_scan(fn.node) for fn in model.functions)
+
+
+def _upgrade_opset_for_fp16_relu(model: ModelProto) -> bool:
+    """Upgrade default opset 18 -> 19 when the model contains FP16 tensors and ``Relu``.
+
+    Under default opset 18, ORT CPU inlines FP16 ``Relu`` (version 14) as
+    ``_inlfunc_Relu_Zero`` (``Max``), inserting extra ``ReorderInput``/``ReorderOutput``
+    nodes and breaking ``Conv+Relu`` Nchwc fusion. Bumping to opset 19 keeps
+    ``Conv+Relu`` fused on ORT CPU while remaining backward-compatible across EPs.
+    """
+    default_imps = [imp for imp in model.opset_import if imp.domain in ("", "ai.onnx")]
+    if not any(imp.version == 18 for imp in default_imps):
+        return False
+    if not _model_contains_op(model, "Relu"):
+        return False
+
+    def _has_fp16_graph(graph: GraphProto) -> bool:
         for vi in (*graph.input, *graph.output, *graph.value_info):
-            if vi.name:
-                used.add(vi.name)
+            if vi.type.HasField("tensor_type") and vi.type.tensor_type.elem_type == TensorProto.FLOAT16:
+                return True
         for init in graph.initializer:
-            if init.name:
-                used.add(init.name)
-        _collect_names(graph.node, used)
-        return _rewrite_node_list(graph.node, used)
+            if init.data_type == TensorProto.FLOAT16:
+                return True
+        for node in graph.node:
+            if node.op_type == "Cast" and node.domain in ("", "ai.onnx"):
+                for attr in node.attribute:
+                    if attr.name == "to" and attr.i == TensorProto.FLOAT16:
+                        return True
+            for attr in node.attribute:
+                if attr.type == AttributeProto.GRAPH and _has_fp16_graph(attr.g):
+                    return True
+                if attr.type == AttributeProto.GRAPHS and any(_has_fp16_graph(sg) for sg in attr.graphs):
+                    return True
+        return False
 
-    replaced += _rewrite_graph(model.graph)
-    for fn in model.functions:
-        used_fn: set[str] = set(fn.input) | set(fn.output)
-        _collect_names(fn.node, used_fn)
-        replaced += _rewrite_node_list(fn.node, used_fn)
-    return replaced
+    has_fp16 = _has_fp16_graph(model.graph)
+    if not has_fp16:
+        for fn in model.functions:
+            for node in fn.node:
+                if node.op_type == "Cast" and node.domain in ("", "ai.onnx"):
+                    if any(attr.name == "to" and attr.i == TensorProto.FLOAT16 for attr in node.attribute):
+                        has_fp16 = True
+                        break
+            if has_fp16:
+                break
+    if not has_fp16:
+        return False
+
+    for imp in default_imps:
+        if imp.version == 18:
+            imp.version = 19
+    return True
 
 
 def _materialize_winning_recipes(
@@ -1963,7 +1982,7 @@ def materialize_onnx(
         keep_external_data=keep_external_data,
     )
     _lower_isnan_to_not_equal(model)
-    _lower_mish_to_softplus_tanh(model)
+    _upgrade_opset_for_fp16_relu(model)
 
     final_referenced: set[str] = set()
     _collect_referenced_tensors(model.graph, final_referenced)

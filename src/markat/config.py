@@ -168,14 +168,19 @@ _DEFAULT_CANDIDATE_SCHEMES: tuple[QuantScheme, ...] = (
     QuantScheme.INT8_WEIGHT_ONLY,
 )
 
+_UNSET_CANDIDATE_SCHEMES: Any = object()
+
 
 @dataclass
 class QuantizationConfig:
     """Settings for SmoothQuant/Hadamard outlier algebra and kinematic-safe quantization.
 
-    ``candidate_schemes`` lists the schemes a user is willing to consider. It is
-    filtered by the resolved target profile in ``SimplificationConfig``: a
-    scheme the target cannot legally export is dropped rather than planned.
+    ``candidate_schemes`` lists the schemes a user is willing to consider. When
+    omitted, ``SimplificationConfig`` with an explicit ``target_backend`` adopts
+    ``target_backend.allowed_schemes``. When explicitly supplied by the caller,
+    it is strictly intersected with the resolved target profile's
+    ``allowed_schemes`` (a scheme the target cannot legally export is dropped
+    rather than planned).
     """
 
     enabled: bool = True
@@ -185,13 +190,10 @@ class QuantizationConfig:
     # honoured -- the generic profile declares the scheme, so the profile
     # intersection in SimplificationConfig preserves them.
     candidate_schemes: list[QuantScheme] = field(
-        default_factory=lambda: [
-            QuantScheme.FP32,
-            QuantScheme.BF16,
-            QuantScheme.INT8_STATIC_QDQ,
-            QuantScheme.INT8_DYNAMIC,
-            QuantScheme.INT8_WEIGHT_ONLY,
-        ]
+        default=_UNSET_CANDIDATE_SCHEMES
+    )
+    _candidate_schemes_explicit: bool = field(
+        default=False, init=False, repr=False, compare=False
     )
     min_sqnr_db: float = 26.0
     max_relative_l2_error: float = 0.05
@@ -258,6 +260,14 @@ class QuantizationConfig:
     #: matched rollouts.
     energy_additive_budget_split: bool = False
 
+    def __post_init__(self) -> None:
+        if self.candidate_schemes is _UNSET_CANDIDATE_SCHEMES:
+            self.candidate_schemes = list(_DEFAULT_CANDIDATE_SCHEMES)
+            self._candidate_schemes_explicit = False
+        else:
+            self.candidate_schemes = list(self.candidate_schemes)
+            self._candidate_schemes_explicit = True
+
 
 @dataclass
 class SimplificationConfig:
@@ -316,7 +326,10 @@ class SimplificationConfig:
             self.structural.min_block_sparsity = max(
                 self.structural.min_block_sparsity, tb.fmha_min_block_sparsity
             )
-            if tuple(self.quantization.candidate_schemes) == _DEFAULT_CANDIDATE_SCHEMES:
+            if (
+                not self.quantization._candidate_schemes_explicit
+                and tuple(self.quantization.candidate_schemes) == _DEFAULT_CANDIDATE_SCHEMES
+            ):
                 self.quantization.candidate_schemes = list(tb.allowed_schemes)
             else:
                 allowed = set(tb.allowed_schemes)
