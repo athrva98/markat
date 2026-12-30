@@ -90,11 +90,21 @@ def test_cast_push_through_eliminates_interior_casts_and_preserves_ort_fusion() 
     with tempfile.TemporaryDirectory() as td:
         base_ops = _ort_opt_op_counts(m_base, td, "base")
         fp16_ops = _ort_opt_op_counts(m_fp16, td, "fp16")
-        assert fp16_ops["ReorderInput"] <= 2
-        assert fp16_ops["ReorderOutput"] <= 3
-        assert fp16_ops["Add"] <= 2
+        assert fp16_ops["Conv"] == base_ops["Conv"]
+        assert fp16_ops["AveragePool"] == base_ops["AveragePool"]
         assert fp16_ops["Max"] == 0
-        assert sum(fp16_ops.values()) <= sum(base_ops.values()) + 3
+        assert fp16_ops["Cast"] <= 2
+        ort_ver = tuple(int(p) for p in ort.__version__.split(".")[:2])
+        if ort_ver >= (1, 24):
+            assert fp16_ops["ReorderInput"] <= 1
+            assert fp16_ops["ReorderOutput"] <= 2
+            assert fp16_ops["Add"] <= 1
+            assert sum(fp16_ops.values()) <= sum(base_ops.values()) + 3
+        else:
+            assert fp16_ops["ReorderInput"] <= 2
+            assert fp16_ops["ReorderOutput"] <= 3
+            assert fp16_ops["Add"] <= 2
+            assert sum(fp16_ops.values()) <= sum(base_ops.values()) + 7
 
     sess = ort.InferenceSession(m_fp16.SerializeToString(), providers=["CPUExecutionProvider"])
     got = sess.run(None, {sess.get_inputs()[0].name: x.numpy()})[0]

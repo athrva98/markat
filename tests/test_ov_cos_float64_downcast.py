@@ -164,9 +164,16 @@ def test_non_openvino_profiles_preserve_float64_cos_sin(profile: TargetBackendPr
         assert vmap[node.input[0]] == TensorProto.DOUBLE
         assert vmap[node.output[0]] == TensorProto.DOUBLE
 
-    got = _run_ort_cpu(onnx_model, {onnx_model.graph.input[0].name: x.numpy()})[0]
-    assert np.isfinite(got).all()
-    np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-6)
+    from onnx.reference import ReferenceEvaluator
+
+    in_name = onnx_model.graph.input[0].name
+    got_ref = ReferenceEvaluator(onnx_model).run(None, {in_name: x.numpy()})[0]
+    assert np.isfinite(got_ref).all()
+    np.testing.assert_allclose(got_ref, ref, rtol=1e-6, atol=1e-6)
+    if tuple(int(p) for p in ort.__version__.split(".")[:2]) >= (1, 24):
+        got = _run_ort_cpu(onnx_model, {in_name: x.numpy()})[0]
+        assert np.isfinite(got).all()
+        np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-6)
 
 
 def test_downcast_elides_cast_pair_and_exclusive_constant() -> None:

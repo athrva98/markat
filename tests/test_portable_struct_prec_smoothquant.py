@@ -154,7 +154,7 @@ def test_portable_composes_structural_and_precision_dialects_with_legality() -> 
     for gid, cands, metas in sites:
         if gid not in candidates_by_group:
             candidates_by_group[gid] = [
-                helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)]) for g in cands
+                helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 17)]) for g in cands
             ]
             meta_by_group[gid] = metas
 
@@ -354,14 +354,14 @@ def test_pre_cast_fold_swin_mask_collapses_and_avoids_ort_memcpy(tmp_path: Path)
     x_np = np.random.RandomState(11).randn(2, 1, 4).astype(np.float32)
 
     fp32_model = helper.make_model(
-        src_graph, opset_imports=[helper.make_opsetid("", 17)]
+        src_graph, ir_version=10, opset_imports=[helper.make_opsetid("", 17)]
     )
     fp32_model.graph.initializer.append(numpy_helper.from_array(w_arr, name="w"))
     fp32_sess = ort.InferenceSession(fp32_model.SerializeToString(), providers=["CPUExecutionProvider"])
     y_fp32 = fp32_sess.run(None, {"x": x_np})[0]
 
     fp16_model = helper.make_model(
-        fp16_graph, opset_imports=[helper.make_opsetid("", 17)]
+        fp16_graph, ir_version=10, opset_imports=[helper.make_opsetid("", 17)]
     )
     kept_inputs = [vi for vi in fp16_model.graph.input if vi.name != "w"]
     del fp16_model.graph.input[:]
@@ -635,7 +635,7 @@ def test_smoothquant_improves_sqnr_on_outlier_linear_dynamic_and_static_qdq() ->
 
     # Execute both static QDQ graphs directly in ORT.
     def _run_qdq(g: GraphProto, recipes: dict[str, WeightRecipe]) -> np.ndarray:
-        m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+        m = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
         for wn, wt in base_weights.items():
             m.graph.initializer.append(numpy_helper.from_array(wt.numpy(), name=wn))
         if recipes:
@@ -662,7 +662,7 @@ def test_smoothquant_improves_sqnr_on_outlier_linear_dynamic_and_static_qdq() ->
     # Compare against linear reference for the isolated subgraph.
     y_qdq_sq = _run_qdq(qdq_sq, sr_a)
     y_qdq_raw = _run_qdq(qdq_raw, sr_b)
-    sub_m = helper.make_model(src_graph, opset_imports=[helper.make_opsetid("", 17)])
+    sub_m = helper.make_model(src_graph, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
     for wn, wt in base_weights.items():
         sub_m.graph.initializer.append(numpy_helper.from_array(wt.numpy(), name=wn))
     sub_ref = ort.InferenceSession(sub_m.SerializeToString(), providers=["CPUExecutionProvider"]).run(

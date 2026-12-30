@@ -137,6 +137,10 @@ def test_changelog_rule_unit() -> None:
 
 
 def test_main_allows_deleted_release_note_when_changelog_updated(monkeypatch, capsys) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    monkeypatch.delenv("PR_BODY", raising=False)
+
     def _fake_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         if args[0] in ("merge-base", "rev-parse"):
             stdout = "abc123\n"
@@ -355,7 +359,8 @@ def test_pr_body_validation_and_live_issue_verification() -> None:
     assert any("bugfix PR cannot mark" in e for e in errs)
 
 
-def test_phase5_review_validation() -> None:
+def test_phase5_review_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     full_sha = "abc1234def5678901234567890abcdef12345678"
     assert policy.validate_pr_body(_valid_pr_body(), head_sha=full_sha) == []
 
@@ -401,7 +406,8 @@ def test_phase5_review_validation() -> None:
     assert any("All comments & nits resolved" in e for e in policy.validate_pr_body(open_nit))
 
 
-def test_phase5_adversarial_findings_validation() -> None:
+def test_phase5_adversarial_findings_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     valid_line = (
         "- **Adversarial findings checked:** Verified no unwired YAML/config fields, "
         "no cross-EP shortcuts, no < 1.00x regressions, and boundary/failure-mode test coverage."
@@ -505,7 +511,8 @@ def test_phase5_adversarial_findings_validation() -> None:
     assert any("Adversarial findings checked:**" in e for e in policy.validate_pr_body(after_blank))
 
 
-def test_docs_readme_check_validation() -> None:
+def test_docs_readme_check_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     assert policy.validate_pr_body(_valid_pr_body()) == []
 
     # Missing section fails.
