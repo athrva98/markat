@@ -109,6 +109,69 @@ def test_tile_constant_chain_opset11_attr_axes_and_identity() -> None:
     assert patched.graph.node[-1].op_type == "Identity"
 
 
+def test_resize_constant_chain_folded_to_initializer_with_exact_parity() -> None:
+    """Fold DINOv2-style Slice->Reshape->Transpose->Resize(cubic) constant chains for jaxort."""
+    # Mirror DINOv2 interpolate_pos_encoding: pos_emb [1, 17, 4] -> slice [1, 16, 4] -> reshape [1, 4, 4, 4] -> transpose [1, 4, 4, 4] -> cubic resize [1, 4, 6, 6]
+    rng = np.random.default_rng(0)
+    pos_emb = rng.standard_normal((1, 17, 4)).astype(np.float32)
+    x = rng.standard_normal((1, 4, 6, 6)).astype(np.float32)
+    nodes = [
+        helper.make_node("Slice", ["pos_emb", "sl_start", "sl_end", "sl_axis", "sl_step"], ["sl"]),
+        helper.make_node("Reshape", ["sl", "rsh_shape"], ["rsh"]),
+        helper.make_node("Transpose", ["rsh"], ["tr"], perm=[0, 3, 1, 2]),
+        helper.make_node(
+            "Resize",
+            ["tr", "", "", "target_sizes"],
+            ["resized"],
+            mode="cubic",
+            cubic_coeff_a=-0.75,
+            coordinate_transformation_mode="pytorch_half_pixel",
+            exclude_outside=0,
+            nearest_mode="floor",
+            antialias=0,
+            extrapolation_value=0.0,
+            keep_aspect_ratio_policy="stretch",
+        ),
+        helper.make_node("Add", ["x", "resized"], ["y"]),
+    ]
+    inits = [
+        numpy_helper.from_array(pos_emb, "pos_emb"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "sl_start"),
+        numpy_helper.from_array(np.array([17], dtype=np.int64), "sl_end"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "sl_axis"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "sl_step"),
+        numpy_helper.from_array(np.array([1, 4, 4, 4], dtype=np.int64), "rsh_shape"),
+        numpy_helper.from_array(np.array([1, 4, 6, 6], dtype=np.int64), "target_sizes"),
+    ]
+    model = _make_model(
+        nodes,
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 6, 6])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 6, 6])],
+        inits=inits,
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert all(n.op_type != "Resize" for n in patched.graph.node)
+    assert any(init.name == "resized" for init in patched.graph.initializer)
+
+    ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    got = ort.InferenceSession(patched.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_resize_dynamic_input_left_untouched() -> None:
+    """Dynamic Resize (runtime tensor input) must remain untouched."""
+    model = _make_model(
+        [
+            helper.make_node("Resize", ["x", "", "", "sizes"], ["y"], mode="nearest"),
+        ],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 4, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 8, 8])],
+        inits=[numpy_helper.from_array(np.array([1, 2, 8, 8], dtype=np.int64), "sizes")],
+    )
+    patched = _lower_unsupported_ops_for_jaxort(model)
+    assert [n.op_type for n in patched.graph.node] == ["Resize"]
+
+
 def test_tile_dynamic_or_unfoldable_repeats_left_untouched() -> None:
     """Dynamic repeats and invalid constant folds must keep Tile untouched."""
     nodes = [

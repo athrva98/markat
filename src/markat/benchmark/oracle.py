@@ -1278,6 +1278,7 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             "Pad",
             "Slice",
             "Conv",
+            "Resize",
         )
         for n in model_proto.graph.node
     )
@@ -1451,6 +1452,19 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                         _slices[_ax] = slice(_st, _en, _sp)
                     init_arrays[_out] = _arr[tuple(_slices)]
             except (ValueError, IndexError):
+                pass
+        elif _cn.op_type == "Transpose" and _cn.input and _cn.input[0] in init_arrays:
+            _perm: list[int] | None = None
+            for _a in _cn.attribute:
+                if _a.name == "perm":
+                    _perm = [int(x) for x in _a.ints]
+                    break
+            try:
+                _arr = np.asarray(init_arrays[_cn.input[0]])
+                init_arrays[_out] = (
+                    np.transpose(_arr, axes=_perm) if _perm is not None else np.transpose(_arr)
+                )
+            except (ValueError, TypeError):
                 pass
     tensor_dtypes: dict[str, int] = {}
     for vi in (*patched.graph.input, *patched.graph.value_info, *patched.graph.output):
@@ -1827,6 +1841,54 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                 eps_counter += 1
                 new_nodes.append(onnx.helper.make_node("Identity", [x_in], [out_name], name=f"{prefix}_id_n"))
             else:
+                new_nodes.append(node)
+        elif node.op_type == "Resize" and node.input and node.output:
+            out_name = node.output[0]
+            non_empty_inputs = [inp for inp in node.input if inp]
+            folded_arr: np.ndarray | None = None
+            if non_empty_inputs and all(inp in init_arrays for inp in non_empty_inputs):
+                try:
+                    from onnx.reference import ReferenceEvaluator
+
+                    resize_inits = [
+                        onnx.numpy_helper.from_array(np.asarray(init_arrays[inp]), name=inp)
+                        for inp in dict.fromkeys(non_empty_inputs)
+                    ]
+                    resize_node = onnx.NodeProto()
+                    resize_node.CopyFrom(node)
+                    default_opset = next(
+                        (int(op.version) for op in patched.opset_import if op.domain in ("", "ai.onnx")),
+                        18,
+                    )
+                    tmp_out_vi = onnx.helper.make_tensor_value_info(
+                        out_name,
+                        tensor_dtypes.get(node.input[0], onnx.TensorProto.FLOAT),
+                        None,
+                    )
+                    tmp_model = onnx.helper.make_model(
+                        onnx.helper.make_graph(
+                            [resize_node],
+                            "resize_fold",
+                            [],
+                            [tmp_out_vi],
+                            initializer=resize_inits,
+                        ),
+                        opset_imports=[onnx.helper.make_opsetid("", default_opset)],
+                        ir_version=min(max(int(patched.ir_version) or 10, 8), 10),
+                    )
+                    eval_out = ReferenceEvaluator(tmp_model).run(None, {})[0]
+                    folded_arr = np.asarray(eval_out)
+                except (ValueError, TypeError, RuntimeError, IndexError, KeyError, NotImplementedError):
+                    folded_arr = None
+            if folded_arr is not None:
+                folded_proto = onnx.numpy_helper.from_array(folded_arr, name=out_name)
+                patched.graph.initializer.append(folded_proto)
+                init_arrays[out_name] = folded_arr
+                tensor_dtypes[out_name] = int(folded_proto.data_type)
+            else:
+                in_dt = tensor_dtypes.get(node.input[0])
+                if in_dt is not None and out_name not in tensor_dtypes:
+                    tensor_dtypes[out_name] = in_dt
                 new_nodes.append(node)
         elif node.op_type == "Conv" and len(node.input) >= 2 and node.output:
             patched_conv = onnx.NodeProto()
