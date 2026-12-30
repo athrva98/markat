@@ -532,14 +532,20 @@ def _inline_external_data_for_openvino(
             if not has_mish:
                 return session_source
             _lower_mish_to_softplus_tanh(skeleton)
-            with tempfile.NamedTemporaryFile(
-                dir=base_dir,
-                prefix=".markat_ov_mish_",
-                suffix=".onnx",
-                delete=False,
-            ) as tmp_f:
-                tmp_f.write(skeleton.SerializeToString())
-                tmp_path = Path(tmp_f.name)
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=base_dir,
+                    prefix=".markat_ov_mish_",
+                    suffix=".onnx",
+                    delete=False,
+                ) as tmp_f:
+                    tmp_path = Path(tmp_f.name)
+                    tmp_f.write(skeleton.SerializeToString())
+            except BaseException:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                raise
             if cleanup_paths is not None:
                 cleanup_paths.append(tmp_path)
             return str(tmp_path)

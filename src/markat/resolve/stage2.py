@@ -444,20 +444,17 @@ def _run_ort_outputs(
         ov_cleanup: list[Path] = []
         sess: Any = None
         try:
-            source = _inline_external_data_for_openvino(
-                source, primary_ep, cleanup_paths=ov_cleanup
-            )
-            sess = ort.InferenceSession(source, sess_options=so, providers=strict_eps)
-        except Exception as exc:
-            sess = None
-            for tmp_ov in ov_cleanup:
-                tmp_ov.unlink(missing_ok=True)
-            if primary_ep != "CPUExecutionProvider" or is_baseline:
-                raise RuntimeError(
-                    f"Failed to create InferenceSession on EP {primary_ep!r}: {exc}"
-                ) from exc
-            return None
-        try:
+            try:
+                source = _inline_external_data_for_openvino(
+                    source, primary_ep, cleanup_paths=ov_cleanup
+                )
+                sess = ort.InferenceSession(source, sess_options=so, providers=strict_eps)
+            except Exception as exc:
+                if primary_ep != "CPUExecutionProvider" or is_baseline:
+                    raise RuntimeError(
+                        f"Failed to create InferenceSession on EP {primary_ep!r}: {exc}"
+                    ) from exc
+                return None
             active = [str(p) for p in sess.get_providers()]
             if not active or active[0] != primary_ep:
                 if primary_ep != "CPUExecutionProvider" or is_baseline:

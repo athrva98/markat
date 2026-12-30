@@ -3623,8 +3623,13 @@ def test_phase5_870ae98_branch_closure(
     ed_mod.write_model_external_streaming(m_ref, p_ref)
     assert onnx.load(str(p_ref), load_external_data=False).graph.node[0].attribute[0].ref_attr_name == "parent_alpha"
 
-    # 6. Round-2 F-001: >= EXTERNAL_DATA_THRESHOLD_BYTES external-data model with Mish lowers
-    # Mish on skeleton for OpenVINO without inlining weights and registers cleanup_paths.
+    # 6. Round-2 F-001 + Final verifier F-001/F-002/F-003: >= EXTERNAL_DATA_THRESHOLD_BYTES
+    # external-data model with Mish lowers Mish on skeleton for OpenVINO without inlining weights
+    # and cleans up temp files inside production callers on both normal return and failure.
+    import onnxruntime as ort
+    import tempfile as tempfile_mod
+    from markat.resolve import stage2 as stage2_mod
+
     m_ext_mish = helper.make_model(
         helper.make_graph(
             [
@@ -3641,18 +3646,125 @@ def test_phase5_870ae98_branch_closure(
     )
     p_ext_mish = tmp_path / "ext_mish.onnx"
     ed_mod.write_model_external_streaming(m_ext_mish, p_ext_mish)
+    feed_x = {"x": np.ones((2, 2), dtype=np.float32)}
     monkeypatch.setattr(mat_mod, "EXTERNAL_DATA_THRESHOLD_BYTES", 1)
-    ov_cleanup: list[Path] = []
-    ov_tmp_src = oracle_mod._inline_external_data_for_openvino(
-        str(p_ext_mish), "OpenVINOExecutionProvider", cleanup_paths=ov_cleanup
+    monkeypatch.setattr(
+        ort,
+        "get_available_providers",
+        lambda: ["OpenVINOExecutionProvider", "CPUExecutionProvider"],
     )
-    monkeypatch.undo()
-    assert isinstance(ov_tmp_src, str) and ov_tmp_src != str(p_ext_mish)
-    assert len(ov_cleanup) == 1 and ov_cleanup[0] == Path(ov_tmp_src)
-    assert ov_cleanup[0].parent == tmp_path and ov_cleanup[0].exists()
-    ov_skel = onnx.load(ov_tmp_src, load_external_data=False)
-    assert [n.op_type for n in ov_skel.graph.node] == ["Add", "Softplus", "Tanh", "Mul"]
-    assert ov_skel.graph.initializer[0].data_location == TensorProto.EXTERNAL
-    for tmp_f in ov_cleanup:
-        tmp_f.unlink(missing_ok=True)
-    assert not ov_cleanup[0].exists()
+
+    def _make_stub_session_cls(captured: list[tuple[str, list[str], int]], *, fail: bool):
+        class _StubSession:
+            def __init__(self, source, sess_options=None, providers=None):
+                assert isinstance(source, str) and source != str(p_ext_mish)
+                src_path = Path(source)
+                assert src_path.parent == tmp_path and src_path.exists()
+                skel = onnx.load(source, load_external_data=False)
+                captured.append(
+                    (
+                        source,
+                        [n.op_type for n in skel.graph.node],
+                        skel.graph.initializer[0].data_location,
+                    )
+                )
+                if fail:
+                    raise RuntimeError("boom")
+
+            def get_providers(self):
+                return ["OpenVINOExecutionProvider"]
+
+            def get_inputs(self):
+                return [SimpleNamespace(name="x")]
+
+            def run(self, _outputs, feeds):
+                return [feeds["x"]]
+
+        return _StubSession
+
+    # Case A: OrtEpOracle.benchmark cleans up on normal return and on session-init failure.
+    oracle = oracle_mod.OrtEpOracle(providers=["OpenVINOExecutionProvider"])
+    cap_a_ok: list[tuple[str, list[str], int]] = []
+    monkeypatch.setattr(ort, "InferenceSession", _make_stub_session_cls(cap_a_ok, fail=False))
+    stats_a = oracle.benchmark(str(p_ext_mish), feed_x, warmup_iters=0, timed_iters=1)
+    assert np.isfinite(stats_a.p50_ms)
+    assert len(cap_a_ok) == 1
+    assert cap_a_ok[0][1] == ["Add", "Softplus", "Tanh", "Mul"]
+    assert cap_a_ok[0][2] == TensorProto.EXTERNAL
+    assert not Path(cap_a_ok[0][0]).exists()
+    assert list(tmp_path.glob(".markat_ov_mish_*.onnx")) == []
+
+    cap_a_err: list[tuple[str, list[str], int]] = []
+    monkeypatch.setattr(ort, "InferenceSession", _make_stub_session_cls(cap_a_err, fail=True))
+    with pytest.raises(RuntimeError, match="boom"):
+        oracle.benchmark(str(p_ext_mish), feed_x, warmup_iters=0, timed_iters=1)
+    assert len(cap_a_err) == 1
+    assert cap_a_err[0][1] == ["Add", "Softplus", "Tanh", "Mul"]
+    assert cap_a_err[0][2] == TensorProto.EXTERNAL
+    assert not Path(cap_a_err[0][0]).exists()
+    assert list(tmp_path.glob(".markat_ov_mish_*.onnx")) == []
+
+    # Case B: stage2._run_ort_outputs cleans up on normal return and on session-init failure.
+    cap_b_ok: list[tuple[str, list[str], int]] = []
+    monkeypatch.setattr(ort, "InferenceSession", _make_stub_session_cls(cap_b_ok, fail=False))
+    outs_b = stage2_mod._run_ort_outputs(
+        str(p_ext_mish),
+        feed_x,
+        providers=["OpenVINOExecutionProvider"],
+        is_baseline=True,
+    )
+    assert outs_b is not None and len(outs_b) == 1
+    assert np.array_equal(outs_b[0], feed_x["x"])
+    assert len(cap_b_ok) == 1
+    assert cap_b_ok[0][1] == ["Add", "Softplus", "Tanh", "Mul"]
+    assert cap_b_ok[0][2] == TensorProto.EXTERNAL
+    assert not Path(cap_b_ok[0][0]).exists()
+    assert list(tmp_path.glob(".markat_ov_mish_*.onnx")) == []
+
+    cap_b_err: list[tuple[str, list[str], int]] = []
+    monkeypatch.setattr(ort, "InferenceSession", _make_stub_session_cls(cap_b_err, fail=True))
+    with pytest.raises(RuntimeError, match="boom"):
+        stage2_mod._run_ort_outputs(
+            str(p_ext_mish),
+            feed_x,
+            providers=["OpenVINOExecutionProvider"],
+            is_baseline=True,
+        )
+    assert len(cap_b_err) == 1
+    assert cap_b_err[0][1] == ["Add", "Softplus", "Tanh", "Mul"]
+    assert cap_b_err[0][2] == TensorProto.EXTERNAL
+    assert not Path(cap_b_err[0][0]).exists()
+    assert list(tmp_path.glob(".markat_ov_mish_*.onnx")) == []
+
+    # Case C: write failure inside _inline_external_data_for_openvino unlinks partial temp file.
+    real_ntf = tempfile_mod.NamedTemporaryFile
+    created_paths: list[Path] = []
+
+    class _FailingWriteFile:
+        def __init__(self, real_file):
+            self._real_file = real_file
+            self.name = real_file.name
+            created_paths.append(Path(real_file.name))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._real_file.__exit__(exc_type, exc, tb)
+
+        def write(self, _data):
+            raise OSError("disk full")
+
+    monkeypatch.setattr(
+        tempfile_mod,
+        "NamedTemporaryFile",
+        lambda *args, **kwargs: _FailingWriteFile(real_ntf(*args, **kwargs)),
+    )
+    ov_cleanup_fail: list[Path] = []
+    with pytest.raises(OSError, match="disk full"):
+        oracle_mod._inline_external_data_for_openvino(
+            str(p_ext_mish), "OpenVINOExecutionProvider", cleanup_paths=ov_cleanup_fail
+        )
+    assert len(created_paths) == 1 and not created_paths[0].exists()
+    assert ov_cleanup_fail == []
+    assert list(tmp_path.glob(".markat_ov_mish_*.onnx")) == []
