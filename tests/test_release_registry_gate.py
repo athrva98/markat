@@ -134,9 +134,9 @@ def test_real_manifest_loads_and_matches_stdlib_parser() -> None:
         assert -1.0 <= entry["min_cosine"] <= 1.0
 
 
-def test_manifest_sha256_matches_raw_bytes(tmp_path: Path) -> None:
+def test_manifest_sha256_matches_canonical_lf_bytes(tmp_path: Path) -> None:
     manifest_path = _write_manifest(tmp_path / "manifest.yaml", _sample_manifest_dict())
-    expected = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    expected = hashlib.sha256(manifest_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     assert gate.manifest_sha256(manifest_path) == expected
 
     with pytest.raises(gate.ReleaseProofValidationError, match="not found"):
@@ -961,3 +961,449 @@ def test_cmd_local_passes_output_path_and_reuses_external_data_winning_model(
     row = doc["results"][0]
     assert row["status"] == "ok"
     assert row["artifact_bytes"] > 0
+
+
+def test_build_colab_commands_forwards_time_budget_s() -> None:
+    plan = gate.build_colab_commands(
+        gpu="T4",
+        tpu=None,
+        backends=["cuda", "trt"],
+        models=["deit_tiny_patch16_224"],
+        shard=None,
+        time_budget_s=240.0,
+    )
+    assert "--time-budget-s" in plan["gate_cmd"]
+    idx = plan["gate_cmd"].index("--time-budget-s")
+    assert plan["gate_cmd"][idx + 1] == "240.0"
+
+
+def test_hivt_loaders_validate_state_dict_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import hashlib
+    import io
+    import os
+    import pickle
+    import urllib.request
+    import torch
+
+    def _make_fake_urlopen(raw_bytes: bytes) -> Any:
+        class _Resp(io.BytesIO):
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self.close()
+
+        return lambda _url, timeout=None: _Resp(raw_bytes)
+
+    def _serialize_torch(obj: Any) -> bytes:
+        buf = io.BytesIO()
+        torch.save(obj, buf)
+        return buf.getvalue()
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    # 1) Bad SHA-256 must fail closed and delete tmp_ckpt.
+    bad_hash_bytes = _serialize_torch({"state_dict": {"unrelated": torch.zeros(1)}})
+    monkeypatch.setattr(urllib.request, "urlopen", _make_fake_urlopen(bad_hash_bytes))
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_mlp_decoder_n512",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_decoder",
+                "input_shape": [4, 256],
+            }
+        )
+    cache_dir = tmp_path / ".cache" / "markat" / "hivt"
+    assert not list(cache_dir.glob("*.tmp"))
+    assert not list(cache_dir.glob("*.ckpt"))
+
+    # 2) Valid SHA-256 with wrong state_dict raises checkpoint mismatch.
+    good_sha = hashlib.sha256(bad_hash_bytes).hexdigest()
+    monkeypatch.setitem(gate._HIVT_CKPT_SHA256, 128, good_sha)
+    with pytest.raises(RuntimeError, match="checkpoint mismatch"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_mlp_decoder_n512",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_decoder",
+                "input_shape": [4, 256],
+            }
+        )
+    with pytest.raises(RuntimeError, match="checkpoint mismatch"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_temporal_encoder",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_temporal",
+                "input_shape": [20, 4, 128],
+            }
+        )
+
+    # 3) Cached checkpoint with corrupted SHA-256 fails closed.
+    monkeypatch.setitem(gate._HIVT_CKPT_SHA256, 128, "0" * 64)
+    with pytest.raises(RuntimeError, match="Cached HiVT-128 checkpoint SHA-256 mismatch"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_mlp_decoder_n512",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_decoder",
+                "input_shape": [4, 256],
+            }
+        )
+
+    # 4) Disallowed pickle global (os.system) must raise UnpicklingError.
+    class _Evil:
+        def __reduce__(self) -> Any:
+            return (os.system, ("echo PWNED",))
+
+    evil_bytes = _serialize_torch({"state_dict": _Evil()})
+    evil_sha = hashlib.sha256(evil_bytes).hexdigest()
+    (cache_dir / "HiVT-128-epoch63.ckpt").unlink()
+    monkeypatch.setitem(gate._HIVT_CKPT_SHA256, 128, evil_sha)
+    monkeypatch.setattr(urllib.request, "urlopen", _make_fake_urlopen(evil_bytes))
+    with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_mlp_decoder_n512",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_decoder",
+                "input_shape": [4, 256],
+            }
+        )
+
+    with pytest.raises(RuntimeError, match="Unsupported HiVT dim"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "hivt_bad_dim",
+                "repo": "ZikangZhou/HiVT",
+                "loader": "av_hivt_decoder",
+                "input_shape": [4, 32],
+            }
+        )
+    with pytest.raises(RuntimeError, match="Google Drive checkpoint"):
+        gate._load_real_model_and_inputs(
+            {
+                "key": "qcnet_mlp_layer_n4096",
+                "repo": "ZikangZhou/QCNet",
+                "loader": "av_qcnet_mlp",
+                "input_shape": [4, 256],
+            }
+        )
+
+
+def test_hivt_loaders_happy_path_synthetic_checkpoints(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Synthetic valid HiVT-64 and HiVT-128 checkpoints load cleanly and run forward()."""
+    import hashlib
+    import io
+    import urllib.request
+    import torch
+    import torch.nn as nn
+
+    def _make_urlopen(raw_bytes: bytes) -> Any:
+        class _Resp(io.BytesIO):
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *_exc: Any) -> None:
+                self.close()
+
+        return lambda _url, timeout=None: _Resp(raw_bytes)
+
+    def _decoder_sd(hidden: int, future_steps: int = 30) -> dict[str, torch.Tensor]:
+        mod = nn.Module()
+        mod.aggr_embed = nn.Sequential(
+            nn.Linear(hidden * 2, hidden), nn.LayerNorm(hidden), nn.ReLU(inplace=False)
+        )
+        mod.loc = nn.Sequential(
+            nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
+            nn.ReLU(inplace=False),
+            nn.Linear(hidden, future_steps * 2),
+        )
+        mod.scale = nn.Sequential(
+            nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
+            nn.ReLU(inplace=False),
+            nn.Linear(hidden, future_steps * 2),
+        )
+        mod.pi = nn.Sequential(
+            nn.Linear(hidden * 2, hidden),
+            nn.LayerNorm(hidden),
+            nn.ReLU(inplace=False),
+            nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
+            nn.ReLU(inplace=False),
+            nn.Linear(hidden, 1),
+        )
+        return {f"decoder.{k}": v for k, v in mod.state_dict().items()}
+
+    def _temporal_sd(embed_dim: int = 128, hist_steps: int = 20) -> dict[str, torch.Tensor]:
+        sd: dict[str, torch.Tensor] = {
+            "local_encoder.temporal_encoder.cls_token": torch.zeros(1, 1, embed_dim),
+            "local_encoder.temporal_encoder.pos_embed": torch.zeros(hist_steps + 1, 1, embed_dim),
+            "local_encoder.temporal_encoder.attn_mask": torch.zeros(hist_steps + 1, hist_steps + 1),
+            "local_encoder.temporal_encoder.padding_token": torch.zeros(1, 1, embed_dim),
+        }
+        norm = nn.LayerNorm(embed_dim)
+        for k, v in norm.state_dict().items():
+            sd[f"local_encoder.temporal_encoder.transformer_encoder.norm.{k}"] = v
+        for idx in range(4):
+            layer = nn.Module()
+            layer.self_attn = nn.MultiheadAttention(embed_dim=embed_dim, num_heads=8)
+            layer.linear1 = nn.Linear(embed_dim, embed_dim * 4)
+            layer.linear2 = nn.Linear(embed_dim * 4, embed_dim)
+            layer.norm1 = nn.LayerNorm(embed_dim)
+            layer.norm2 = nn.LayerNorm(embed_dim)
+            for k, v in layer.state_dict().items():
+                sd[f"local_encoder.temporal_encoder.transformer_encoder.layers.{idx}.{k}"] = v
+        return sd
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    # HiVT-64 decoder (input_shape [4, 128] -> hidden=64, ckpt_dim=64)
+    buf64 = io.BytesIO()
+    torch.save({"state_dict": _decoder_sd(64)}, buf64)
+    raw64 = buf64.getvalue()
+    monkeypatch.setitem(gate._HIVT_CKPT_SHA256, 64, hashlib.sha256(raw64).hexdigest())
+    monkeypatch.setattr(urllib.request, "urlopen", _make_urlopen(raw64))
+    dec64, dec64_in = gate._load_real_model_and_inputs(
+        {
+            "key": "hivt_mlp_decoder_64",
+            "repo": "ZikangZhou/HiVT",
+            "loader": "av_hivt_decoder",
+            "input_shape": [4, 128],
+        }
+    )
+    out64, pi64 = dec64(*dec64_in)
+    assert out64.shape == (6, 4, 30, 4)
+    assert pi64.shape == (4, 6)
+    assert torch.isfinite(out64).all() and torch.isfinite(pi64).all()
+
+    # HiVT-128 decoder (dim=256) + temporal encoder sharing HiVT-128 ckpt
+    sd128 = {**_decoder_sd(128), **_temporal_sd(128, hist_steps=20)}
+    buf128 = io.BytesIO()
+    torch.save({"state_dict": sd128}, buf128)
+    raw128 = buf128.getvalue()
+    monkeypatch.setitem(gate._HIVT_CKPT_SHA256, 128, hashlib.sha256(raw128).hexdigest())
+    monkeypatch.setattr(urllib.request, "urlopen", _make_urlopen(raw128))
+    dec128, dec128_in = gate._load_real_model_and_inputs(
+        {
+            "key": "hivt_mlp_decoder_n512",
+            "repo": "ZikangZhou/HiVT",
+            "loader": "av_hivt_decoder",
+            "input_shape": [4, 256],
+        }
+    )
+    out128, pi128 = dec128(*dec128_in)
+    assert out128.shape == (6, 4, 30, 4)
+    assert pi128.shape == (4, 6)
+    assert torch.isfinite(out128).all() and torch.isfinite(pi128).all()
+
+    temp128, temp128_in = gate._load_real_model_and_inputs(
+        {
+            "key": "hivt_temporal_encoder",
+            "repo": "ZikangZhou/HiVT",
+            "loader": "av_hivt_temporal",
+            "input_shape": [20, 4, 128],
+        }
+    )
+    temp_out = temp128(*temp128_in)
+    assert temp_out.shape == (4, 128)
+    assert torch.isfinite(temp_out).all()
+
+
+def test_dispatch_colab_forwards_custom_manifest_and_detects_lerobot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[str]] = []
+    captured_runner_src: list[str] = []
+    orig_render = gate._render_colab_runner_script
+
+    def _spy_render(*args: Any, **kwargs: Any) -> str:
+        rendered = orig_render(*args, **kwargs)
+        captured_runner_src.append(rendered)
+        return rendered
+
+    def _ok_run(cmd: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = [str(c) for c in cmd]
+        calls.append(cmd_list)
+        return subprocess.CompletedProcess(cmd_list, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(gate, "_render_colab_runner_script", _spy_render)
+    monkeypatch.setattr(gate, "_create_source_archive", lambda path: path.write_bytes(b"tar"))
+    monkeypatch.setattr(gate.subprocess, "run", _ok_run)
+
+    # 1) Missing custom manifest fails fast before any colab command runs.
+    with pytest.raises(FileNotFoundError, match="Custom manifest file not found"):
+        gate.dispatch_colab(
+            gpu="T4",
+            tpu=None,
+            backends=["cuda"],
+            manifest_path=tmp_path / "does_not_exist.yaml",
+            local_json=tmp_path / "out.json",
+        )
+    assert calls == []
+
+    # 2) Valid custom manifest is uploaded to /content/registry_manifest_custom.yaml
+    #    after archive upload and before colab exec; remote cmds never reference local path.
+    custom_manifest = tmp_path / "custom_manifest.yaml"
+    custom_manifest.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: custom_policy\n"
+        "    repo: lerobot/act_test\n"
+        "    domain: robotics_policy\n"
+        "    loader: lerobot\n"
+        "    input_shape: [1, 3, 64, 64]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [cuda]\n"
+        "    colab_gpu: T4\n"
+        "    notes: custom manifest test\n",
+        encoding="utf-8",
+    )
+    plan = gate.dispatch_colab(
+        gpu="T4",
+        tpu=None,
+        backends=["cuda"],
+        manifest_path=custom_manifest,
+        local_json=tmp_path / "out.json",
+    )
+    remote_m = gate._COLAB_REMOTE_CUSTOM_MANIFEST
+    assert plan["upload_manifest"] == ["colab", "upload", str(custom_manifest), remote_m]
+    upload_archive_idx = next(
+        i for i, c in enumerate(calls) if c[:2] == ["colab", "upload"] and c[-1] == "/content/markat_src.tar.gz"
+    )
+    upload_manifest_idx = next(
+        i for i, c in enumerate(calls) if c == ["colab", "upload", str(custom_manifest), remote_m]
+    )
+    exec_idx = next(i for i, c in enumerate(calls) if c[:2] == ["colab", "exec"])
+    assert upload_archive_idx < upload_manifest_idx < exec_idx
+
+    assert "--manifest" in plan["gate_cmd"]
+    idx = plan["gate_cmd"].index("--manifest")
+    assert plan["gate_cmd"][idx + 1] == remote_m
+    assert captured_runner_src
+    runner_src = captured_runner_src[0]
+    assert f"'--manifest', '{remote_m}'" in runner_src
+    assert runner_src.count(remote_m) >= 2
+    assert repr(str(custom_manifest)) not in runner_src
+    assert str(custom_manifest) not in runner_src
+    assert "'lerobot'" in runner_src
+    assert "'num2words'" in runner_src
+
+    # 3) Relative path resolving to DEFAULT_MANIFEST_PATH is NOT treated as custom.
+    calls.clear()
+    captured_runner_src.clear()
+    monkeypatch.chdir(gate.ROOT)
+    rel_plan = gate.dispatch_colab(
+        gpu="T4",
+        tpu=None,
+        backends=["cuda"],
+        manifest_path=Path("benchmarks/registry_manifest.yaml"),
+        local_json=tmp_path / "out_rel.json",
+    )
+    assert "upload_manifest" not in rel_plan
+    assert "--manifest" not in rel_plan["gate_cmd"]
+    assert captured_runner_src
+    assert "--manifest" not in captured_runner_src[0]
+
+
+def test_trt_fp16_enable_validation_and_markdown_rendering(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "m.yaml"
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: m_fp16\n"
+        "    repo: org/fp16\n"
+        "    domain: vision_backbone\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 3, 8, 8]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [trt]\n"
+        "    colab_gpu: T4\n"
+        "    notes: fp16\n"
+        "  - key: m_fp32\n"
+        "    repo: org/fp32\n"
+        "    domain: vision_backbone\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 3, 8, 8]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [trt]\n"
+        "    colab_gpu: T4\n"
+        "    notes: fp32\n",
+        encoding="utf-8",
+    )
+    proof: dict[str, Any] = {
+        "schema": gate.PROOF_SCHEMA,
+        "markat_version": "1.2.0",
+        "git_sha": "a" * 40,
+        "manifest_sha256": gate.manifest_sha256(manifest_path),
+        "timestamp_utc": "2026-12-30T00:00:00Z",
+        "results": [
+            {
+                "model": "m_fp16",
+                "backend": "trt",
+                "status": "ok",
+                "emulated": False,
+                "fallback_to_cpu": False,
+                "eps_active": ["TensorrtExecutionProvider"],
+                "baseline_p50_ms": 2.0,
+                "resolved_p50_ms": 2.0,
+                "speedup": 1.0,
+                "sqnr_db": 60.0,
+                "cos": 0.9999,
+                "finite": True,
+                "trt_fp16_enable": True,
+            },
+            {
+                "model": "m_fp32",
+                "backend": "trt",
+                "status": "ok",
+                "emulated": False,
+                "fallback_to_cpu": False,
+                "eps_active": ["TensorrtExecutionProvider"],
+                "baseline_p50_ms": 4.0,
+                "resolved_p50_ms": 4.0,
+                "speedup": 1.0,
+                "sqnr_db": 100.0,
+                "cos": 0.999999,
+                "finite": True,
+                "trt_fp16_enable": False,
+            },
+        ],
+    }
+    proof_path = tmp_path / "proof.json"
+    proof_path.write_text(json.dumps(proof), encoding="utf-8")
+    checked = gate.verify_release_registry_proof(proof_path, manifest_path=manifest_path, strict=True)
+    md = gate.render_release_registry_markdown(checked, manifest=gate.load_manifest(manifest_path))
+    assert "`trt (FP16)`" in md
+    assert "`trt (FP32)`" in md
+
+    bad_proof = dict(proof)
+    bad_rows = [dict(proof["results"][0]), dict(proof["results"][1])]
+    bad_rows[0]["trt_fp16_enable"] = "yes"
+    bad_proof["results"] = bad_rows
+    bad_path = tmp_path / "bad_proof.json"
+    bad_path.write_text(json.dumps(bad_proof), encoding="utf-8")
+    with pytest.raises(gate.ReleaseProofValidationError, match="trt_fp16_enable must be a bool"):
+        gate.verify_release_registry_proof(bad_path, manifest_path=manifest_path, strict=True)
+
+
+def test_manifest_sha256_normalizes_crlf_to_lf(tmp_path: Path) -> None:
+    lf_bytes = b"schema: markat-registry-manifest/v1\nmodels: []\n"
+    crlf_bytes = b"schema: markat-registry-manifest/v1\r\nmodels: []\r\n"
+    lf_path = tmp_path / "manifest_lf.yaml"
+    crlf_path = tmp_path / "manifest_crlf.yaml"
+    lf_path.write_bytes(lf_bytes)
+    crlf_path.write_bytes(crlf_bytes)
+    expected = hashlib.sha256(lf_bytes).hexdigest()
+    assert gate.manifest_sha256(lf_path) == expected
+    assert gate.manifest_sha256(crlf_path) == expected

@@ -6,6 +6,20 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-30
+
+### Added
+- **74-model / 299-pair release-verified exact-EP Model Registry proof** (`benchmarks/release_registry_proof.json`, `docs/model_registry.md` Section 10) covering 5 native execution backends with `emulated=False`, `fallback_to_cpu=False`, and `session.disable_cpu_ep_fallback="1"`: `CUDAExecutionProvider` (`74/74 OK`, up to `3.83x`), `TensorrtExecutionProvider` (`74/74 OK`, up to `1.01x` vs Myelin; 5 native TRT FP32 parity retries explicitly labeled `trt (FP32)`), `OpenVINOExecutionProvider` (`73/73 OK`, up to `5.63x`), `CPUExecutionProvider` / MLAS (`74/74 OK`, up to `1.54x`), and Google Colab TPU `v5e1` (`TPU:0`, `4/4 OK`, `dinov2_base` `76.15 dB`, `deit_tiny` `1.03x`).
+- Real pretrained `HiVT-128` and `HiVT-64` loaders (`av_hivt_decoder`, `av_hivt_temporal`) in `scripts/release_registry_gate.py` using strict allowlist checkpoint unpickling, SHA-256 verification, and strict `load_state_dict` validation.
+- Wall-clock `time_budget_s` (with injectable `_clock` for deterministic tests per `MKT-217`) and `paired_confirm_pairs` support across `src/markat/resolve/{screener,stage2,pipeline}.py` and `scripts/release_registry_gate.py`, plus automatic native `TensorrtExecutionProvider` FP32 retry (`trt_fp16_enable=False`) when TRT FP16 collapses below strict parity floors.
+- Structural e-graph depth across `crates/markat-egraph` and `.ponnx` exporters (lifted `aten.*` / `timm.BatchNormAct2d` ops, 50 unified ported rules including SwiGLU/GeGLU horizontal fusion and norm affine absorption, `>2 GiB` external-data sidecar spilling, and FP32 RMSNorm reduction fencing), plus zero-emulation exact-EP `.ponnx` resolution and controlled YAML capability-profile ablations (`#779`, `#782`).
+
+### Fixed
+- Indented the heredoc body in `.github/workflows/release-notes.yml` so GitHub Actions parses the workflow YAML cleanly, with regression test coverage in `tests/test_workflows.py`.
+- Constant-folded static `Resize` chains (with `Transpose` constant propagation) in `src/markat/benchmark/oracle.py:_lower_unsupported_ops_for_jaxort` for `jaxonnxruntime`, unblocking `dinov2_base` on native TPU `v5e1` (`76.15 dB`).
+- Eliminated identical-baseline timing jitter in `scripts/release_registry_gate.py:_cmd_local`, skipped backends omitted from `required_backends`, fixed Colab Rust-extension check import (`markat.egraph._rs_bridge`), conditionally installed `lerobot` + `num2words`, moved `nn.Module` to CPU before `export_ponnx`, streamed Colab child stdout over ipykernel `iopub`, and added atomic incremental shard flushing + per-pair fail-closed error recording.
+- Documented verified immutable upstream blockers in `benchmarks/registry_manifest.yaml` `excluded_known_blockers` (`diffusion_planner_encoder`, `qcnet_mlp_layer_n4096`, `qcnet_mlp_layer_n2048`, `deformable_detr`, `bevformer_tiny`, `openpilot_supercombo`).
+
 ## [1.1.0] - 2026-12-26
 
 ### Added

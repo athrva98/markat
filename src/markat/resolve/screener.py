@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
+import time
 from typing import Any
 import warnings
 
@@ -639,6 +640,8 @@ def screen_choice_groups(
     external_weight_store: ExternalWeightStore | None = None,
     disk_workspace: DiskBackedWorkspace | None = None,
     allow_unscreened_groups: bool = False,
+    time_budget_s: float | None = None,
+    _clock: Callable[[], float] = time.monotonic,
 ) -> Stage1ScreeningResult:
     """Screen each choice group in *ponnx_model* via Successive Halving.
 
@@ -660,6 +663,21 @@ def screen_choice_groups(
         raise ValueError(f"warmup_iters must be an integer >= 0, got {warmup_iters!r}")
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed must be an integer, got {seed!r}")
+    if time_budget_s is not None and (
+        isinstance(time_budget_s, bool)
+        or not isinstance(time_budget_s, (int, float))
+        or not math.isfinite(float(time_budget_s))
+        or float(time_budget_s) <= 0.0
+    ):
+        raise ValueError(
+            f"time_budget_s must be a finite positive number or None, got {time_budget_s!r}"
+        )
+    deadline: float | None = (
+        float(_clock()) + float(time_budget_s) if time_budget_s is not None else None
+    )
+
+    def _budget_expired() -> bool:
+        return deadline is not None and float(_clock()) >= deadline
 
     streaming_disk = disk_workspace is not None and candidates_by_group is None
     if streaming_disk:
@@ -711,6 +729,33 @@ def screen_choice_groups(
     for group_id in group_ids:
         temp_paths: list[Path] = []
         try:
+            if _budget_expired():
+                if streaming_disk:
+                    sites_with_cands = grouped_sites[group_id]
+                    num_skip_cands = len(sites_with_cands[0][1]) if sites_with_cands else 0
+                    pool_skip = (
+                        list(candidate_indices_by_group[group_id])
+                        if candidate_indices_by_group is not None and group_id in candidate_indices_by_group
+                        else list(range(num_skip_cands))
+                    )
+                else:
+                    pool_skip = (
+                        list(candidate_indices_by_group[group_id])
+                        if candidate_indices_by_group is not None and group_id in candidate_indices_by_group
+                        else list(range(len(resolved_candidates[group_id])))
+                    )
+                warnings.warn(
+                    f"Stage-1 time budget expired before screening group {group_id!r}; "
+                    f"keeping unscreened candidate indices {pool_skip}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                rankings[group_id] = pool_skip
+                winner_choices[group_id] = pool_skip[0] if pool_skip else 0
+                candidate_stats[group_id] = {}
+                early_stopped[group_id] = {}
+                rounds_run[group_id] = 0
+                continue
             if streaming_disk:
                 assert disk_workspace is not None
                 cand_models: Sequence[ModelProto] = _extract_single_group_candidates(
@@ -776,6 +821,10 @@ def screen_choice_groups(
             num_rounds = 0
             group_unscreened = False
             while active:
+                if _budget_expired():
+                    if num_rounds == 0:
+                        group_unscreened = True
+                    break
                 num_rounds += 1
                 prev_stats = dict(stats_map)
                 prev_reached = dict(round_reached)

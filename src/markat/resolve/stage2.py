@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import tempfile
+import time
 from typing import Any
 import warnings
 
@@ -1148,6 +1149,9 @@ def _resolve_whole_graph_disk_backed(
     warmup_iters: int | None = None,
     timed_iters: int | None = None,
     seed: int = 0,
+    paired_confirm_pairs: int = 3,
+    time_budget_s: float | None = None,
+    _clock: Callable[[], float] = time.monotonic,
 ) -> Stage2ResolutionResult:
     """Low-RAM Stage-2 resolution backed by zero-copy external-data sidecars."""
     working_ponnx = ponnx_model
@@ -1281,6 +1285,13 @@ def _resolve_whole_graph_disk_backed(
         tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
         LatencyStats | None,
     ] = {}
+    deadline: float | None = (
+        float(_clock()) + float(time_budget_s) if time_budget_s is not None else None
+    )
+
+    def _budget_expired() -> bool:
+        return deadline is not None and float(_clock()) >= deadline
+
     evaluations_used = 0
     rejected_for_parity = 0
     bisect_probes_used = 0
@@ -1357,8 +1368,10 @@ def _resolve_whole_graph_disk_backed(
             return _FAILED_TRIAL if cached is None else (None, cached)
         if evaluations_used >= max_evaluations:
             return None
-        cand_path = _materialize_to_path(choices, label, clean_overrides)
         is_baseline_trial = choices == c_base and not clean_overrides
+        if not is_baseline_trial and _budget_expired():
+            return None
+        cand_path = _materialize_to_path(choices, label, clean_overrides)
         try:
             stats = _call_oracle_benchmark(
                 oracle, cand_path, input_feed,
@@ -1711,6 +1724,7 @@ def _resolve_whole_graph_disk_backed(
                         base_check_path,
                         win_check_path,
                         input_feed,
+                        pairs=paired_confirm_pairs,
                         warmup_iters=warmup_iters,
                         timed_iters=timed_iters,
                         alpha=alpha,
@@ -1776,6 +1790,9 @@ def resolve_whole_graph(
     warmup_iters: int | None = None,
     timed_iters: int | None = None,
     seed: int = 0,
+    paired_confirm_pairs: int = 3,
+    time_budget_s: float | None = None,
+    _clock: Callable[[], float] = time.monotonic,
 ) -> Stage2ResolutionResult:
     """Run Stage-2 whole-graph coordinate descent, pair swaps, and monotonicity floor.
 
@@ -1826,6 +1843,23 @@ def resolve_whole_graph(
         isinstance(timed_iters, bool) or not isinstance(timed_iters, int) or timed_iters < 1
     ):
         raise ValueError(f"timed_iters must be an integer >= 1, got {timed_iters!r}")
+    if (
+        isinstance(paired_confirm_pairs, bool)
+        or not isinstance(paired_confirm_pairs, int)
+        or paired_confirm_pairs < 1
+    ):
+        raise ValueError(
+            f"paired_confirm_pairs must be an integer >= 1, got {paired_confirm_pairs!r}"
+        )
+    if time_budget_s is not None and (
+        isinstance(time_budget_s, bool)
+        or not isinstance(time_budget_s, (int, float))
+        or not math.isfinite(float(time_budget_s))
+        or float(time_budget_s) <= 0.0
+    ):
+        raise ValueError(
+            f"time_budget_s must be a finite positive number or None, got {time_budget_s!r}"
+        )
 
     resolved_base_dir = Path(base_dir) if base_dir is not None else None
     resolved_out_path = Path(output_path) if output_path is not None else None
@@ -1857,6 +1891,9 @@ def resolve_whole_graph(
             warmup_iters=warmup_iters,
             timed_iters=timed_iters,
             seed=seed,
+            paired_confirm_pairs=paired_confirm_pairs,
+            time_budget_s=time_budget_s,
+            _clock=_clock,
         )
     if model_has_external_tensors(ponnx_model):
         with DiskBackedWorkspace(base_dir=resolved_base_dir) as owned_ws:
@@ -1884,6 +1921,9 @@ def resolve_whole_graph(
                 warmup_iters=warmup_iters,
                 timed_iters=timed_iters,
                 seed=seed,
+                paired_confirm_pairs=paired_confirm_pairs,
+                time_budget_s=time_budget_s,
+                _clock=_clock,
             )
 
     working_ponnx = _prepare_working_ponnx(ponnx_model, base_weights)
@@ -1938,6 +1978,13 @@ def resolve_whole_graph(
         tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]],
         LatencyStats | None,
     ] = {}
+    deadline: float | None = (
+        float(_clock()) + float(time_budget_s) if time_budget_s is not None else None
+    )
+
+    def _budget_expired() -> bool:
+        return deadline is not None and float(_clock()) >= deadline
+
     evaluations_used = 0
     rejected_for_parity = 0
     bisect_probes_used = 0
@@ -2021,8 +2068,10 @@ def resolve_whole_graph(
             return _FAILED_TRIAL if cached is None else (None, cached)
         if evaluations_used >= max_evaluations:
             return None
-        model = _materialize(choices, clean_overrides)
         is_baseline_trial = choices == c_base and not clean_overrides
+        if not is_baseline_trial and _budget_expired():
+            return None
+        model = _materialize(choices, clean_overrides)
         try:
             stats = _call_oracle_benchmark(
                 oracle, model, input_feed,
@@ -2387,6 +2436,7 @@ def resolve_whole_graph(
                 _materialize(c_base),
                 best_model,
                 input_feed,
+                pairs=paired_confirm_pairs,
                 warmup_iters=warmup_iters,
                 timed_iters=timed_iters,
                 alpha=alpha,

@@ -543,7 +543,7 @@ def test_u2_f009_f010_and_u4_release_registry_gate_fixes(tmp_path: Path) -> None
     )
     assert "rustup.rs" in script
     assert "maturin" in script
-    assert "rust_extension_available" in script
+    assert "from markat.egraph._rs_bridge import rust_extension_available" in script
     assert "timm" in script and "transformers" in script
     assert script.index("'export'") < script.index("'local'")
 
@@ -641,12 +641,25 @@ def test_u2_f009_cmd_export_and_local_and_loader_dispatch(
     assert (ponnx_dir / "dummy_timm.ponnx").is_file()
     assert (ponnx_dir / "dummy_timm_feed.npz").is_file()
 
-    # _cmd_local writes non-ok status and returns 1 when speedup < 1.00x.
+    # _cmd_local writes non-ok status and returns 1 when a non-baseline winner regresses (< 1.00x).
+    import onnx
+    from markat.ponnx import materialize_onnx
+
+    pm_u2 = onnx.load(str(ponnx_dir / "dummy_timm.ponnx"), load_external_data=False)
+    base_c_u2 = gate._collect_base_choices(pm_u2)
+    win_m_u2, _ = materialize_onnx(pm_u2, base_c_u2, base_dir=ponnx_dir)
     out_json = tmp_path / "shard.json"
-    with patch("markat.resolve.legality.probe_ep_capabilities") as mock_probe, patch.object(
+    fake_res_u2 = types.SimpleNamespace(
+        winning_model=win_m_u2,
+        stage2_result=types.SimpleNamespace(
+            winning_choices={"non_baseline_group": 1},
+            winning_site_overrides={},
+            fell_back_to_baseline=False,
+        ),
+    )
+    with patch("markat.resolve.resolve_ponnx", return_value=fake_res_u2), patch.object(
         gate, "_paired_interleaved_p50", return_value=(5.0, 10.0)
     ):
-        mock_probe.return_value = EpProbeResult(ep_name="CPUExecutionProvider", active=True)
         rc_local = gate._cmd_local(
             gate._parse_args(
                 [

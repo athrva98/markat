@@ -33,7 +33,7 @@ Markat lifts PyTorch models (or imports existing `.onnx` models) through a pure 
 | **Measured Targets** | NVIDIA Tesla T4 (`TensorrtExecutionProvider` FP16 & `CUDAExecutionProvider`), NVIDIA L4 (`CUDAExecutionProvider`), Google TPU `v5e1` (JAX/XLA), Intel OpenVINO (`OpenVINOExecutionProvider` CPU), CPU (`CPUExecutionProvider` / MLAS) |
 | **Safety Gates** | Default-on `check_output_finite=True`, optional `min_sqnr_db` / `min_cosine` floors, Stage-2 monotonicity fallback, `O(log N)` binary-search fault bisection |
 
-**Status:** v1.1.0 (stable) — no release bump until all `#779` exact-EP regressions and open gaps are closed.
+**Status:** v1.2.0 (stable) — verified across **74 models / 299 exact-EP pairs** (`CUDA` `74/74`, `TensorRT` `74/74`, `OpenVINO` `73/73`, `CPU/MLAS` `74/74`, `TPU v5e1` `4/4`; `0` fallbacks, `0` emulation). See [docs/model_registry.md Section 10](docs/model_registry.md#10-release-verified-model-matrix-auto-rendered).
 
 ## Key Capabilities
 
@@ -143,7 +143,7 @@ resolved = resolve_ponnx(
 
 ## Benchmarks
 
-All numbers below are **real runtime measurements** recorded in the living **[Model Registry (`docs/model_registry.md`)](docs/model_registry.md)**. Tables below preserve historical `v0.5.0`–`v1.2-dev` measurements; see **[Section 9 (`develop`, `#779`)](docs/model_registry.md#9-exact-ep-zero-emulation-re-benchmark--controlled-yaml-ablations-develop-779)** for the current zero-emulation, exact-EP re-benchmark baseline (297 pairs across 5 native EPs) and controlled `.yaml` target-profile ablations.
+All numbers below are **real runtime measurements** recorded in the living **[Model Registry (`docs/model_registry.md`)](docs/model_registry.md)**. See **[Section 10 (`v1.2.0` Release-Verified Matrix)](docs/model_registry.md#10-release-verified-model-matrix-auto-rendered)** for the current **74-model / 299-pair** zero-emulation, exact-EP release proof (`CUDA` `74/74`, `TRT` `74/74`, `OpenVINO` `73/73`, `CPU/MLAS` `74/74`, `TPU v5e1` `4/4`). Tables below preserve historical `v0.5.0`–`v1.2-dev` measurements and the `develop` `#779` baseline.
 
 ### TensorRT EP FP16 (Myelin) vs Markat FP16 on Tesla T4 (`v1.0.0`–`v1.1.0`)
 

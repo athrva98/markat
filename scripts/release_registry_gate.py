@@ -256,10 +256,10 @@ def _is_real_number(value: Any) -> bool:
 
 
 def manifest_sha256(path: Path) -> str:
-    """Return the lowercase SHA-256 hex digest of the manifest file bytes."""
+    """Return the lowercase SHA-256 hex digest of the canonical LF manifest bytes."""
     if not path.is_file():
         raise ReleaseProofValidationError(f"Manifest file not found: {path}")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
@@ -557,6 +557,11 @@ def verify_release_registry_proof(
                 f"{label}: eps_active {eps_active!r} missing required native EP ({expected_desc})"
             )
 
+        if "trt_fp16_enable" in row and not isinstance(row["trt_fp16_enable"], bool):
+            raise ReleaseProofValidationError(
+                f"{label}: trt_fp16_enable must be a bool, got {row['trt_fp16_enable']!r}"
+            )
+
         if row.get("finite") is not True:
             raise ReleaseProofValidationError(
                 f"{label}: finite must be strictly True, got {row.get('finite')!r}"
@@ -788,8 +793,12 @@ def render_release_registry_markdown(
         res_ms = row.get("resolved_p50_ms")
         base_str = f"{float(base_ms):.3f}" if _is_real_number(base_ms) else "-"
         res_str = f"{float(res_ms):.3f}" if _is_real_number(res_ms) else "-"
+        backend_label = str(row["backend"])
+        if backend_label == "trt" and isinstance(row.get("trt_fp16_enable"), bool):
+            prec_label = "FP16" if row["trt_fp16_enable"] else "FP32"
+            backend_label = f"{backend_label} ({prec_label})"
         lines.append(
-            f"| `{key}` | `{domain}` | `{repo}` | `{row['backend']}` | {eps} | "
+            f"| `{key}` | `{domain}` | `{repo}` | `{backend_label}` | {eps} | "
             f"{base_str} | {res_str} | {float(row['speedup']):.2f}x | "
             f"{float(row['sqnr_db']):.2f} | {float(row['cos']):.6f} | "
             f"`{row['finite']}` | `{row['status']}` |"
@@ -852,6 +861,9 @@ def validate_colab_target(gpu: str | None, tpu: str | None) -> tuple[str, str]:
     return ("tpu", tpu)
 
 
+_COLAB_REMOTE_CUSTOM_MANIFEST = "/content/registry_manifest_custom.yaml"
+
+
 def build_colab_commands(
     *,
     gpu: str | None,
@@ -864,10 +876,15 @@ def build_colab_commands(
     archive_path: Path = Path("markat_src.tar.gz"),
     runner_script: Path = Path("_colab_registry_runner.py"),
     timeout_seconds: int = 1800,
+    time_budget_s: float | None = None,
+    local_manifest: Path | None = None,
+    remote_manifest: str | None = None,
 ) -> dict[str, Any]:
     """Construct the exact ``google-colab-cli`` command sequence."""
     target_kind, target_value = validate_colab_target(gpu, tpu)
     flag = "--gpu" if target_kind == "gpu" else "--tpu"
+    if local_manifest is not None and remote_manifest is None:
+        remote_manifest = _COLAB_REMOTE_CUSTOM_MANIFEST
     gate_cmd = [
         "python",
         "scripts/release_registry_gate.py",
@@ -878,12 +895,16 @@ def build_colab_commands(
         "--out",
         remote_json,
     ]
+    if remote_manifest is not None:
+        gate_cmd.extend(["--manifest", remote_manifest])
     if models:
         gate_cmd.extend(["--models", *models])
     if shard is not None:
         gate_cmd.extend(["--shard", shard])
+    if time_budget_s is not None:
+        gate_cmd.extend(["--time-budget-s", str(time_budget_s)])
 
-    return {
+    plan: dict[str, Any] = {
         "preflight": ["colab", "usage"],
         "accelerator": target_value,
         "target_kind": target_kind,
@@ -894,6 +915,10 @@ def build_colab_commands(
         "download": ["colab", "download", remote_json, str(local_json)],
         "stop": ["colab", "stop"],
     }
+    if local_manifest is not None:
+        assert remote_manifest is not None
+        plan["upload_manifest"] = ["colab", "upload", str(local_manifest), remote_manifest]
+    return plan
 
 
 def _render_colab_runner_script(
@@ -901,6 +926,7 @@ def _render_colab_runner_script(
     gate_cmd: Sequence[str],
     *,
     export_cmd: Sequence[str] | None = None,
+    extra_pip_packages: Sequence[str] = (),
 ) -> str:
     """Render a self-contained runner script for ``colab exec -f``."""
     extra_pkgs = (
@@ -912,6 +938,9 @@ def _render_colab_runner_script(
             "onnxruntime-gpu",
             "tensorrt-cu12<11",
             "pyyaml",
+            "rich",
+            "sympy",
+            "safetensors",
             "maturin",
             "timm",
             "transformers",
@@ -926,12 +955,18 @@ def _render_colab_runner_script(
             "absl-py",
             "onnxruntime",
             "pyyaml",
+            "rich",
+            "sympy",
+            "safetensors",
             "maturin",
             "timm",
             "transformers",
             "huggingface_hub",
         ]
     )
+    for pkg in extra_pip_packages:
+        if pkg not in extra_pkgs:
+            extra_pkgs.append(pkg)
     export_args = (
         [arg if arg != "python" else "__SYS_EXECUTABLE__" for arg in export_cmd]
         if export_cmd is not None
@@ -1006,24 +1041,43 @@ subprocess.run(
     [
         sys.executable,
         "-c",
-        "from markat.egraph import rust_extension_available; assert rust_extension_available(), 'Rust extension unavailable'",
+        (
+            "from markat.egraph._rs_bridge import rust_extension_available; "
+            "assert rust_extension_available(), 'Rust extension unavailable'; "
+            "import markat._egraph_rs as _rs; print('rust_ext_ok', _rs.__version__)"
+        ),
     ],
     cwd=str(repo_dir),
     check=True,
     env=env,
 )
 
+def _stream_run(cmd, **kwargs):
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        **kwargs,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    return proc.wait()
+
+
 export_spec = {export_args!r}
 if export_spec is not None:
     exp_cmd = [sys.executable if a == "__SYS_EXECUTABLE__" else a for a in export_spec]
-    exp_res = subprocess.run(exp_cmd, cwd=str(repo_dir), env=env)
-    if exp_res.returncode != 0:
-        raise SystemExit(exp_res.returncode)
+    exp_rc = _stream_run(exp_cmd, cwd=str(repo_dir), env=env)
+    if exp_rc != 0:
+        raise SystemExit(exp_rc)
 
 cmd = [sys.executable if a == "__SYS_EXECUTABLE__" else a for a in {gate_args!r}]
-res = subprocess.run(cmd, cwd=str(repo_dir), env=env)
-if res.returncode != 0:
-    raise SystemExit(res.returncode)
+gate_rc = _stream_run(cmd, cwd=str(repo_dir), env=env)
+if gate_rc != 0:
+    raise SystemExit(gate_rc)
 """
 
 
@@ -1054,6 +1108,8 @@ def dispatch_colab(
     shard: str | None = None,
     local_json: Path = Path("registry_shard.json"),
     timeout_seconds: int = 1800,
+    time_budget_s: float | None = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
     runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Run a shard remotely on Google Colab with guaranteed ``colab stop`` cleanup."""
@@ -1069,6 +1125,11 @@ def dispatch_colab(
                 f"Invalid backend {backend!r}; expected one of {sorted(VALID_BACKENDS)}"
             )
 
+    manifest_p = Path(manifest_path)
+    is_custom_manifest = manifest_p.resolve() != DEFAULT_MANIFEST_PATH.resolve()
+    if is_custom_manifest and not manifest_p.is_file():
+        raise FileNotFoundError(f"Custom manifest file not found: {manifest_p}")
+    remote_manifest = _COLAB_REMOTE_CUSTOM_MANIFEST if is_custom_manifest else None
     with tempfile.TemporaryDirectory(prefix="markat_reg_colab_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         archive_path = tmp_path / "markat_src.tar.gz"
@@ -1083,6 +1144,9 @@ def dispatch_colab(
             archive_path=archive_path,
             runner_script=runner_script,
             timeout_seconds=timeout_seconds,
+            time_budget_s=time_budget_s,
+            local_manifest=(manifest_p if is_custom_manifest else None),
+            remote_manifest=remote_manifest,
         )
         export_cmd = [
             "python",
@@ -1090,15 +1154,30 @@ def dispatch_colab(
             "--mode",
             "export",
         ]
+        if remote_manifest is not None:
+            export_cmd.extend(["--manifest", remote_manifest])
         if models:
             export_cmd.extend(["--models", *models])
         if shard is not None:
             export_cmd.extend(["--shard", shard])
+        extra_pip_packages: list[str] = []
+        if manifest_p.is_file():
+            selected_entries = select_models(
+                load_manifest(manifest_p), models=models, shard=shard
+            )
+            if any(entry.get("loader") == "lerobot" for entry in selected_entries):
+                extra_pip_packages.extend(["lerobot", "num2words"])
         runner_script.write_text(
-            _render_colab_runner_script(target_kind, plan["gate_cmd"], export_cmd=export_cmd),
+            _render_colab_runner_script(
+                target_kind,
+                plan["gate_cmd"],
+                export_cmd=export_cmd,
+                extra_pip_packages=extra_pip_packages,
+            ),
             encoding="utf-8",
         )
         if runner is None:
+            local_json.parent.mkdir(parents=True, exist_ok=True)
             _create_source_archive(archive_path)
 
         def _run_checked(cmd: Sequence[str], stage: str) -> subprocess.CompletedProcess[str]:
@@ -1115,7 +1194,14 @@ def dispatch_colab(
         exec_error: BaseException | None = None
         try:
             _run_checked(plan["upload"], "upload")
-            _run_checked(plan["exec"], "exec")
+            if "upload_manifest" in plan:
+                _run_checked(plan["upload_manifest"], "upload manifest")
+            try:
+                _run_checked(plan["exec"], "exec")
+            except RuntimeError as exec_exc:
+                if "Colab exec failed (exit=" in str(exec_exc):
+                    exec_cmd(plan["download"])
+                raise
             _run_checked(plan["download"], "download")
         except BaseException as exc:
             exec_error = exc
@@ -1213,6 +1299,23 @@ def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
             )
             hf_hub_download(repo_id=repo, filename=sidecar_repo_path, local_dir=tmp_dir)
         return onnx.load(local_path, load_external_data=True), ()
+
+
+_HIVT_CKPT_SHA256: dict[int, str] = {
+    128: "c00d54fecb4b4965f1951975939e2ddb94861f62dd33fdc1e92e77acb56d8b3a",
+    64: "626c5442a9f6388b959d7618e03c3dc979a9ef9674e35cec5322d83e33e2a350",
+}
+_HIVT_ALLOWED_PICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("collections", "OrderedDict"),
+        ("torch", "FloatStorage"),
+        ("torch._utils", "_rebuild_tensor_v2"),
+        ("pytorch_lightning.callbacks.model_checkpoint", "ModelCheckpoint"),
+    }
+)
+_TIMING_PAIRS = 5
+_TIMING_WARMUP_ITERS = 2
+_TIMING_TIMED_ITERS = 5
 
 
 def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
@@ -1712,10 +1815,205 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
             return _SmolVlaVisWrap(ve).eval(), (torch.randn(*shape, dtype=torch.float32),)
         raise RuntimeError(f"Unsupported lerobot model key {key!r} ({repo})")
 
-    if loader in ("av_hivt_decoder", "av_hivt_temporal", "av_qcnet_mlp"):
+    if loader in ("av_hivt_decoder", "av_hivt_temporal"):
+        import pickle
+        import types
+        import urllib.request
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        dim = int(shape[-1])
+        if dim not in (64, 128, 256):
+            raise RuntimeError(f"Unsupported HiVT dim={dim} for {key!r}")
+        ckpt_dim = 128 if (loader == "av_hivt_temporal" or dim == 256) else 64
+        ckpt_urls = {
+            128: "https://raw.githubusercontent.com/ZikangZhou/HiVT/main/checkpoints/HiVT-128/checkpoints/epoch%3D63-step%3D411903.ckpt",
+            64: "https://raw.githubusercontent.com/ZikangZhou/HiVT/main/checkpoints/HiVT-64/checkpoints/epoch%3D63-step%3D411903.ckpt",
+        }
+        cache_dir = Path.home() / ".cache" / "markat" / "hivt"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_path = cache_dir / f"HiVT-{ckpt_dim}-epoch63.ckpt"
+        expected_sha = _HIVT_CKPT_SHA256[ckpt_dim]
+        if not ckpt_path.is_file():
+            tmp_ckpt = ckpt_path.with_suffix(".ckpt.tmp")
+            try:
+                digest = hashlib.sha256()
+                with urllib.request.urlopen(ckpt_urls[ckpt_dim], timeout=120) as resp:
+                    with tmp_ckpt.open("wb") as fh:
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            digest.update(chunk)
+                actual_sha = digest.hexdigest()
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"HiVT-{ckpt_dim} checkpoint SHA-256 mismatch: "
+                        f"expected {expected_sha}, got {actual_sha}"
+                    )
+                tmp_ckpt.replace(ckpt_path)
+            except BaseException:
+                tmp_ckpt.unlink(missing_ok=True)
+                raise
+        else:
+            cached_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+            if cached_sha != expected_sha:
+                raise RuntimeError(
+                    f"Cached HiVT-{ckpt_dim} checkpoint SHA-256 mismatch: "
+                    f"expected {expected_sha}, got {cached_sha}"
+                )
+
+        class _SafeUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str) -> Any:
+                key_pair = (module, name)
+                if key_pair not in _HIVT_ALLOWED_PICKLE_GLOBALS:
+                    raise pickle.UnpicklingError(
+                        f"Disallowed pickle global in HiVT checkpoint: {module}.{name}"
+                    )
+                if key_pair == ("pytorch_lightning.callbacks.model_checkpoint", "ModelCheckpoint"):
+                    return lambda *_a, **_k: None
+                return super().find_class(module, name)
+
+        safe_pickle = types.SimpleNamespace(
+            __name__="safe_hivt_pickle",
+            Unpickler=_SafeUnpickler,
+            load=lambda f, **kwargs: _SafeUnpickler(f, **kwargs).load(),
+            PersistentLoad=None,
+        )
+        ckpt = torch.load(
+            str(ckpt_path), map_location="cpu", weights_only=False, pickle_module=safe_pickle
+        )
+        sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else {}
+        if not isinstance(sd, Mapping) or not sd:
+            raise RuntimeError(f"HiVT checkpoint {ckpt_path} contains no state_dict")
+
+        if loader == "av_hivt_decoder":
+            future_steps = 30
+            num_modes = 6
+            hidden = ckpt_dim
+
+            class _HiVTMLPDecoderWrap(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.hidden_size = hidden
+                    self.num_modes = num_modes
+                    self.future_steps = future_steps
+                    self.aggr_embed = nn.Sequential(
+                        nn.Linear(hidden * 2, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                    )
+                    self.loc = nn.Sequential(
+                        nn.Linear(hidden, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                        nn.Linear(hidden, future_steps * 2),
+                    )
+                    self.scale = nn.Sequential(
+                        nn.Linear(hidden, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                        nn.Linear(hidden, future_steps * 2),
+                    )
+                    self.pi = nn.Sequential(
+                        nn.Linear(hidden * 2, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                        nn.Linear(hidden, hidden),
+                        nn.LayerNorm(hidden),
+                        nn.ReLU(inplace=False),
+                        nn.Linear(hidden, 1),
+                    )
+
+                def forward(self, concat_embed: Any) -> Any:
+                    local_e, global_single = torch.split(concat_embed, self.hidden_size, dim=-1)
+                    local_exp = local_e.unsqueeze(0).expand(self.num_modes, -1, -1)
+                    global_exp = global_single.unsqueeze(0).expand(self.num_modes, -1, -1)
+                    pi = self.pi(torch.cat((local_exp, global_exp), dim=-1)).squeeze(-1).t()
+                    out = self.aggr_embed(torch.cat((global_exp, local_exp), dim=-1))
+                    loc = self.loc(out).view(self.num_modes, -1, self.future_steps, 2)
+                    scale = (
+                        F.elu(self.scale(out), alpha=1.0).view(self.num_modes, -1, self.future_steps, 2)
+                        + 1.001
+                    )
+                    return torch.cat((loc, scale), dim=-1), pi
+
+            dec_mod = _HiVTMLPDecoderWrap().eval()
+            dec_sd = {k[len("decoder."):]: v for k, v in sd.items() if k.startswith("decoder.")}
+            missing, unexpected = dec_mod.load_state_dict(dec_sd, strict=False)
+            if missing or unexpected:
+                raise RuntimeError(
+                    f"HiVT MLPDecoder checkpoint mismatch for {key!r}: "
+                    f"missing={missing}, unexpected={unexpected}"
+                )
+            return dec_mod, (torch.randn(*shape, dtype=torch.float32),)
+
+        # av_hivt_temporal: HiVT-128 4-layer TemporalEncoder stack
+        hist_steps = int(shape[0])
+        num_layers = 4
+        prefix = "local_encoder.temporal_encoder."
+
+        class _HiVTTemporalLayer(nn.Module):
+            def __init__(self, embed_dim: int = 128, num_heads: int = 8) -> None:
+                super().__init__()
+                self.self_attn = nn.MultiheadAttention(embed_dim=embed_dim, num_heads=num_heads)
+                self.linear1 = nn.Linear(embed_dim, embed_dim * 4)
+                self.linear2 = nn.Linear(embed_dim * 4, embed_dim)
+                self.norm1 = nn.LayerNorm(embed_dim)
+                self.norm2 = nn.LayerNorm(embed_dim)
+
+            def forward(self, x: Any, attn_mask: Any) -> Any:
+                h = self.norm1(x)
+                sa = self.self_attn(h, h, h, attn_mask=attn_mask, need_weights=False)[0]
+                x = x + sa
+                x = x + self.linear2(F.relu(self.linear1(self.norm2(x))))
+                return x
+
+        class _HiVTTemporalEncoderWrap(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.cls_token = nn.Parameter(torch.zeros(1, 1, ckpt_dim))
+                self.pos_embed = nn.Parameter(torch.zeros(hist_steps + 1, 1, ckpt_dim))
+                self.register_buffer("attn_mask", torch.zeros(hist_steps + 1, hist_steps + 1))
+                self.layers = nn.ModuleList(
+                    [_HiVTTemporalLayer(embed_dim=ckpt_dim, num_heads=8) for _ in range(num_layers)]
+                )
+                self.norm = nn.LayerNorm(ckpt_dim)
+
+            def forward(self, x: Any) -> Any:
+                cls_exp = self.cls_token.expand(-1, x.shape[1], -1)
+                h = torch.cat((x, cls_exp), dim=0) + self.pos_embed
+                for layer in self.layers:
+                    h = layer(h, self.attn_mask)
+                return self.norm(h)[-1]
+
+        temp_mod = _HiVTTemporalEncoderWrap().eval()
+        mapped_sd: dict[str, Any] = {}
+        for k, v in sd.items():
+            if not k.startswith(prefix):
+                continue
+            rel = k[len(prefix):]
+            if rel in ("padding_token",):
+                continue
+            if rel.startswith("transformer_encoder.layers."):
+                mapped_sd[rel[len("transformer_encoder."):]] = v
+            elif rel.startswith("transformer_encoder.norm."):
+                mapped_sd[rel[len("transformer_encoder."):]] = v
+            else:
+                mapped_sd[rel] = v
+        missing, unexpected = temp_mod.load_state_dict(mapped_sd, strict=False)
+        if missing or unexpected:
+            raise RuntimeError(
+                f"HiVT TemporalEncoder checkpoint mismatch for {key!r}: "
+                f"missing={missing}, unexpected={unexpected}"
+            )
+        return temp_mod, (torch.randn(*shape, dtype=torch.float32),)
+
+    if loader == "av_qcnet_mlp":
         raise RuntimeError(
             f"External AV checkpoint adapter {loader!r} for {key!r} ({repo}) requires "
-            "upstream repository checkout in sys.path."
+            "upstream Google Drive checkpoint."
         )
 
     if loader == "slam_matcher":
@@ -1754,6 +2052,10 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 max_chunk_nodes=64,
             )
         else:
+            import torch.nn as nn
+
+            if isinstance(model, nn.Module):
+                model = model.cpu().eval()
             ponnx_model, _ = export_ponnx(
                 model,
                 inputs,
@@ -1796,7 +2098,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
             feed = synthesize_ponnx_input_feed(base_onnx, seed=42)
         np.savez(out_dir / f"{entry['key']}_feed.npz", **feed)
-        print(f"exported {entry['key']} -> {ponnx_path}")
+        print(f"exported {entry['key']} -> {ponnx_path}", flush=True)
     return 0
 
 
@@ -1889,9 +2191,9 @@ def _paired_interleaved_p50(
     win_src: Any,
     feed: dict[str, Any],
     *,
-    pairs: int = 5,
-    warmup_iters: int = 2,
-    timed_iters: int = 5,
+    pairs: int = _TIMING_PAIRS,
+    warmup_iters: int = _TIMING_WARMUP_ITERS,
+    timed_iters: int = _TIMING_TIMED_ITERS,
 ) -> tuple[float, float]:
     """Run paired interleaved ``(base, resolved)`` timing returning ``(base_p50, win_p50)``."""
     import statistics
@@ -1940,9 +2242,10 @@ def _cmd_local(args: argparse.Namespace) -> int:
     import numpy as np
     import onnx
     import onnxruntime as ort
-    from markat.benchmark.oracle import create_oracle
+    from markat.benchmark.oracle import create_oracle, unwrap_oracle
     from markat.ponnx import materialize_onnx
     from markat.resolve import resolve_ponnx
+    import statistics
 
     manifest = load_manifest(args.manifest)
     entries = select_models(manifest, models=args.models, shard=args.shard)
@@ -1950,11 +2253,23 @@ def _cmd_local(args: argparse.Namespace) -> int:
     for be in backends:
         if be not in VALID_BACKENDS:
             raise ValueError(f"Unsupported backend {be!r}; expected one of {sorted(VALID_BACKENDS)}")
+    effective_budget = args.max_evaluations if args.max_evaluations is not None else args.budget
+    if effective_budget < 1:
+        raise ValueError(f"--budget/--max-evaluations must be >= 1, got {effective_budget!r}")
+    time_budget_s = args.time_budget_s
+    if time_budget_s is not None and (not math.isfinite(time_budget_s) or time_budget_s <= 0.0):
+        raise ValueError(f"--time-budget-s must be finite and > 0, got {time_budget_s!r}")
 
     rows: list[dict[str, Any]] = []
     any_failure = False
     out_path = args.out if args.out is not None else Path("registry_shard.json")
     trt_cache_root = args.ponnx_dir / "trt_cache"
+
+    def _flush_rows() -> None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp_out.write_text(json.dumps({"results": rows}, indent=2) + "\n", encoding="utf-8")
+        tmp_out.replace(out_path)
 
     with tempfile.TemporaryDirectory(prefix="markat_reg_local_", ignore_cleanup_errors=True) as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -1983,148 +2298,210 @@ def _cmd_local(args: argparse.Namespace) -> int:
             del cpu_sess
 
             for backend in backends:
+                if backend not in entry["required_backends"]:
+                    continue
                 preset_name = BACKEND_TO_ORACLE_PRESET[backend]
-                trt_dir = trt_cache_root if backend == "trt" else None
-                oracle = create_oracle(
-                    preset_name,
-                    fallback_to_cpu=False,
-                    trt_cache_dir=trt_dir,
-                )
-                win_out_path = tmp_path / f"{key}_{backend}_resolved.onnx"
-                result = resolve_ponnx(
-                    ponnx_path,
-                    backend=preset_name,
-                    input_feed=feed,
-                    oracle=oracle,
-                    base_dir=args.ponnx_dir,
-                    output_path=win_out_path,
-                    min_sqnr_db=entry["min_sqnr_db"],
-                    min_cosine=entry["min_cosine"],
-                    trt_cache_dir=trt_dir,
-                    probe_ep=True,
-                    fallback_to_cpu=False,
-                )
-                from markat.ponnx.external_data import (
-                    collect_external_locations,
-                    model_has_external_tensors,
-                )
-
-                if win_out_path.is_file() and model_has_external_tensors(result.winning_model):
-                    win_src: str | bytes = str(win_out_path)
-                    win_bytes_len = win_out_path.stat().st_size
-                    for rel_loc in sorted(collect_external_locations(result.winning_model)):
-                        sidecar_path = win_out_path.parent / rel_loc
-                        if sidecar_path.is_file():
-                            win_bytes_len += sidecar_path.stat().st_size
-                else:
-                    win_src, win_bytes_len = _save_or_bytes_source(
-                        result.winning_model,
-                        tmp_path,
-                        f"{key}_{backend}_win",
-                        force_path=(backend == "tpu"),
-                    )
-                timing_base_src = base_path_src if backend == "tpu" and base_path_src is not None else base_src
-                ov_cleanup: list[Path] = []
-                win_sess: Any = None
+                trt_attempts: tuple[bool, ...] = (True, False) if backend == "trt" else (False,)
+                row_data: dict[str, Any] | None = None
+                row_ok = False
                 try:
-                    if backend == "tpu":
-                        import jax  # type: ignore[import-not-found]
-
-                        devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
-                        if not devices:
-                            raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
-                        eps_active = [f"TPU:{devices[0].id}"]
-                        got_outputs = oracle.run_outputs(win_src, feed)
-                    else:
-                        primary_provider = oracle.providers[0]
-                        expected_ep = EXACT_NATIVE_EPS[backend]
-                        if expected_ep == "OpenVINOExecutionProvider":
-                            from markat.backends.probe import maybe_add_openvino_win_libs
-                            from markat.benchmark.oracle import _inline_external_data_for_openvino
-
-                            maybe_add_openvino_win_libs([expected_ep])
-                            win_src = _inline_external_data_for_openvino(
-                                win_src, "OpenVINOExecutionProvider", cleanup_paths=ov_cleanup
-                            )
-                        sess_opts = ort.SessionOptions()
-                        sess_opts.enable_profiling = True
-                        sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")
-                        if backend != "cpu" and hasattr(sess_opts, "add_session_config_entry"):
-                            sess_opts.add_session_config_entry(
-                                "session.disable_cpu_ep_fallback", "1"
-                            )
-                        win_sess = ort.InferenceSession(
-                            win_src,
-                            sess_options=sess_opts,
-                            providers=[primary_provider],
-                        )
-                        eps_active = [str(p) for p in win_sess.get_providers()]
-                        if not _ep_matches_backend(backend, eps_active):
-                            raise RuntimeError(
-                                f"{key}@{backend}: requested native EP not active first; "
-                                f"got providers={eps_active}"
-                            )
-                        got_outputs = win_sess.run(None, feed)
-                        profile_path = win_sess.end_profiling()
-                        del win_sess
-                        events = json.loads(Path(profile_path).read_text(encoding="utf-8"))
-                        node_events = [
-                            ev
-                            for ev in events
-                            if isinstance(ev, dict) and ev.get("cat") == "Node"
-                        ]
-                        if not node_events:
-                            raise RuntimeError(
-                                f"{key}@{backend}: no node execution events recorded for {expected_ep!r}"
-                            )
-                        executed_providers = {
-                            str(ev.get("args", {}).get("provider", "")) for ev in node_events
+                    for trt_fp16 in trt_attempts:
+                        trt_dir: Path | None = None
+                        oracle_kwargs: dict[str, Any] = {"fallback_to_cpu": False}
+                        if backend == "trt":
+                            trt_dir = trt_cache_root if trt_fp16 else (trt_cache_root / "fp32")
+                            oracle_kwargs["trt_cache_dir"] = trt_dir
+                            oracle_kwargs["trt_fp16_enable"] = trt_fp16
+                        oracle = create_oracle(preset_name, **oracle_kwargs)
+                        win_out_path = tmp_path / f"{key}_{backend}{'_fp32' if backend == 'trt' and not trt_fp16 else ''}_resolved.onnx"
+                        resolve_kwargs: dict[str, Any] = {
+                            "backend": preset_name,
+                            "input_feed": feed,
+                            "oracle": oracle,
+                            "base_dir": args.ponnx_dir,
+                            "output_path": win_out_path,
+                            "min_sqnr_db": entry["min_sqnr_db"],
+                            "min_cosine": entry["min_cosine"],
+                            "trt_cache_dir": trt_dir,
+                            "probe_ep": True,
+                            "fallback_to_cpu": False,
+                            "budget": effective_budget,
+                            "paired_confirm_pairs": 5,
                         }
-                        if executed_providers != {expected_ep}:
-                            raise RuntimeError(
-                                f"{key}@{backend}: EP fallback or mismatch on {expected_ep!r}: "
-                                f"executed on {sorted(executed_providers)!r}"
+                        if backend == "trt":
+                            resolve_kwargs["trt_fp16_enable"] = trt_fp16
+                        if time_budget_s is not None:
+                            resolve_kwargs["time_budget_s"] = time_budget_s
+                        result = resolve_ponnx(ponnx_path, **resolve_kwargs)
+                        from markat.ponnx.external_data import (
+                            collect_external_locations,
+                            model_has_external_tensors,
+                        )
+
+                        if win_out_path.is_file() and model_has_external_tensors(result.winning_model):
+                            win_src: str | bytes = str(win_out_path)
+                            win_bytes_len = win_out_path.stat().st_size
+                            for rel_loc in sorted(collect_external_locations(result.winning_model)):
+                                sidecar_path = win_out_path.parent / rel_loc
+                                if sidecar_path.is_file():
+                                    win_bytes_len += sidecar_path.stat().st_size
+                        else:
+                            win_src, win_bytes_len = _save_or_bytes_source(
+                                result.winning_model,
+                                tmp_path,
+                                f"{key}_{backend}{'_fp32' if backend == 'trt' and not trt_fp16 else ''}_win",
+                                force_path=(backend == "tpu"),
                             )
-                    sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
-                    base_p50_ms, win_p50_ms = _paired_interleaved_p50(
-                        oracle, timing_base_src, win_src, feed
-                    )
-                finally:
-                    win_sess = None
-                    for tmp_ov in ov_cleanup:
-                        tmp_ov.unlink(missing_ok=True)
-                speedup = float(base_p50_ms) / max(float(win_p50_ms), 1e-12)
-                ok = (
-                    finite
-                    and math.isfinite(speedup)
-                    and speedup >= 1.0
-                    and sqnr_db >= float(entry["min_sqnr_db"])
-                    and cos >= float(entry["min_cosine"])
-                )
-                status = "ok" if ok else "failed"
-                if not ok:
-                    any_failure = True
-                rows.append(
-                    {
+                        timing_base_src = base_path_src if backend == "tpu" and base_path_src is not None else base_src
+                        ov_cleanup: list[Path] = []
+                        win_sess: Any = None
+                        try:
+                            if backend == "tpu":
+                                import jax  # type: ignore[import-not-found]
+
+                                devices = [d for d in jax.devices() if d.platform.lower() == "tpu"]
+                                if not devices:
+                                    raise RuntimeError(f"{key}@tpu: no native TPU device detected in JAX")
+                                eps_active = [f"TPU:{devices[0].id}"]
+                                got_outputs = oracle.run_outputs(win_src, feed)
+                            else:
+                                primary_provider = oracle.providers[0]
+                                expected_ep = EXACT_NATIVE_EPS[backend]
+                                if expected_ep == "OpenVINOExecutionProvider":
+                                    from markat.backends.probe import maybe_add_openvino_win_libs
+                                    from markat.benchmark.oracle import _inline_external_data_for_openvino
+
+                                    maybe_add_openvino_win_libs([expected_ep])
+                                    win_src = _inline_external_data_for_openvino(
+                                        win_src, "OpenVINOExecutionProvider", cleanup_paths=ov_cleanup
+                                    )
+                                sess_opts = ort.SessionOptions()
+                                sess_opts.enable_profiling = True
+                                sess_opts.profile_file_prefix = str(tmp_path / f"prof_{key}_{backend}")
+                                if backend != "cpu" and hasattr(sess_opts, "add_session_config_entry"):
+                                    sess_opts.add_session_config_entry(
+                                        "session.disable_cpu_ep_fallback", "1"
+                                    )
+                                win_sess = ort.InferenceSession(
+                                    win_src,
+                                    sess_options=sess_opts,
+                                    providers=[primary_provider],
+                                )
+                                eps_active = [str(p) for p in win_sess.get_providers()]
+                                if not _ep_matches_backend(backend, eps_active):
+                                    raise RuntimeError(
+                                        f"{key}@{backend}: requested native EP not active first; "
+                                        f"got providers={eps_active}"
+                                    )
+                                got_outputs = win_sess.run(None, feed)
+                                profile_path = win_sess.end_profiling()
+                                del win_sess
+                                events = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+                                node_events = [
+                                    ev
+                                    for ev in events
+                                    if isinstance(ev, dict) and ev.get("cat") == "Node"
+                                ]
+                                if not node_events:
+                                    raise RuntimeError(
+                                        f"{key}@{backend}: no node execution events recorded for {expected_ep!r}"
+                                    )
+                                executed_providers = {
+                                    str(ev.get("args", {}).get("provider", "")) for ev in node_events
+                                }
+                                if executed_providers != {expected_ep}:
+                                    raise RuntimeError(
+                                        f"{key}@{backend}: EP fallback or mismatch on {expected_ep!r}: "
+                                        f"executed on {sorted(executed_providers)!r}"
+                                    )
+                            sqnr_db, cos, finite = _compute_parity(ref_outputs, got_outputs)
+                            parity_ok = (
+                                finite
+                                and sqnr_db >= float(entry["min_sqnr_db"])
+                                and cos >= float(entry["min_cosine"])
+                            )
+                            if backend == "trt" and trt_fp16 and not parity_ok:
+                                # Retry strictly on native TensorrtExecutionProvider with FP16 disabled
+                                # (never CPU or CUDA fallback).
+                                continue
+                            winning_choices = getattr(result.stage2_result, "winning_choices", None)
+                            winning_site_overrides = (
+                                getattr(result.stage2_result, "winning_site_overrides", None) or {}
+                            )
+                            is_identical_baseline = (
+                                winning_choices is not None
+                                and dict(winning_choices) == dict(base_choices)
+                                and not winning_site_overrides
+                            )
+                            if is_identical_baseline:
+                                live_oracle = unwrap_oracle(oracle)
+                                base_samples: list[float] = []
+                                for _ in range(_TIMING_PAIRS):
+                                    bs = live_oracle.benchmark(
+                                        timing_base_src,
+                                        feed,
+                                        warmup_iters=_TIMING_WARMUP_ITERS,
+                                        timed_iters=_TIMING_TIMED_ITERS,
+                                        enable_profiling=False,
+                                    )
+                                    base_samples.extend(
+                                        bs.samples_ms if bs.samples_ms else (float(bs.p50_ms),)
+                                    )
+                                base_p50_ms = float(statistics.median(base_samples))
+                                win_p50_ms = base_p50_ms
+                            else:
+                                base_p50_ms, win_p50_ms = _paired_interleaved_p50(
+                                    oracle, timing_base_src, win_src, feed
+                                )
+                        finally:
+                            win_sess = None
+                            for tmp_ov in ov_cleanup:
+                                tmp_ov.unlink(missing_ok=True)
+                        speedup = float(base_p50_ms) / max(float(win_p50_ms), 1e-12)
+                        row_ok = bool(parity_ok and math.isfinite(speedup) and speedup >= 1.0)
+                        row_data = {
+                            "model": key,
+                            "backend": backend,
+                            "status": "ok" if row_ok else "failed",
+                            "emulated": False,
+                            "fallback_to_cpu": False,
+                            "eps_active": eps_active,
+                            "baseline_p50_ms": base_p50_ms,
+                            "resolved_p50_ms": win_p50_ms,
+                            "speedup": speedup,
+                            "sqnr_db": sqnr_db,
+                            "cos": cos,
+                            "finite": finite,
+                            "artifact_bytes": win_bytes_len,
+                        }
+                        if backend == "trt":
+                            row_data["trt_fp16_enable"] = bool(trt_fp16)
+                        break
+                except Exception as exc:
+                    row_ok = False
+                    row_data = {
                         "model": key,
                         "backend": backend,
-                        "status": status,
+                        "status": "error",
                         "emulated": False,
                         "fallback_to_cpu": False,
-                        "eps_active": eps_active,
-                        "baseline_p50_ms": base_p50_ms,
-                        "resolved_p50_ms": win_p50_ms,
-                        "speedup": speedup,
-                        "sqnr_db": sqnr_db,
-                        "cos": cos,
-                        "finite": finite,
-                        "artifact_bytes": win_bytes_len,
+                        "error": f"{type(exc).__name__}: {exc}",
                     }
+                    print(f"ERROR {key}@{backend}: {type(exc).__name__}: {exc}", flush=True)
+                assert row_data is not None
+                if not row_ok:
+                    any_failure = True
+                rows.append(row_data)
+                _flush_rows()
+                print(
+                    f"ROW {key}@{backend} status={row_data['status']} "
+                    f"sp={row_data.get('speedup', 0.0):.3f}x "
+                    f"sqnr={row_data.get('sqnr_db', 0.0):.1f}dB",
+                    flush=True,
                 )
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps({"results": rows}, indent=2) + "\n", encoding="utf-8")
-    print(f"wrote {len(rows)} rows to {out_path}")
+    _flush_rows()
+    print(f"wrote {len(rows)} rows to {out_path}", flush=True)
     return 1 if any_failure else 0
 
 
@@ -2161,6 +2538,19 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--gpu", default=None, help=f"Colab GPU ({', '.join(VALID_COLAB_GPUS)}).")
     parser.add_argument("--tpu", default=None, help=f"Colab TPU ({', '.join(VALID_COLAB_TPUS)}).")
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--budget", type=int, default=20, help="Stage-2 evaluation budget.")
+    parser.add_argument(
+        "--max-evaluations",
+        type=int,
+        default=None,
+        help="Alias overriding --budget for Stage-2 max evaluations.",
+    )
+    parser.add_argument(
+        "--time-budget-s",
+        type=float,
+        default=None,
+        help="Optional per-(model, backend) wall-clock budget in seconds for resolve_ponnx.",
+    )
     parser.add_argument(
         "--verify-proof",
         type=Path,
@@ -2208,6 +2598,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             shard=args.shard,
             local_json=args.out if args.out is not None else Path("registry_shard.json"),
             timeout_seconds=args.timeout,
+            time_budget_s=args.time_budget_s,
+            manifest_path=args.manifest,
         )
         return 0
     if args.mode == "merge":

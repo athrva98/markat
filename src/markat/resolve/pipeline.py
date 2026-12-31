@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+import math
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -421,6 +423,9 @@ def resolve_ponnx(
     target_profile: TargetBackendProfile | None = None,
     probe_ep: bool = False,
     max_parity_bisect_probes: int = 24,
+    paired_confirm_pairs: int = 3,
+    time_budget_s: float | None = None,
+    _clock: Callable[[], float] = time.monotonic,
 ) -> ResolvePipelineResult:
     """Resolve a ``.ponnx`` model end-to-end and emit ``.onnx`` + ``.ponnx.lock.json``."""
     if fallback_to_cpu:
@@ -439,6 +444,21 @@ def resolve_ponnx(
             f"trt_max_candidates_per_group must be an integer >= 1 or None, "
             f"got {trt_max_candidates_per_group!r}"
         )
+    if time_budget_s is not None and (
+        isinstance(time_budget_s, bool)
+        or not isinstance(time_budget_s, (int, float))
+        or not math.isfinite(float(time_budget_s))
+        or float(time_budget_s) <= 0.0
+    ):
+        raise ValueError(
+            f"time_budget_s must be a finite positive number or None, got {time_budget_s!r}"
+        )
+    deadline: float | None = (
+        float(_clock()) + float(time_budget_s) if time_budget_s is not None else None
+    )
+    stage1_budget_s: float | None = (
+        float(time_budget_s) * 0.5 if time_budget_s is not None else None
+    )
 
     model = _load_validated_ponnx(ponnx, base_dir=base_dir)
     resolved_base_dir: Path | None = (
@@ -583,8 +603,13 @@ def resolve_ponnx(
                         external_weight_store=weight_store,
                         disk_workspace=workspace,
                         allow_unscreened_groups=True,
+                        time_budget_s=stage1_budget_s,
+                        _clock=_clock,
                     )
 
+                stage2_budget_s: float | None = (
+                    max(1e-9, deadline - float(_clock())) if deadline is not None else None
+                )
                 stage2_result = resolve_whole_graph(
                     working_model,
                     stage1_result,
@@ -608,6 +633,9 @@ def resolve_ponnx(
                     warmup_iters=warmup_iters,
                     timed_iters=stage2_timed_iters,
                     seed=seed,
+                    paired_confirm_pairs=paired_confirm_pairs,
+                    time_budget_s=stage2_budget_s,
+                    _clock=_clock,
                 )
         else:
             candidates_by_group = extract_choice_group_candidates(model, base_weights)
@@ -666,8 +694,13 @@ def resolve_ponnx(
                     candidate_indices_by_group=allowed_candidates_by_group,
                     warm_start_priors=priors,
                     allow_unscreened_groups=True,
+                    time_budget_s=stage1_budget_s,
+                    _clock=_clock,
                 )
 
+            stage2_budget_s_mem: float | None = (
+                max(1e-9, deadline - float(_clock())) if deadline is not None else None
+            )
             stage2_result = resolve_whole_graph(
                 model,
                 stage1_result,
@@ -686,6 +719,9 @@ def resolve_ponnx(
                 warmup_iters=warmup_iters,
                 timed_iters=stage2_timed_iters,
                 seed=seed,
+                paired_confirm_pairs=paired_confirm_pairs,
+                time_budget_s=stage2_budget_s_mem,
+                _clock=_clock,
             )
 
         lock_metadata: dict[str, Any] = {
