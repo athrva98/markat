@@ -17,7 +17,7 @@ from onnx import ModelProto
 from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
 from markat.resolve.cache import canonical_ep_name
 
-DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP = 4
+DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP = 6
 
 _TRT_REFORMAT_PRODUCER_OPS: frozenset[str] = frozenset(
     {"Transpose", "Reshape", "Expand", "Squeeze", "Unsqueeze"}
@@ -244,6 +244,16 @@ def _has_trt_unsupported_op(model: ModelProto) -> bool:
     return any(_graph_has_trt_unsupported_op(func) for func in getattr(model, "functions", ()))
 
 
+def _is_non_tanh_gelu(node: Any) -> bool:
+    if node.op_type != "Gelu":
+        return False
+    for attr in node.attribute:
+        if attr.name == "approximate":
+            raw = attr.s.decode("utf-8") if isinstance(attr.s, (bytes, bytearray)) else str(attr.s)
+            return raw != "tanh"
+    return True
+
+
 def _score_graph_trt(
     graph: Any,
     *,
@@ -251,6 +261,7 @@ def _score_graph_trt(
     cast_penalty: float,
     epilogue_rebate: float,
     unsupported_op_penalty: float,
+    erf_penalty: float = 20.0,
 ) -> float:
     nodes = list(graph.node)
     producer_by_tensor: dict[str, str] = {}
@@ -268,6 +279,8 @@ def _score_graph_trt(
         op = node.op_type
         if op == "Cast":
             score += cast_penalty
+        if op == "Erf" or _is_non_tanh_gelu(node):
+            score += erf_penalty
         if op in _TRT_UNSUPPORTED_OR_FALLBACK_OPS:
             score += unsupported_op_penalty
         if op in _TRT_REFORMAT_CONSUMER_OPS:
@@ -289,6 +302,7 @@ def _score_graph_trt(
                     cast_penalty=cast_penalty,
                     epilogue_rebate=epilogue_rebate,
                     unsupported_op_penalty=unsupported_op_penalty,
+                    erf_penalty=erf_penalty,
                 )
             for sub_g in attr.graphs:
                 score += _score_graph_trt(
@@ -297,6 +311,7 @@ def _score_graph_trt(
                     cast_penalty=cast_penalty,
                     epilogue_rebate=epilogue_rebate,
                     unsupported_op_penalty=unsupported_op_penalty,
+                    erf_penalty=erf_penalty,
                 )
     return score
 
@@ -309,10 +324,11 @@ def score_trt_candidate(
     cast_penalty: float = 1.5,
     epilogue_rebate: float = 2.0,
     unsupported_op_penalty: float = 100.0,
+    erf_penalty: float = 20.0,
 ) -> float:
     """Return a deterministic lower-is-better structural surrogate score for TRT Myelin.
 
-    Purely structural (node/reformat/cast/fallback counts) so latency units (ms)
+    Purely structural (node/reformat/cast/erf/fallback counts) so latency units (ms)
     are never added to dimensionless node counts. ``prior_latency_ms`` is kept
     for signature compatibility and used lexicographically inside
     :func:`prune_trt_candidates`.
@@ -324,6 +340,7 @@ def score_trt_candidate(
         cast_penalty=cast_penalty,
         epilogue_rebate=epilogue_rebate,
         unsupported_op_penalty=unsupported_op_penalty,
+        erf_penalty=erf_penalty,
     )
     for func in getattr(model, "functions", ()):
         total += _score_graph_trt(
@@ -332,6 +349,7 @@ def score_trt_candidate(
             cast_penalty=cast_penalty,
             epilogue_rebate=epilogue_rebate,
             unsupported_op_penalty=unsupported_op_penalty,
+            erf_penalty=erf_penalty,
         )
     return total
 
@@ -410,6 +428,22 @@ _TRT_HEAVY_COMPUTE_OPS: frozenset[str] = frozenset(
         "QLinearConv",
     }
 )
+
+
+def _candidate_diversity_key(
+    model: ModelProto,
+    meta: Mapping[str, Any] | None = None,
+) -> tuple[str, bool]:
+    prec = _candidate_precision_tag(model, meta)
+    is_struct = bool(
+        meta is not None
+        and (
+            meta.get("trt_structural")
+            or meta.get("precision_source") == "structural"
+            or meta.get("dialect") == "fp32_struct"
+        )
+    )
+    return prec, is_struct
 
 
 def _is_pure_integer_shape_model(model: ModelProto) -> bool:
@@ -509,23 +543,23 @@ def prune_trt_candidates(
             continue
 
         kept: list[int] = [0]
-        seen_precs: set[str] = {
-            _candidate_precision_tag(
+        seen_keys: set[tuple[str, bool]] = {
+            _candidate_diversity_key(
                 cand_models[0], group_meta[0] if len(group_meta) > 0 else None
             )
         }
-        # First pass: keep the best candidate from each precision family.
+        # First pass: keep the best candidate from each (precision_family, is_structural) bucket.
         for idx in ranked:
             if len(kept) >= max_candidates_per_group:
                 break
             if idx == 0:
                 continue
-            cand_prec = _candidate_precision_tag(
+            cand_key = _candidate_diversity_key(
                 cand_models[idx], group_meta[idx] if idx < len(group_meta) else None
             )
-            if cand_prec not in seen_precs:
+            if cand_key not in seen_keys:
                 kept.append(idx)
-                seen_precs.add(cand_prec)
+                seen_keys.add(cand_key)
         # Second pass: fill remaining slots by rank order.
         for idx in ranked:
             if len(kept) >= max_candidates_per_group:
@@ -567,6 +601,65 @@ def _extract_precision_indices(ponnx_model: ModelProto, target_precision: str) -
     return found
 
 
+def _extract_structural_precision_indices(
+    ponnx_model: ModelProto,
+    target_precision: str | None,
+) -> dict[str, int]:
+    """Return best structural-first candidate index matching *target_precision* per group."""
+    found: dict[str, int] = {}
+    for node in ponnx_model.graph.node:
+        if node.op_type != CHOICE_SITE_OP or node.domain != PONNX_DOMAIN:
+            continue
+        group_id = next(
+            (attr.s.decode("utf-8") for attr in node.attribute if attr.name == "choice_group_id"),
+            "",
+        )
+        if not group_id or group_id in found:
+            continue
+        meta_attr = next(
+            (attr for attr in node.attribute if attr.name == "candidate_meta_json"),
+            None,
+        )
+        if meta_attr is None:
+            continue
+        best_struct: int | None = None
+        best_trt_struct: int | None = None
+        best_base: int | None = None
+        for idx, raw_meta in enumerate(meta_attr.strings):
+            try:
+                parsed = json.loads(raw_meta.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            if target_precision is None:
+                if best_trt_struct is None and (
+                    parsed.get("trt_structural") or parsed.get("dialect") == "fp32_struct"
+                ):
+                    best_trt_struct = idx
+                continue
+            if (
+                best_struct is None
+                and parsed.get("precision") == target_precision
+                and parsed.get("precision_source") == "structural"
+            ):
+                best_struct = idx
+            elif (
+                target_precision == "fp16"
+                and best_trt_struct is None
+                and parsed.get("trt_structural")
+            ):
+                best_trt_struct = idx
+            elif best_base is None and parsed.get("precision") == target_precision:
+                best_base = idx
+        picked = best_struct if best_struct is not None else (
+            best_trt_struct if best_trt_struct is not None else best_base
+        )
+        if picked is not None:
+            found[group_id] = picked
+    return found
+
+
 def extract_trt_boundary_seeds(
     ponnx_model: ModelProto,
     candidates_by_group: Mapping[str, Sequence[ModelProto]],
@@ -576,12 +669,13 @@ def extract_trt_boundary_seeds(
 ) -> list[dict[str, int]]:
     """Build TRT-aware fusion boundary seeds for Stage-2 whole-graph resolution.
 
-    Emits up to three deduplicated seeds:
-    1. Lowest-cost structural Myelin seed per group (fewest ``Cast`` / reformat
-       boundaries and maximum epilogue fusion rebate, no CPU-fallback ops).
-    2. Uniform FP16 seed when candidate metadata advertises ``"precision": "fp16"``.
-    3. Uniform INT8 static QDQ seed when candidate metadata advertises
-       ``"precision": "int8_static_qdq"``.
+    Emits deduplicated seeds in priority order:
+    1. Lowest-cost structural Myelin seed per group.
+    2. Structural + ``fp16`` seed (when structural variants exist).
+    3. Structural + ``int8_static_qdq`` seed (when structural variants exist).
+    4. Structural FP32 seed (e.g. ``dwsplit`` / ``reparam``).
+    5. Uniform baseline ``fp16`` seed.
+    6. Uniform baseline ``int8_static_qdq`` seed.
     """
     if not candidates_by_group:
         return []
@@ -597,6 +691,20 @@ def extract_trt_boundary_seeds(
         if key not in seen:
             seen.add(key)
             seeds.append(seed)
+
+    def _filter_seed(prec_indices: Mapping[str, int]) -> dict[str, int]:
+        out_seed: dict[str, int] = {}
+        for gid in ordered_groups:
+            candidate_idx = prec_indices.get(gid, 0)
+            allowed = (
+                {int(i) for i in allowed_candidates_by_group[gid]}
+                if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group
+                else None
+            )
+            out_seed[gid] = (
+                0 if (allowed is not None and candidate_idx not in allowed) else candidate_idx
+            )
+        return out_seed
 
     # 1. Per-group lowest TRT surrogate cost within allowed candidates.
     min_boundary_seed: dict[str, int] = {}
@@ -619,22 +727,16 @@ def extract_trt_boundary_seeds(
         min_boundary_seed[gid] = best_idx
     _add_seed(min_boundary_seed)
 
-    # 2. Uniform FP16 and INT8 static QDQ seeds when metadata declares them.
+    # 2. Structural-first seeds (struct+fp16, struct+int8_static_qdq, struct fp32).
+    for target_prec in ("fp16", "int8_static_qdq", None):
+        s_indices = _extract_structural_precision_indices(ponnx_model, target_prec)
+        if s_indices:
+            _add_seed(_filter_seed(s_indices))
+
+    # 3. Uniform baseline FP16 and INT8 static QDQ seeds when metadata declares them.
     for target_prec in ("fp16", "int8_static_qdq"):
         prec_indices = _extract_precision_indices(ponnx_model, target_prec)
         if prec_indices:
-            uniform_seed: dict[str, int] = {}
-            for gid in ordered_groups:
-                candidate_idx = prec_indices.get(gid, 0)
-                allowed = (
-                    set(int(i) for i in allowed_candidates_by_group[gid])
-                    if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group
-                    else None
-                )
-                if allowed is not None and candidate_idx not in allowed:
-                    uniform_seed[gid] = 0
-                else:
-                    uniform_seed[gid] = candidate_idx
-            _add_seed(uniform_seed)
+            _add_seed(_filter_seed(prec_indices))
 
     return seeds
