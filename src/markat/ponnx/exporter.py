@@ -3426,7 +3426,7 @@ def _build_whole_site_int8_static_qdq_candidate(
     ) -> tuple[float, np.ndarray]:
         eff_lo, eff_hi = lo, hi
         if samples is not None and len(samples) >= 4:
-            # Outlier-resistant 99.99% percentile activation range across multi-sample calibration.
+            # Outlier-resistant 99.995% percentile activation range across multi-sample calibration.
             chunks = [
                 np.abs(np.asarray(s, dtype=np.float32).ravel())
                 for s in samples
@@ -3435,7 +3435,7 @@ def _build_whole_site_int8_static_qdq_candidate(
             if chunks:
                 flat_abs = np.concatenate(chunks)
                 if flat_abs.size > 0:
-                    p_abs = float(np.percentile(flat_abs, 99.99))
+                    p_abs = float(np.percentile(flat_abs, 99.995))
                     if math.isfinite(p_abs) and p_abs > 0.0:
                         eff_lo = max(eff_lo, -p_abs)
                         eff_hi = min(eff_hi, p_abs)

@@ -1407,3 +1407,201 @@ def test_manifest_sha256_normalizes_crlf_to_lf(tmp_path: Path) -> None:
     expected = hashlib.sha256(lf_bytes).hexdigest()
     assert gate.manifest_sha256(lf_path) == expected
     assert gate.manifest_sha256(crlf_path) == expected
+
+
+def test_cmd_local_trt_enables_int8_and_adjusts_win_sess_providers(
+    tmp_path: Path,
+) -> None:
+    """TRT local mode enables explicit INT8 on oracle/resolve and adjusts win_sess per QDQ."""
+    import types
+    import numpy as np
+    from onnx import TensorProto, helper, numpy_helper
+    from unittest.mock import patch
+    from markat.ponnx import export_ponnx
+    import torch
+    import torch.nn as nn
+
+    manifest_path = tmp_path / "m_trt.yaml"
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: trt_no_qdq\n"
+        "    repo: dummy/noqdq\n"
+        "    domain: vision_backbone\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 4]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [trt]\n"
+        "    colab_gpu: T4\n"
+        "    notes: non-QDQ winner disables trt_int8_enable\n"
+        "  - key: trt_with_qdq\n"
+        "    repo: dummy/qdq\n"
+        "    domain: vision_backbone\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 4]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [trt]\n"
+        "    colab_gpu: T4\n"
+        "    notes: explicit Q+DQ winner preserves trt_int8_enable\n",
+        encoding="utf-8",
+    )
+    ponnx_dir = tmp_path / "ponnx"
+    ponnx_dir.mkdir()
+    mod = nn.Sequential(nn.Linear(4, 4)).eval()
+    x = torch.randn(1, 4)
+    pm, _ = export_ponnx(mod, x, portable=True, max_k=2, num_workers=1)
+    w_arr = mod[0].weight.detach().numpy().T.copy()
+    b_arr = mod[0].bias.detach().numpy().copy()
+    for key in ("trt_no_qdq", "trt_with_qdq"):
+        (ponnx_dir / f"{key}.ponnx").write_bytes(pm.SerializeToString())
+        np.savez(ponnx_dir / f"{key}_feed.npz", input_1=x.numpy())
+
+    no_qdq_win = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("MatMul", ["input_1", "w"], ["mm"]),
+                helper.make_node("Add", ["mm", "b"], ["y"]),
+            ],
+            "no_qdq",
+            [helper.make_tensor_value_info("input_1", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            initializer=[
+                numpy_helper.from_array(w_arr, "w"),
+                numpy_helper.from_array(b_arr, "b"),
+            ],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    qdq_win = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("QuantizeLinear", ["input_1", "s", "z"], ["qx"]),
+                helper.make_node("DequantizeLinear", ["qx", "s", "z"], ["dx"]),
+                helper.make_node("MatMul", ["dx", "w"], ["mm"]),
+                helper.make_node("Add", ["mm", "b"], ["y"]),
+            ],
+            "with_qdq",
+            [helper.make_tensor_value_info("input_1", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            initializer=[
+                numpy_helper.from_array(np.array(0.05, dtype=np.float32), "s"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "z"),
+                numpy_helper.from_array(w_arr, "w"),
+                numpy_helper.from_array(b_arr, "b"),
+            ],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+
+    oracle_calls: list[dict[str, Any]] = []
+    resolve_calls: list[dict[str, Any]] = []
+    win_sess_providers: list[Any] = []
+    ref_out = (x.numpy() @ w_arr) + b_arr
+
+    class _FakeOracle:
+        def __init__(self, providers: list[Any]) -> None:
+            self.providers = providers
+
+        def benchmark(self, *a: Any, **kw: Any) -> Any:
+            return types.SimpleNamespace(p50_ms=5.0, samples_ms=(5.0,))
+
+    def _fake_create_oracle(preset: str, **kw: Any) -> Any:
+        oracle_calls.append({"preset": preset, **kw})
+        cache_dir = str(kw.get("trt_cache_dir", tmp_path / "trt_cache"))
+        return _FakeOracle(
+            [
+                (
+                    "TensorrtExecutionProvider",
+                    {
+                        "trt_fp16_enable": bool(kw.get("trt_fp16_enable", True)),
+                        "trt_int8_enable": bool(kw.get("trt_int8_enable", False)),
+                        "trt_engine_cache_enable": True,
+                        "trt_engine_cache_path": cache_dir,
+                    },
+                )
+            ]
+        )
+
+    def _fake_resolve_ponnx(ponnx_path: Any, **kw: Any) -> Any:
+        resolve_calls.append(dict(kw))
+        win = qdq_win if "trt_with_qdq" in str(ponnx_path) else no_qdq_win
+        return types.SimpleNamespace(
+            winning_model=win,
+            stage2_result=types.SimpleNamespace(
+                winning_choices={}, winning_site_overrides={}, fell_back_to_baseline=False
+            ),
+        )
+
+    import onnxruntime as real_ort
+
+    class _FakeSess:
+        def __init__(self, src: Any, sess_options: Any = None, providers: Any = None) -> None:
+            self._providers = list(providers or [])
+            if self._providers and isinstance(self._providers[0], tuple):
+                win_sess_providers.append(self._providers[0])
+
+        def get_providers(self) -> list[str]:
+            return [p[0] if isinstance(p, tuple) else str(p) for p in self._providers]
+
+        def run(self, out_names: Any, feed: Any) -> list[Any]:
+            return [ref_out.copy()]
+
+        def end_profiling(self) -> str:
+            prof = tmp_path / "fake_prof.json"
+            prof.write_text(
+                json.dumps(
+                    [{"cat": "Node", "args": {"provider": "TensorrtExecutionProvider"}}]
+                ),
+                encoding="utf-8",
+            )
+            return str(prof)
+
+    class _FakeSessOpts:
+        def __init__(self) -> None:
+            self.enable_profiling = False
+            self.profile_file_prefix = ""
+            self.entries: dict[str, str] = {}
+
+        def add_session_config_entry(self, k: str, v: str) -> None:
+            self.entries[k] = v
+
+    out_json = tmp_path / "trt_shard.json"
+    with patch("markat.benchmark.oracle.create_oracle", side_effect=_fake_create_oracle), patch(
+        "markat.resolve.resolve_ponnx", side_effect=_fake_resolve_ponnx
+    ), patch.object(real_ort, "InferenceSession", _FakeSess), patch.object(
+        real_ort, "SessionOptions", _FakeSessOpts
+    ), patch.object(
+        gate, "_paired_interleaved_p50", return_value=(10.0, 5.0)
+    ):
+        rc = gate._cmd_local(
+            gate._parse_args(
+                [
+                    "--mode",
+                    "local",
+                    "--manifest",
+                    str(manifest_path),
+                    "--ponnx-dir",
+                    str(ponnx_dir),
+                    "--backends",
+                    "trt",
+                    "--out",
+                    str(out_json),
+                ]
+            )
+        )
+    assert rc == 0
+    assert len(oracle_calls) == 2 and all(c.get("trt_int8_enable") is True for c in oracle_calls)
+    assert len(resolve_calls) == 2 and all(c.get("trt_int8_enable") is True for c in resolve_calls)
+    assert len(win_sess_providers) == 2
+    no_qdq_ep, no_qdq_opts = win_sess_providers[0]
+    qdq_ep, qdq_opts = win_sess_providers[1]
+    assert no_qdq_ep == "TensorrtExecutionProvider"
+    assert no_qdq_opts["trt_int8_enable"] is False
+    assert qdq_ep == "TensorrtExecutionProvider"
+    assert qdq_opts["trt_int8_enable"] is True
+    assert qdq_opts["trt_engine_cache_path"].endswith("qdq")
+
