@@ -134,7 +134,7 @@ def test_real_manifest_loads_and_matches_stdlib_parser() -> None:
         assert -1.0 <= entry["min_cosine"] <= 1.0
 
 
-def test_manifest_sha256_matches_raw_bytes(tmp_path: Path) -> None:
+def test_manifest_sha256_matches_canonical_lf_bytes(tmp_path: Path) -> None:
     manifest_path = _write_manifest(tmp_path / "manifest.yaml", _sample_manifest_dict())
     expected = hashlib.sha256(manifest_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     assert gate.manifest_sha256(manifest_path) == expected
@@ -1404,4 +1404,6 @@ def test_manifest_sha256_normalizes_crlf_to_lf(tmp_path: Path) -> None:
     crlf_path = tmp_path / "manifest_crlf.yaml"
     lf_path.write_bytes(lf_bytes)
     crlf_path.write_bytes(crlf_bytes)
-    assert gate.manifest_sha256(lf_path) == gate.manifest_sha256(crlf_path)
+    expected = hashlib.sha256(lf_bytes).hexdigest()
+    assert gate.manifest_sha256(lf_path) == expected
+    assert gate.manifest_sha256(crlf_path) == expected
