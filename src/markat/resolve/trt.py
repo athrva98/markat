@@ -433,17 +433,18 @@ _TRT_HEAVY_COMPUTE_OPS: frozenset[str] = frozenset(
 def _candidate_diversity_key(
     model: ModelProto,
     meta: Mapping[str, Any] | None = None,
-) -> tuple[str, bool]:
+) -> tuple[str, bool, str]:
     prec = _candidate_precision_tag(model, meta)
+    trt_struct_tag = str(meta.get("trt_structural") or "") if meta is not None else ""
     is_struct = bool(
         meta is not None
         and (
-            meta.get("trt_structural")
+            trt_struct_tag
             or meta.get("precision_source") == "structural"
             or meta.get("dialect") == "fp32_struct"
         )
     )
-    return prec, is_struct
+    return prec, is_struct, trt_struct_tag
 
 
 def _is_pure_integer_shape_model(model: ModelProto) -> bool:
@@ -543,16 +544,30 @@ def prune_trt_candidates(
             continue
 
         kept: list[int] = [0]
-        seen_keys: set[tuple[str, bool]] = {
+        seen_keys: set[tuple[str, bool, str]] = {
             _candidate_diversity_key(
                 cand_models[0], group_meta[0] if len(group_meta) > 0 else None
             )
         }
-        # First pass: keep the best candidate from each (precision_family, is_structural) bucket.
+        # Pass 0: retain distinct profiler-targeted trt_structural candidates first
+        # so generic e-graph fp32_struct candidates cannot evict them.
         for idx in ranked:
             if len(kept) >= max_candidates_per_group:
                 break
-            if idx == 0:
+            if idx == 0 or idx >= len(group_meta):
+                continue
+            if not group_meta[idx].get("trt_structural"):
+                continue
+            cand_key = _candidate_diversity_key(cand_models[idx], group_meta[idx])
+            if cand_key not in seen_keys:
+                kept.append(idx)
+                seen_keys.add(cand_key)
+        # Pass 1: keep the best candidate from each remaining
+        # (precision_family, is_structural, trt_structural_tag) bucket.
+        for idx in ranked:
+            if len(kept) >= max_candidates_per_group:
+                break
+            if idx == 0 or idx in kept:
                 continue
             cand_key = _candidate_diversity_key(
                 cand_models[idx], group_meta[idx] if idx < len(group_meta) else None
@@ -560,7 +575,7 @@ def prune_trt_candidates(
             if cand_key not in seen_keys:
                 kept.append(idx)
                 seen_keys.add(cand_key)
-        # Second pass: fill remaining slots by rank order.
+        # Pass 2: fill remaining slots by rank order.
         for idx in ranked:
             if len(kept) >= max_candidates_per_group:
                 break
@@ -624,6 +639,7 @@ def _extract_structural_precision_indices(
             continue
         best_struct: int | None = None
         best_trt_struct: int | None = None
+        best_generic_struct: int | None = None
         best_base: int | None = None
         for idx, raw_meta in enumerate(meta_attr.strings):
             try:
@@ -633,10 +649,10 @@ def _extract_structural_precision_indices(
             if not isinstance(parsed, dict):
                 continue
             if target_precision is None:
-                if best_trt_struct is None and (
-                    parsed.get("trt_structural") or parsed.get("dialect") == "fp32_struct"
-                ):
+                if best_trt_struct is None and parsed.get("trt_structural"):
                     best_trt_struct = idx
+                elif best_generic_struct is None and parsed.get("dialect") == "fp32_struct":
+                    best_generic_struct = idx
                 continue
             if (
                 best_struct is None
@@ -653,7 +669,9 @@ def _extract_structural_precision_indices(
             elif best_base is None and parsed.get("precision") == target_precision:
                 best_base = idx
         picked = best_struct if best_struct is not None else (
-            best_trt_struct if best_trt_struct is not None else best_base
+            best_trt_struct if best_trt_struct is not None else (
+                best_generic_struct if best_generic_struct is not None else best_base
+            )
         )
         if picked is not None:
             found[group_id] = picked

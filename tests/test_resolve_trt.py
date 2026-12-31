@@ -876,3 +876,64 @@ def test_trt_erf_penalty_structural_diversity_and_seeds() -> None:
         trt_screen_stage1=True,
     )
     assert res_run.stage1_result.rounds_run.get("g0", 0) >= 1
+
+
+def test_trt_structural_variants_survive_pruning_and_beat_generic_fp32_struct() -> None:
+    """Profiler-targeted trt_structural candidates must never be evicted by generic fp32_struct."""
+    from markat.resolve.trt import _extract_structural_precision_indices
+
+    small = _make_model([helper.make_node("Relu", ["x"], ["y"])])
+    larger = _make_model(
+        [
+            helper.make_node("Identity", ["x"], ["a"]),
+            helper.make_node("Identity", ["a"], ["b"]),
+            helper.make_node("Relu", ["b"], ["y"]),
+        ]
+    )
+    meta_list = [
+        {"is_baseline": True},
+        {"dialect": "fp32_struct"},
+        {"trt_structural": "gelu_erf_to_tanh", "dialect": "fp32_struct"},
+        {"trt_structural": "grouped_depthwise_split", "dialect": "fp32_struct"},
+        {"precision": "fp16", "precision_source": "baseline"},
+        {"precision": "int8_static_qdq", "precision_source": "baseline"},
+        {"precision": "fp16", "precision_source": "structural"},
+        {"precision": "int8_static_qdq", "precision_source": "structural"},
+    ]
+    cands = [small, small, larger, larger, small, small, small, small]
+    allowed, _ = prune_trt_candidates(
+        {"g0": cands},
+        max_candidates_per_group=6,
+        candidate_meta_by_group={"g0": meta_list},
+    )
+    assert 0 in allowed["g0"]
+    assert 2 in allowed["g0"]
+    assert 3 in allowed["g0"]
+    assert len(allowed["g0"]) == 6
+
+    node = make_choice_site_node(
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[c.graph for c in cands],
+        candidate_meta=meta_list,
+        inputs=["in0"],
+        outputs=["out0"],
+    )
+    pm = helper.make_model(
+        helper.make_graph(
+            [node],
+            "trt_struct_prio",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert _extract_structural_precision_indices(pm, None) == {"g0": 2}
+    seeds = extract_trt_boundary_seeds(
+        pm,
+        {"g0": cands},
+        allowed_candidates_by_group=allowed,
+    )
+    assert seeds[0] == {"g0": 2}
+

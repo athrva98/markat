@@ -5569,6 +5569,7 @@ def export_ponnx(
                 site_id=site.site_id,
                 start_cand_idx=len(candidates_graphs),
             )
+            trt_struct_insert_idx = 0
             for v_graph, v_tag in trt_variants:
                 if len(candidates_graphs) >= effective_max_k:
                     break
@@ -5578,11 +5579,13 @@ def export_ponnx(
                 seen_trt_sigs.add(v_sig)
                 v_cv = list(candidate_meta[0]["cost_vec"])
                 candidates_graphs.append(v_graph)
-                # Prepend combined TRT structural variant so precision candidates compose on it.
+                # Keep trt_variants order at the front of struct_graphs so the
+                # combined variant (trt_variants[0]) remains the precision base.
                 struct_graphs.insert(
-                    0,
+                    trt_struct_insert_idx,
                     (v_graph, v_cv, set(base_w_names) | set(site_recipes.keys()) | set(extra_outer_weights.keys())),
                 )
+                trt_struct_insert_idx += 1
                 v_meta: dict[str, Any] = {
                     "is_baseline": False,
                     "cost_vec": v_cv,
