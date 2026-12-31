@@ -104,6 +104,97 @@ def build_trt_provider_options(
     return options
 
 
+def _graph_qdq_ops(graph: Any) -> tuple[bool, bool]:
+    has_q = False
+    has_dq = False
+    for node in graph.node:
+        if node.op_type == "QuantizeLinear":
+            has_q = True
+        elif node.op_type == "DequantizeLinear":
+            has_dq = True
+        if has_q and has_dq:
+            return True, True
+        for attr in node.attribute:
+            if attr.HasField("g"):
+                sq, sdq = _graph_qdq_ops(attr.g)
+                has_q = has_q or sq
+                has_dq = has_dq or sdq
+            for sub_g in attr.graphs:
+                sq, sdq = _graph_qdq_ops(sub_g)
+                has_q = has_q or sq
+                has_dq = has_dq or sdq
+            if has_q and has_dq:
+                return True, True
+    return has_q, has_dq
+
+
+def onnx_has_explicit_qdq(model_or_path: ModelProto | Path | str | bytes) -> bool:
+    """Return ``True`` iff *model_or_path* contains both ``QuantizeLinear`` and ``DequantizeLinear``.
+
+    TensorRT 10 treats networks with explicit Q+DQ pairs as explicit-quantization
+    graphs (no calibrator required). Setting ``trt_int8_enable=True`` on a graph
+    without explicit Q+DQ enters implicit calibration mode and fails engine build.
+    """
+    import onnx
+
+    if isinstance(model_or_path, ModelProto):
+        model = model_or_path
+    elif isinstance(model_or_path, (bytes, bytearray)):
+        model = onnx.load_from_string(bytes(model_or_path))
+    else:
+        path = Path(model_or_path)
+        if not path.is_file():
+            return False
+        model = onnx.load(str(path), load_external_data=False)
+    has_q, has_dq = _graph_qdq_ops(model.graph)
+    if has_q and has_dq:
+        return True
+    for func in getattr(model, "functions", ()):
+        fq, fdq = _graph_qdq_ops(func)
+        has_q = has_q or fq
+        has_dq = has_dq or fdq
+        if has_q and has_dq:
+            return True
+    return False
+
+
+def adjust_trt_providers_for_model(
+    providers: Sequence[Any],
+    model_or_path: ModelProto | Path | str | bytes,
+) -> list[Any]:
+    """Enable ``trt_int8_enable`` per model only when explicit Q+DQ nodes are present.
+
+    Isolates explicit-QDQ engines under ``<trt_engine_cache_path>/qdq`` so FP16
+    and INT8 engines never collide while keeping ``trt_timing_cache_path`` shared.
+    """
+    adjusted: list[Any] = []
+    cached_qdq: bool | None = None
+    for entry in providers:
+        if (
+            isinstance(entry, (tuple, list))
+            and len(entry) == 2
+            and str(entry[0]) == "TensorrtExecutionProvider"
+            and isinstance(entry[1], Mapping)
+            and entry[1].get("trt_int8_enable")
+        ):
+            if cached_qdq is None:
+                cached_qdq = onnx_has_explicit_qdq(model_or_path)
+            opts = dict(entry[1])
+            if cached_qdq:
+                opts["trt_int8_enable"] = True
+                raw_ec = opts.get("trt_engine_cache_path")
+                if raw_ec:
+                    qdq_ec = Path(str(raw_ec)) / "qdq"
+                    qdq_ec.mkdir(parents=True, exist_ok=True)
+                    opts["trt_engine_cache_path"] = str(qdq_ec)
+            else:
+                opts["trt_int8_enable"] = False
+            adjusted.append(("TensorrtExecutionProvider", opts))
+        else:
+            adjusted.append(entry)
+    return adjusted
+
+
 def ponnx_has_int8_qdq_candidates(model: ModelProto) -> bool:
     """Return ``True`` if any ``ChoiceSite`` advertises ``int8_static_qdq`` or Q/DQ ops."""
     for node in model.graph.node:

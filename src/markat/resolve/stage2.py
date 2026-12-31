@@ -449,7 +449,13 @@ def _run_ort_outputs(
                 source = _inline_external_data_for_openvino(
                     source, primary_ep, cleanup_paths=ov_cleanup
                 )
-                sess = ort.InferenceSession(source, sess_options=so, providers=strict_eps)
+                if primary_ep == "TensorrtExecutionProvider":
+                    from markat.resolve.trt import adjust_trt_providers_for_model
+
+                    run_eps = adjust_trt_providers_for_model(strict_eps, model)
+                else:
+                    run_eps = strict_eps
+                sess = ort.InferenceSession(source, sess_options=so, providers=run_eps)
             except Exception as exc:
                 if primary_ep != "CPUExecutionProvider" or is_baseline:
                     raise RuntimeError(

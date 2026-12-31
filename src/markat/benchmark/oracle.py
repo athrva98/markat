@@ -743,6 +743,12 @@ class OrtEpOracle:
                 if self.require_provider and is_non_cpu
                 else self.providers
             )
+            if primary_ep == "TensorrtExecutionProvider":
+                from markat.resolve.trt import adjust_trt_providers_for_model
+
+                session_providers = adjust_trt_providers_for_model(
+                    session_providers, model_path_or_proto
+                )
             session = ort.InferenceSession(
                 session_source,
                 sess_options=sess_opts,

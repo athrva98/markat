@@ -801,14 +801,17 @@ def test_profiler_int8_auto_detect_and_gelu_fp32_conv_classifiers(tmp_path: Path
     fp32_cats = {f.category for f in classify_trt_bottlenecks(layers, (), fp16_enabled=False)}
     assert "FP32_FALLBACK_CONV" not in fp32_cats
 
-    # 2. QDQ auto-detection + int8_enabled round-trip through JSON & _report_from_dict
+    # 2. QDQ auto-detection (requires BOTH Q and DQ) + int8_enabled round-trip through JSON & _report_from_dict
     qdq_path = tmp_path / "qdq.onnx"
     qdq_model = helper.make_model(
         helper.make_graph(
-            [helper.make_node("QuantizeLinear", ["x", "s", "zp"], ["xq"])],
+            [
+                helper.make_node("QuantizeLinear", ["x", "s", "zp"], ["xq"]),
+                helper.make_node("DequantizeLinear", ["xq", "s", "zp"], ["y"]),
+            ],
             "q",
             [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
-            [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
         ),
         opset_imports=[helper.make_opsetid("", 18)],
     )

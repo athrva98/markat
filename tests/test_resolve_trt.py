@@ -740,3 +740,51 @@ def test_trt_int8_default_budget_auto_enable_and_fp16_bisect_fallback(
     assert fb == {"g0": 1, "g1": 1}
     # Returns None when seed has no int8_static_qdq.
     assert _build_fp16_bisect_fallback({"g0": 1, "g1": 1}, {"g0": 0, "g1": 0}, ["g0", "g1"], prec_map, None) is None
+
+
+def test_explicit_qdq_provider_adjustment_for_trt10(tmp_path: Path) -> None:
+    from markat.resolve.trt import adjust_trt_providers_for_model, onnx_has_explicit_qdq
+
+    fp_model = _make_model([helper.make_node("Relu", ["x"], ["y"])])
+    dq_only_model = _make_model(
+        [
+            helper.make_node("DequantizeLinear", ["w", "s", "z"], ["wd"]),
+            helper.make_node("Relu", ["x"], ["y"]),
+        ]
+    )
+    qdq_model = _make_model(
+        [
+            helper.make_node("QuantizeLinear", ["x", "s", "z"], ["xq"]),
+            helper.make_node("DequantizeLinear", ["xq", "s", "z"], ["xd"]),
+            helper.make_node("Relu", ["xd"], ["y"]),
+        ]
+    )
+    assert onnx_has_explicit_qdq(fp_model) is False
+    assert onnx_has_explicit_qdq(dq_only_model) is False
+    assert onnx_has_explicit_qdq(qdq_model) is True
+    assert onnx_has_explicit_qdq(qdq_model.SerializeToString()) is True
+    assert onnx_has_explicit_qdq(tmp_path / "missing.onnx") is False
+
+    base_providers = [
+        (
+            "TensorrtExecutionProvider",
+            {
+                "trt_fp16_enable": True,
+                "trt_int8_enable": True,
+                "trt_engine_cache_path": str(tmp_path / "eng"),
+                "trt_timing_cache_path": str(tmp_path / "tim"),
+            },
+        ),
+        "CPUExecutionProvider",
+    ]
+    adj_fp = adjust_trt_providers_for_model(base_providers, fp_model)
+    assert adj_fp[0][1]["trt_int8_enable"] is False
+    assert adj_fp[0][1]["trt_engine_cache_path"] == str(tmp_path / "eng")
+    assert adj_fp[0][1]["trt_timing_cache_path"] == str(tmp_path / "tim")
+    assert adj_fp[1] == "CPUExecutionProvider"
+
+    adj_qdq = adjust_trt_providers_for_model(base_providers, qdq_model)
+    assert adj_qdq[0][1]["trt_int8_enable"] is True
+    assert Path(adj_qdq[0][1]["trt_engine_cache_path"]) == tmp_path / "eng" / "qdq"
+    assert Path(adj_qdq[0][1]["trt_engine_cache_path"]).is_dir()
+    assert adj_qdq[0][1]["trt_timing_cache_path"] == str(tmp_path / "tim")

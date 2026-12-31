@@ -794,13 +794,9 @@ def collect_cupti_activity(
 
 
 def _onnx_file_has_qdq(path: Path) -> bool:
-    import onnx
+    from markat.resolve.trt import onnx_has_explicit_qdq
 
-    model = onnx.load(str(path), load_external_data=False)
-    for node in model.graph.node:
-        if node.op_type in ("QuantizeLinear", "DequantizeLinear"):
-            return True
-    return False
+    return onnx_has_explicit_qdq(path)
 
 
 def profile_onnx_trt(
