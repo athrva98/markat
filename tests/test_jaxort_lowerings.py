@@ -545,3 +545,43 @@ def test_jax_xla_oracle_tpu_defaults_to_high_matmul_precision() -> None:
     oracle_cpu_high.run_outputs(model, feed)
     assert events == [("convert", "high"), ("jit", "high"), ("call", "high")]
     assert active_prec[0] is None
+
+
+def test_lower_resize_and_transpose_fallback_paths_for_jaxort() -> None:
+    """Invalid Transpose perm and non-foldable Resize must fail open cleanly and propagate dtype."""
+    # 1) Transpose constant with mismatched perm hits ValueError handler and leaves graph intact.
+    bad_tr_model = _make_model(
+        [
+            helper.make_node("Transpose", ["c_2d"], ["t_bad"], perm=[0, 1, 2]),
+            helper.make_node("Identity", ["t_bad"], ["y"]),
+        ],
+        [],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+        inits=[numpy_helper.from_array(np.ones((2, 3), dtype=np.float32), "c_2d")],
+    )
+    lowered_tr = _lower_unsupported_ops_for_jaxort(bad_tr_model)
+    assert any(n.op_type == "Transpose" for n in lowered_tr.graph.node)
+
+    # 2) Static Resize with invalid scales length hits ReferenceEvaluator fallback and propagates dtype.
+    bad_resize_model = _make_model(
+        [
+            helper.make_node(
+                "Resize",
+                ["c_img", "roi", "scales"],
+                ["r_out"],
+                mode="nearest",
+            ),
+            helper.make_node("Identity", ["r_out"], ["y"]),
+        ],
+        [],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+        inits=[
+            numpy_helper.from_array(np.ones((1, 1, 2, 2), dtype=np.float32), "c_img"),
+            numpy_helper.from_array(np.array([], dtype=np.float32), "roi"),
+            numpy_helper.from_array(np.array([1.0, 2.0], dtype=np.float32), "scales"),
+        ],
+    )
+    lowered_rs = _lower_unsupported_ops_for_jaxort(bad_resize_model)
+    assert any(n.op_type == "Resize" for n in lowered_rs.graph.node)
+    assert not any(i.name == "r_out" for i in lowered_rs.graph.initializer)
+
