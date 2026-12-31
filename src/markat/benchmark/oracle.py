@@ -1878,7 +1878,7 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                     )
                     eval_out = ReferenceEvaluator(tmp_model).run(None, {})[0]
                     folded_arr = np.asarray(eval_out)
-                except (ValueError, TypeError, RuntimeError, IndexError, KeyError, NotImplementedError):
+                except (ValueError, TypeError, RuntimeError, IndexError, KeyError):
                     folded_arr = None
             if folded_arr is not None:
                 folded_proto = onnx.numpy_helper.from_array(folded_arr, name=out_name)
