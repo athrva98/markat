@@ -800,6 +800,13 @@ def screen_choice_groups(
             else:
                 active = list(range(num_cands))
                 evaluated_pool = list(active)
+            if len(active) <= 1:
+                rankings[group_id] = list(active)
+                winner_choices[group_id] = active[0] if active else 0
+                candidate_stats[group_id] = {}
+                early_stopped[group_id] = {}
+                rounds_run[group_id] = 0
+                continue
             if warm_start_priors is not None:
                 prior_order = getattr(warm_start_priors, "rankings", {}).get(group_id)
                 if prior_order:

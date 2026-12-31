@@ -174,7 +174,7 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
 ];
 
 /// Ported external pass rules for unified e-graph mode (MKT-1826, MKT-1850, MKT-1703).
-pub const UNIFIED_PORTED_RULE_NAMES: [&str; 50] = [
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 51] = [
     "detach_elision",
     "decomposed_silu_to_silu_left",
     "decomposed_silu_to_silu_right",
@@ -225,6 +225,7 @@ pub const UNIFIED_PORTED_RULE_NAMES: [&str; 50] = [
     "layernorm_affine_absorption_linear",
     "layernorm_affine_absorption_linear_no_bias",
     "rmsnorm_affine_absorption_linear",
+    "gelu_exact_to_gelu_tanh",
 ];
 
 /// Layout e-nodes the slot map composes.
@@ -742,6 +743,7 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
                 ),
             ],
         ),
+        "gelu_exact_to_gelu_tanh" => Pattern::op("gelu", vec![x]),
         "layernorm_affine_absorption" => Pattern::op(
             "matmul",
             vec![
@@ -3883,6 +3885,13 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
                 return Some(add_node(eg, "gelu", vec![x], meta));
             }
             return None;
+        }
+        "gelu_exact_to_gelu_tanh" => {
+            if !is_float_dtype_tag(dtype_tag_of(&meta(eg, cid).dtype)) {
+                return None;
+            }
+            let meta = eg.class(cid)?.meta.clone();
+            return Some(add_node(eg, "gelu_tanh", vec![x], meta));
         }
         "layernorm_affine_absorption" => {
             return apply_layernorm_affine_absorption(eg, cid, x, subst, true);
@@ -12569,6 +12578,26 @@ mod tests {
         assert!(has_op(&mut eg, sqrt_sq, "abs"));
         assert_eq!(eg.find(add_sub), eg.find(xt_c));
         assert_eq!(eg.find(sub_add), eg.find(xt_c));
+    }
+
+    #[test]
+    fn test_gelu_exact_to_gelu_tanh_bridge_rule() {
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(tensor_meta(&[1, 8], "torch.float16", false)),
+        );
+        let g = eg.add(
+            ENode::new("gelu", vec![x], vec![]),
+            Some(tensor_meta(&[1, 8], "torch.float16", false)),
+        );
+        let fired = saturate(&mut eg, &["gelu_exact_to_gelu_tanh".to_string()], 2, 100);
+        assert!(fired.contains(&"gelu_exact_to_gelu_tanh".to_string()));
+        assert_eq!(rule_tier("gelu_exact_to_gelu_tanh"), RuleTier::Tier2);
+        let root = eg.find(g);
+        let cls = eg.class(root).unwrap();
+        assert!(cls.nodes.iter().any(|n| n.op == "gelu"));
+        assert!(cls.nodes.iter().any(|n| n.op == "gelu_tanh"));
     }
 
     #[test]

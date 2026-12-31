@@ -1952,6 +1952,8 @@ def _materialize_candidate_fx(
             res = sub_graph.call_function(F.relu, (_emit(refs[0]),))
         elif op == "gelu":
             res = sub_graph.call_function(F.gelu, (_emit(refs[0]),))
+        elif op == "gelu_tanh":
+            res = sub_graph.call_function(F.gelu, (_emit(refs[0]),), {"approximate": "tanh"})
         elif op == "silu":
             res = sub_graph.call_function(F.silu, (_emit(refs[0]),))
         elif op == "hardswish":
@@ -5554,6 +5556,44 @@ def export_ponnx(
                     list(site_recipes.items()),
                 )
 
+        if effective_max_k > 1 and portable:
+            from markat.ponnx.trt_structural import build_trt_structural_variants
+
+            seen_trt_sigs = {
+                _canonical_graph_signature(g, recipe_table) for g in candidates_graphs
+            }
+            trt_variants = build_trt_structural_variants(
+                base_graph,
+                base_weights=base_weights,
+                extra_outer_weights=extra_outer_weights,
+                site_id=site.site_id,
+                start_cand_idx=len(candidates_graphs),
+            )
+            for v_graph, v_tag in trt_variants:
+                if len(candidates_graphs) >= effective_max_k:
+                    break
+                v_sig = _canonical_graph_signature(v_graph, recipe_table)
+                if v_sig in seen_trt_sigs:
+                    continue
+                seen_trt_sigs.add(v_sig)
+                v_cv = list(candidate_meta[0]["cost_vec"])
+                candidates_graphs.append(v_graph)
+                # Prepend combined TRT structural variant so precision candidates compose on it.
+                struct_graphs.insert(
+                    0,
+                    (v_graph, v_cv, set(base_w_names) | set(site_recipes.keys()) | set(extra_outer_weights.keys())),
+                )
+                v_meta: dict[str, Any] = {
+                    "is_baseline": False,
+                    "cost_vec": v_cv,
+                    "exact": v_tag != "gelu_erf_to_tanh",
+                    "expansions": 0,
+                    "trt_structural": v_tag,
+                }
+                if portable:
+                    v_meta["dialect"] = "fp32_struct"
+                candidate_meta.append(v_meta)
+
         if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
             # Always emit precision candidates on base_graph first so structural
             # alternatives can never starve FP16/BF16/INT8; if slots remain and
@@ -5580,7 +5620,7 @@ def export_ponnx(
                         src_graph,
                         act_input_names,
                         captured_site_inputs,
-                        base_weights,
+                        {**base_weights, **extra_outer_weights},
                         profile.opset_version,
                         recipe_table=recipe_table,
                         capture_internal_samples=internal_samples,
@@ -5596,7 +5636,7 @@ def export_ponnx(
                     prec_graph = _build_whole_site_precision_candidate(
                         src_graph,
                         precision=prec,
-                        base_weights=base_weights,
+                        base_weights={**base_weights, **extra_outer_weights} if src_label == "structural" else base_weights,
                         recipe_table=recipe_table,
                         site_recipes=site_recipes,
                         site_id=site.site_id,

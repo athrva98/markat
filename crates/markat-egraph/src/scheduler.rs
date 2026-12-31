@@ -228,7 +228,8 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "geglu_horizontal_fuse"
         | "layernorm_affine_absorption_linear"
         | "layernorm_affine_absorption_linear_no_bias"
-        | "rmsnorm_affine_absorption_linear" => RuleClass::Bridge,
+        | "rmsnorm_affine_absorption_linear"
+        | "gelu_exact_to_gelu_tanh" => RuleClass::Bridge,
         _ => match name.strip_prefix("layout_canonical_") {
             Some(op) if LAYOUT_CANONICAL_OPS.contains(&op) => RuleClass::Shrinking,
             _ => RuleClass::Bridge,

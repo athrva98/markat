@@ -1205,7 +1205,7 @@ fn price_one_inner(
                 Some((ctx.const_op_cost + penalty).max(0.0)),
             ));
         }
-        "relu" | "gelu" | "silu" | "sigmoid" => {
+        "relu" | "gelu" | "gelu_tanh" | "silu" | "sigmoid" => {
             let out_n = numel(shape_at(0)?)?;
             flops = out_n as f64;
             mem_bytes = 2.0 * out_n as f64 * dt;
