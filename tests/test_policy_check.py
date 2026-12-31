@@ -660,7 +660,9 @@ def test_check_release_registry_gate(monkeypatch, tmp_path: Path) -> None:
         "    notes: fixture\n",
         encoding="utf-8",
     )
-    manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    manifest_hash = hashlib.sha256(
+        manifest_path.read_bytes().replace(b"\r\n", b"\n")
+    ).hexdigest()
     proof_path = tmp_path / "benchmarks" / "release_registry_proof.json"
     docs_path = tmp_path / "docs" / "model_registry.md"
     docs_path.parent.mkdir(parents=True)
