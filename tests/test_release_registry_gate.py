@@ -136,7 +136,7 @@ def test_real_manifest_loads_and_matches_stdlib_parser() -> None:
 
 def test_manifest_sha256_matches_raw_bytes(tmp_path: Path) -> None:
     manifest_path = _write_manifest(tmp_path / "manifest.yaml", _sample_manifest_dict())
-    expected = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    expected = hashlib.sha256(manifest_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     assert gate.manifest_sha256(manifest_path) == expected
 
     with pytest.raises(gate.ReleaseProofValidationError, match="not found"):
@@ -1395,3 +1395,13 @@ def test_trt_fp16_enable_validation_and_markdown_rendering(tmp_path: Path) -> No
     bad_path.write_text(json.dumps(bad_proof), encoding="utf-8")
     with pytest.raises(gate.ReleaseProofValidationError, match="trt_fp16_enable must be a bool"):
         gate.verify_release_registry_proof(bad_path, manifest_path=manifest_path, strict=True)
+
+
+def test_manifest_sha256_normalizes_crlf_to_lf(tmp_path: Path) -> None:
+    lf_bytes = b"schema: markat-registry-manifest/v1\nmodels: []\n"
+    crlf_bytes = b"schema: markat-registry-manifest/v1\r\nmodels: []\r\n"
+    lf_path = tmp_path / "manifest_lf.yaml"
+    crlf_path = tmp_path / "manifest_crlf.yaml"
+    lf_path.write_bytes(lf_bytes)
+    crlf_path.write_bytes(crlf_bytes)
+    assert gate.manifest_sha256(lf_path) == gate.manifest_sha256(crlf_path)

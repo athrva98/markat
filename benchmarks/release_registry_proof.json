@@ -2,8 +2,8 @@
   "schema": "markat-release-registry-proof/v1",
   "markat_version": "1.2.0",
   "git_sha": "cf47ea7405c494f10f69e99e4a5326fd4f9cff47",
-  "manifest_sha256": "992f3092482983c9dea40259042f24351644af977787eb62359b11266f025cd2",
-  "timestamp_utc": "2026-12-31T04:24:40Z",
+  "manifest_sha256": "4a80068059101d6419ab74b5123226b40908b3d2f8b3c7a06f0cff67b74d156b",
+  "timestamp_utc": "2026-12-31T07:56:16Z",
   "results": [
     {
       "model": "act_aloha_insertion",

@@ -592,8 +592,8 @@ Rendered deterministically by `scripts/release_registry_gate.py --mode render-do
 ### Release-Verified Model Registry (`v1.2.0`, `cf47ea7405c4`)
 
 - **Schema:** `markat-release-registry-proof/v1`
-- **Manifest SHA-256:** `992f3092482983c9dea40259042f24351644af977787eb62359b11266f025cd2`
-- **Timestamp (UTC):** `2026-12-31T04:24:40Z`
+- **Manifest SHA-256:** `4a80068059101d6419ab74b5123226b40908b3d2f8b3c7a06f0cff67b74d156b`
+- **Timestamp (UTC):** `2026-12-31T07:56:16Z`
 - **Verified Rows:** 299
 
 | Model Key | Domain | Source | Backend | Active EPs | Base `p50` (ms) | Resolved `p50` (ms) | Speedup | SQNR (dB) | Cosine | Finite | Status |

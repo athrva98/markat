@@ -256,10 +256,10 @@ def _is_real_number(value: Any) -> bool:
 
 
 def manifest_sha256(path: Path) -> str:
-    """Return the lowercase SHA-256 hex digest of the manifest file bytes."""
+    """Return the lowercase SHA-256 hex digest of the canonical LF manifest bytes."""
     if not path.is_file():
         raise ReleaseProofValidationError(f"Manifest file not found: {path}")
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def load_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:

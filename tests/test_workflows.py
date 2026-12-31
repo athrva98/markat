@@ -86,3 +86,20 @@ def test_unindented_heredoc_workflow_fails_yaml_parse() -> None:
     )
     with pytest.raises(yaml.YAMLError):
         _load_workflow_yaml(broken_workflow)
+
+
+def test_ci_policy_job_passes_github_token_and_repository() -> None:
+    workflow_path = WORKFLOWS_DIR / "ci.yml"
+    data = _load_workflow_yaml(workflow_path.read_text(encoding="utf-8"))
+    policy_job = data["jobs"]["policy"]
+    target_steps = [
+        step
+        for step in policy_job["steps"]
+        if isinstance(step, dict)
+        and step.get("name") == "Check repository policy (trusted base-ref script on PRs)"
+    ]
+    assert len(target_steps) == 1
+    env = target_steps[0].get("env")
+    assert isinstance(env, dict)
+    assert env.get("GITHUB_TOKEN") == "${{ secrets.GITHUB_TOKEN }}"
+    assert env.get("GITHUB_REPOSITORY") == "${{ github.repository }}"
