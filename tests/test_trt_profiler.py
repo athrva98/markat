@@ -1,0 +1,627 @@
+# Copyright 2026 Athrva Pandhare
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for TensorRT 10 IEngineInspector/IProfiler + CUPTI profiler attribution."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import types
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from markat.benchmark.trt_profiler import (
+    TRT_PROFILE_SCHEMA,
+    TrtLayerProfile,
+    TrtModelProfileReport,
+    classify_trt_bottlenecks,
+    collect_cupti_activity,
+    diff_trt_profiles,
+    merge_layer_profiles,
+    parse_engine_inspector_json,
+    parse_kineto_events,
+    parse_nsys_sqlite,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+_SPEC = importlib.util.spec_from_file_location(
+    "markat_profile_trt_corpus_test",
+    ROOT / "scripts" / "profile_trt_corpus.py",
+)
+assert _SPEC is not None and _SPEC.loader is not None
+corpus = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = corpus
+_SPEC.loader.exec_module(corpus)
+
+
+def test_parse_engine_inspector_json_and_merge_profiles() -> None:
+    raw = {
+        "Layers": [
+            {
+                "Name": "Reformat_in_0",
+                "LayerType": "Reformat",
+                "ParameterType": "FP16",
+                "TacticName": "Reformat_linear_to_chw32",
+                "Inputs": [{"Format/Datatype": "Row major FP32"}],
+                "Outputs": [{"Format/Datatype": "CHW32 FP16"}],
+                "Metadata": "Transpose_0",
+            },
+            {
+                "Name": "{ForeignNode[MatMul_1 + Softmax_1 + MatMul_2]}",
+                "LayerType": "Myelin",
+                "ParameterType": "FP16",
+                "TacticName": "myelin_graph_0",
+                "Inputs": [{"Format/Datatype": "Row major FP16"}],
+                "Outputs": [{"Format/Datatype": "Row major FP16"}],
+                "Metadata": ["MatMul_1", "Softmax_1", "MatMul_2"],
+            },
+            {"Name": "", "LayerType": "NoOp"},
+        ]
+    }
+    layers = parse_engine_inspector_json(json.dumps(raw))
+    assert len(layers) == 2
+    assert layers[0].is_reformat is True
+    assert layers[0].is_myelin_foreign_node is False
+    assert layers[1].is_myelin_foreign_node is True
+    assert layers[1].metadata_ops == ("MatMul_1", "Softmax_1", "MatMul_2")
+
+    merged, total_ms = merge_layer_profiles(
+        layers,
+        {
+            "Reformat_in_0": 1.0,
+            "{ForeignNode[MatMul_1 + Softmax_1 + MatMul_2]}": 4.0,
+            "extra_profiler_layer": 5.0,
+        },
+    )
+    assert total_ms == pytest.approx(10.0)
+    assert [layer.name for layer in merged] == [
+        "extra_profiler_layer",
+        "{ForeignNode[MatMul_1 + Softmax_1 + MatMul_2]}",
+        "Reformat_in_0",
+    ]
+    assert merged[0].pct_total == pytest.approx(50.0)
+    assert merged[2].pct_total == pytest.approx(10.0)
+
+    with pytest.raises(ValueError, match="empty"):
+        parse_engine_inspector_json("   ")
+    with pytest.raises(TypeError, match="Expected JSON str"):
+        parse_engine_inspector_json(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="root must be an object"):
+        parse_engine_inspector_json("[]")
+    with pytest.raises(ValueError, match="missing 'Layers' list"):
+        parse_engine_inspector_json("{}")
+
+
+def test_parse_nsys_sqlite_and_kineto_events(tmp_path: Path) -> None:
+    db_path = tmp_path / "trace.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT)")
+    conn.execute("CREATE TABLE NVTX_EVENTS (start INTEGER, end INTEGER, text TEXT, textId INTEGER)")
+    conn.execute(
+        "CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL "
+        "(start INTEGER, end INTEGER, shortName INTEGER, demangledName INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY "
+        "(start INTEGER, end INTEGER, copyKind INTEGER, bytes INTEGER)"
+    )
+    conn.executemany(
+        "INSERT INTO StringIds VALUES (?, ?)",
+        [(1, "myelin_kernel_a"), (2, "demangled_myelin_a"), (3, "trt_layer_0")],
+    )
+    conn.execute("INSERT INTO NVTX_EVENTS VALUES (100, 500, NULL, 3)")
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (150, 350, 1, 2)")
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (360, 460, 1, 2)")
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (470, 570, 1, 4096)")
+    conn.commit()
+    conn.close()
+
+    records = parse_nsys_sqlite(db_path)
+    assert len(records) == 2
+    assert records[0].name == "demangled_myelin_a"
+    assert records[0].count == 2
+    assert records[0].total_ns == pytest.approx(300.0)
+    assert records[0].nvtx_range == "trt_layer_0"
+    assert records[0].is_memcpy is False
+    assert records[1].is_memcpy is True
+    assert records[1].memcpy_bytes == 4096
+    assert records[1].pct_gpu == pytest.approx(25.0)
+
+    with pytest.raises(FileNotFoundError):
+        parse_nsys_sqlite(tmp_path / "missing.sqlite")
+
+    k_records = parse_kineto_events(
+        [
+            {"key": "void gemm_kernel()", "device_time_total": 200.0, "count": 4},
+            types.SimpleNamespace(
+                key="Memcpy DtoD", device_time_total=50.0, count=2, bytes=1024
+            ),
+            {"key": "zero_time_op", "device_time_total": 0.0, "count": 1},
+        ]
+    )
+    assert len(k_records) == 2
+    assert k_records[0].total_ns == pytest.approx(200_000.0)
+    assert k_records[0].avg_ns == pytest.approx(50_000.0)
+    assert k_records[1].is_memcpy is True
+    assert k_records[1].memcpy_bytes == 1024
+
+
+def test_classify_trt_bottlenecks_and_diff_profiles() -> None:
+    layers = [
+        TrtLayerProfile(
+            name="Reformat_0",
+            layer_type="Reformat",
+            precision="FP16",
+            input_formats=("FP32",),
+            output_formats=("FP16",),
+            time_ms=1.0,
+            is_reformat=True,
+        ),
+        TrtLayerProfile(
+            name="Attention_block_0",
+            layer_type="Myelin",
+            precision="FP16",
+            tactic_name="myelin_unfused",
+            metadata_ops=("MatMul", "Softmax", "MatMul"),
+            time_ms=2.0,
+            is_myelin_foreign_node=True,
+        ),
+        TrtLayerProfile(
+            name="MatMul_q",
+            layer_type="CaskGemm",
+            precision="FP16",
+            tactic_name="cask_gemm_fp16",
+            time_ms=1.5,
+        ),
+        TrtLayerProfile(
+            name="MatMul_k",
+            layer_type="CaskGemm",
+            precision="FP16",
+            tactic_name="cask_gemm_fp16",
+            time_ms=1.5,
+        ),
+        TrtLayerProfile(
+            name="RMSNorm_0",
+            layer_type="PointWise",
+            precision="FP32",
+            metadata_ops=("ReduceMean",),
+            time_ms=1.0,
+        ),
+        TrtLayerProfile(
+            name="Transpose_rope_0",
+            layer_type="Shuffle",
+            precision="FP16",
+            metadata_ops=("Transpose",),
+            time_ms=1.0,
+        ),
+        TrtLayerProfile(
+            name="Conv_heavy_0",
+            layer_type="CaskConvolution",
+            precision="FP16",
+            tactic_name="sm75_xmma_fp16",
+            time_ms=2.0,
+        ),
+    ]
+    kernels = parse_kineto_events(
+        [
+            {"key": "small_op", "device_time_total": 100.0, "count": 150},
+            {"key": "Memcpy HtoD", "device_time_total": 500.0, "count": 2, "bytes": 2048},
+        ]
+    )
+    findings = classify_trt_bottlenecks(layers, kernels, fp16_enabled=True)
+    cats = {f.category for f in findings}
+    assert cats == {
+        "REFORMAT_THRASH",
+        "CAST_FUSION_BARRIER",
+        "UNFUSED_ATTENTION",
+        "UNFUSED_HORIZONTAL_GEMM",
+        "NORM_BARRIER",
+        "UNFUSED_POINTWISE_OR_SHAPE",
+        "INT8_ELIGIBLE_COMPUTE_BOUND",
+    }
+
+    before = TrtModelProfileReport(
+        model_key="demo",
+        total_layer_ms=10.0,
+        reformat_ms=1.0,
+        memcpy_bytes=2048,
+        kernel_launch_count=150,
+        layers=tuple(layers),
+        kernels=tuple(kernels),
+        findings=tuple(findings),
+    )
+    after = TrtModelProfileReport(
+        model_key="demo",
+        total_layer_ms=6.0,
+        reformat_ms=0.2,
+        memcpy_bytes=512,
+        kernel_launch_count=80,
+        findings=(),
+    )
+    delta = diff_trt_profiles(before, after)
+    assert delta["delta_total_layer_ms"] == pytest.approx(-4.0)
+    assert delta["layer_speedup"] == pytest.approx(10.0 / 6.0)
+    assert delta["delta_reformat_ms"] == pytest.approx(-0.8)
+    assert delta["delta_memcpy_bytes"] == -1536
+    assert delta["delta_kernel_launches"] == -70
+
+
+def test_collect_cupti_activity_fallback_and_corpus_cli(tmp_path: Path, capsys: Any) -> None:
+    called = []
+    with patch("torch.cuda.is_available", return_value=False):
+        recs, collector, notes = collect_cupti_activity(lambda: called.append(1))
+    assert called == [1]
+    assert recs == []
+    assert collector == "none"
+    assert notes
+
+    p1 = tmp_path / "m1.json"
+    p2 = tmp_path / "m2.json"
+    r1 = TrtModelProfileReport(
+        model_key="m1",
+        total_layer_ms=8.0,
+        reformat_ms=1.0,
+        reformat_pct=12.5,
+        findings=(
+            classify_trt_bottlenecks(
+                [TrtLayerProfile(name="Reformat_0", layer_type="Reformat", time_ms=1.0, is_reformat=True)]
+            )[0],
+        ),
+    )
+    r2 = TrtModelProfileReport(model_key="m2", total_layer_ms=4.0, reformat_ms=0.0)
+    r1.write_json(p1)
+    r2.write_json(p2)
+
+    out_json = tmp_path / "ledger.json"
+    out_md = tmp_path / "ledger.md"
+    rc = corpus.main(
+        [
+            "--mode",
+            "aggregate",
+            "--in-dir",
+            str(tmp_path),
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+        ]
+    )
+    assert rc == 0
+    ledger = json.loads(out_json.read_text(encoding="utf-8"))
+    assert ledger["models_profiled"] == 2
+    assert ledger["ranked_categories"][0]["category"] == "REFORMAT_THRASH"
+    assert "REFORMAT_THRASH" in out_md.read_text(encoding="utf-8")
+
+    rc_diff = corpus.main(["--mode", "diff", "--before", str(p1), "--after", str(p2)])
+    assert rc_diff == 0
+    diff_out = json.loads(capsys.readouterr().out.split("\n\n")[-1])
+    assert diff_out["delta_total_layer_ms"] == pytest.approx(-4.0)
+
+    # Error paths for missing inputs
+    assert corpus.main(["--mode", "diff"]) == 2
+    assert corpus.main(["--mode", "aggregate", "--in-dir", str(tmp_path / "nope")]) == 2
+    assert corpus.main(["--mode", "local", "--onnx-dir", str(tmp_path / "nope")]) == 2
+
+
+def test_profile_onnx_trt_with_mocked_tensorrt_and_cuda(tmp_path: Path) -> None:
+    from markat.benchmark.trt_profiler import profile_onnx_trt
+
+    onnx_path = tmp_path / "tiny.onnx"
+    onnx_path.write_bytes(b"fake-onnx")
+    with pytest.raises(FileNotFoundError):
+        profile_onnx_trt(tmp_path / "missing.onnx", {})
+
+    class _FakeLogger:
+        WARNING = 2
+
+        def __init__(self, _lvl: int) -> None:
+            pass
+
+    class _FakeNetFlag:
+        EXPLICIT_BATCH = 0
+
+    class _FakeBuilderFlag:
+        FP16 = 0
+        OBEY_PRECISION_CONSTRAINTS = 1
+
+    class _FakeVerbosity:
+        DETAILED = 2
+
+    class _FakeFmt:
+        JSON = 1
+
+    class _FakeIOMode:
+        INPUT = 0
+        OUTPUT = 1
+
+    class _FakeIProfiler:
+        def __init__(self) -> None:
+            pass
+
+    class _FakeTensor:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeNetwork:
+        num_inputs = 1
+
+        def get_input(self, _idx: int) -> _FakeTensor:
+            return _FakeTensor("x")
+
+    class _FakeParser:
+        num_errors = 0
+
+        def __init__(self, _net: Any, _log: Any) -> None:
+            pass
+
+        def parse(self, _raw: bytes) -> bool:
+            return True
+
+        def get_error(self, _i: int) -> str:
+            return ""
+
+    class _FakeProfile:
+        def set_shape(self, *_args: Any) -> None:
+            pass
+
+    class _FakeConfig:
+        def __init__(self) -> None:
+            self.profiling_verbosity = None
+            self.flags: list[int] = []
+
+        def set_flag(self, flag: int) -> None:
+            self.flags.append(flag)
+
+        def add_optimization_profile(self, _prof: Any) -> None:
+            pass
+
+    class _FakeBuilder:
+        platform_has_fast_fp16 = True
+
+        def __init__(self, _log: Any) -> None:
+            pass
+
+        def create_network(self, _flags: int) -> _FakeNetwork:
+            return _FakeNetwork()
+
+        def create_builder_config(self) -> _FakeConfig:
+            return _FakeConfig()
+
+        def create_optimization_profile(self) -> _FakeProfile:
+            return _FakeProfile()
+
+        def build_serialized_network(self, _net: Any, _cfg: Any) -> bytes:
+            return b"engine"
+
+    class _FakeInspector:
+        def get_engine_information(self, _fmt: int) -> str:
+            return json.dumps(
+                {
+                    "Layers": [
+                        {
+                            "Name": "Reformat_0",
+                            "LayerType": "Reformat",
+                            "ParameterType": "FP16",
+                            "TacticName": "Reformat_tactic",
+                            "Inputs": [{"Format/Datatype": "FP32"}],
+                            "Outputs": [{"Format/Datatype": "FP16"}],
+                            "Metadata": "Transpose_0",
+                        },
+                        {
+                            "Name": "Conv_0",
+                            "LayerType": "CaskConvolution",
+                            "ParameterType": "FP16",
+                            "TacticName": "cask_conv_fp16",
+                            "Inputs": [{"Format/Datatype": "FP16"}],
+                            "Outputs": [{"Format/Datatype": "FP16"}],
+                        },
+                    ]
+                }
+            )
+
+    class _FakeContext:
+        def __init__(self) -> None:
+            self.profiler: Any = None
+            self.addrs: dict[str, int] = {}
+
+        def set_input_shape(self, _name: str, _shape: tuple[int, ...]) -> None:
+            pass
+
+        def get_tensor_shape(self, _name: str) -> tuple[int, ...]:
+            return (1, 4)
+
+        def set_tensor_address(self, name: str, ptr: int) -> None:
+            self.addrs[name] = ptr
+
+        def execute_async_v3(self, stream_handle: int = 0) -> None:
+            _ = stream_handle
+            if self.profiler is not None:
+                self.profiler.report_layer_time("Reformat_0", 0.5)
+                self.profiler.report_layer_time("Conv_0", 4.5)
+
+    class _FakeEngine:
+        num_io_tensors = 2
+
+        def create_engine_inspector(self) -> _FakeInspector:
+            return _FakeInspector()
+
+        def create_execution_context(self) -> _FakeContext:
+            return _FakeContext()
+
+        def get_tensor_name(self, idx: int) -> str:
+            return "x" if idx == 0 else "y"
+
+        def get_tensor_mode(self, name: str) -> int:
+            return _FakeIOMode.INPUT if name == "x" else _FakeIOMode.OUTPUT
+
+        def get_tensor_dtype(self, _name: str) -> Any:
+            return np.float32
+
+    class _FakeRuntime:
+        def __init__(self, _log: Any) -> None:
+            pass
+
+        def deserialize_cuda_engine(self, _raw: bytes) -> _FakeEngine:
+            return _FakeEngine()
+
+    fake_trt = types.SimpleNamespace(
+        __version__="10.16.0",
+        Logger=_FakeLogger,
+        NetworkDefinitionCreationFlag=_FakeNetFlag,
+        BuilderFlag=_FakeBuilderFlag,
+        ProfilingVerbosity=_FakeVerbosity,
+        LayerInformationFormat=_FakeFmt,
+        TensorIOMode=_FakeIOMode,
+        IProfiler=_FakeIProfiler,
+        Builder=_FakeBuilder,
+        OnnxParser=_FakeParser,
+        Runtime=_FakeRuntime,
+        nptype=lambda dt: dt,
+    )
+
+    class _FakeStream:
+        cuda_stream = 1
+
+        def synchronize(self) -> None:
+            pass
+
+    class _FakeTorchBuf:
+        dtype = "float32"
+
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+
+        def to(self, _dev: str) -> "_FakeTorchBuf":
+            return self
+
+        def data_ptr(self) -> int:
+            return 42
+
+    class _FakeProfCtx:
+        def __enter__(self) -> "_FakeProfCtx":
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            pass
+
+        def key_averages(self) -> list[dict[str, Any]]:
+            return [{"key": "cask_conv_fp16", "device_time_total": 4500.0, "count": 1}]
+
+    with (
+        patch.dict(sys.modules, {"tensorrt": fake_trt}),
+        patch("torch.from_numpy", side_effect=lambda a: _FakeTorchBuf(tuple(a.shape))),
+        patch("torch.zeros", side_effect=lambda s, **_kw: _FakeTorchBuf(tuple(s))),
+        patch("torch.cuda.Stream", return_value=_FakeStream()),
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.synchronize"),
+        patch("torch.cuda.get_device_name", return_value="Mock T4"),
+        patch("torch.cuda.get_device_capability", return_value=(7, 5)),
+        patch("torch.profiler.profile", return_value=_FakeProfCtx()),
+    ):
+        report = profile_onnx_trt(
+            onnx_path,
+            {"x": np.zeros((1, 4), dtype=np.float32)},
+            model_key="tiny_mock",
+            fp16_enable=True,
+            layer_norm_fp32_fallback=True,
+            warmup_iters=2,
+            profile_iters=3,
+        )
+
+    assert report.schema == TRT_PROFILE_SCHEMA
+    assert report.gpu_name == "Mock T4"
+    assert report.compute_capability == "7.5"
+    assert report.tensorrt_version == "10.16.0"
+    assert report.cupti_collector == "kineto_cuda"
+    assert report.total_layer_ms == pytest.approx(5.0)
+    assert report.reformat_ms == pytest.approx(0.5)
+    assert report.reformat_pct == pytest.approx(10.0)
+    assert report.kernel_launch_count == 1
+    cats = {f.category for f in report.findings}
+    assert {"REFORMAT_THRASH", "CAST_FUSION_BARRIER", "INT8_ELIGIBLE_COMPUTE_BOUND"}.issubset(cats)
+
+    # Verify explicit nsys_sqlite_path collector branch in collect_cupti_activity.
+    db_path = tmp_path / "nsys.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT)")
+    conn.execute(
+        "CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL "
+        "(start INTEGER, end INTEGER, shortName INTEGER, demangledName INTEGER)"
+    )
+    conn.execute("INSERT INTO StringIds VALUES (1, 'k0')")
+    conn.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 1000, 1, NULL)")
+    conn.commit()
+    conn.close()
+    recs, col, _notes = collect_cupti_activity(lambda: None, nsys_sqlite_path=db_path)
+    assert col == "nsys_sqlite"
+    assert recs[0].name == "k0"
+
+    # Verify serialization helpers + edge-case branches in collect_cupti_activity / parsers.
+    assert report.to_dict()["schema"] == TRT_PROFILE_SCHEMA
+    assert report.layers[0].to_dict()["name"] == "Conv_0"
+    assert report.layers[1].to_dict()["name"] == "Reformat_0"
+    assert report.kernels[0].to_dict()["name"] == "cask_conv_fp16"
+    assert report.findings[0].to_dict()["category"] in {
+        "REFORMAT_THRASH",
+        "CAST_FUSION_BARRIER",
+        "INT8_ELIGIBLE_COMPUTE_BOUND",
+    }
+    assert parse_engine_inspector_json({"Layers": ["not-a-dict"]}) == []
+    parsed_str_fmt = parse_engine_inspector_json(
+        {
+            "Layers": [
+                {
+                    "Name": "Custom_0",
+                    "LayerType": "PointWise",
+                    "Inputs": ["FP16"],
+                    "Outputs": "not-a-list",
+                }
+            ]
+        }
+    )
+    assert parsed_str_fmt[0].input_formats == ("FP16",)
+    assert parsed_str_fmt[0].output_formats == ()
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.profiler.profile", side_effect=RuntimeError("cupti busy")),
+    ):
+        recs_err, col_err, notes_err = collect_cupti_activity(lambda: None)
+    assert recs_err == []
+    assert col_err == "none"
+    assert any("cupti busy" in n for n in notes_err)
+
+    # Parse/build failure paths in profile_onnx_trt
+    class _FailParser(_FakeParser):
+        num_errors = 1
+
+        def parse(self, _raw: bytes) -> bool:
+            return False
+
+        def get_error(self, _i: int) -> str:
+            return "bad node"
+
+    fail_parse_trt = types.SimpleNamespace(**{**fake_trt.__dict__, "OnnxParser": _FailParser})
+    with (
+        patch.dict(sys.modules, {"tensorrt": fail_parse_trt}),
+        pytest.raises(RuntimeError, match="parse failed"),
+    ):
+        profile_onnx_trt(onnx_path, {"x": np.zeros((1, 4), dtype=np.float32)})
+
+    class _FailBuilder(_FakeBuilder):
+        def build_serialized_network(self, _net: Any, _cfg: Any) -> None:
+            return None
+
+    fail_build_trt = types.SimpleNamespace(**{**fake_trt.__dict__, "Builder": _FailBuilder})
+    with (
+        patch.dict(sys.modules, {"tensorrt": fail_build_trt}),
+        patch("torch.from_numpy", side_effect=lambda a: _FakeTorchBuf(tuple(a.shape))),
+        pytest.raises(RuntimeError, match="failed to build serialized engine"),
+    ):
+        profile_onnx_trt(onnx_path, {"x": np.zeros((1, 4), dtype=np.float32)})
+

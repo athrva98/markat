@@ -1,0 +1,2 @@
+### Added
+- **TensorRT 10 + CUPTI profiler attribution (`src/markat/benchmark/trt_profiler.py`, `scripts/profile_trt_corpus.py`)** combining `IEngineInspector` JSON (`ProfilingVerbosity.DETAILED`), live `trt.IProfiler` median per-layer timings, CUPTI/`nsys` SQLite/Kineto CUDA kernel capture, a 7-class bottleneck taxonomy mapped to EPIC 21 (`#787`) e-graph rule families, before/after profile diffing, and cross-corpus Pareto aggregation (`docs/design/trt-profiler-guided-egraph.md`).
