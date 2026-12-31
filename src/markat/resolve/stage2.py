@@ -1623,11 +1623,31 @@ def _resolve_whole_graph_disk_backed(
                     _try_bisect_fast_seed(c_init)
 
     exclude_seeds_db: list[Mapping[str, int]] = [c_base, c_init]
+    for norm_seed in _normalize_extra_seeds(
+        group_ids,
+        num_candidates,
+        extra_seeds,
+        exclude_seeds_db,
+    ):
+        exclude_seeds_db.append(norm_seed)
+        seed_eval = _evaluate_path(norm_seed, "s2_xseed")
+        if seed_eval is None:
+            break
+        if seed_eval is _FAILED_TRIAL:
+            continue
+        seed_path, seed_stats = seed_eval
+        if _accept_if_better(norm_seed, seed_path, seed_stats, best_stats, "s2_xseed_p"):
+            best_choices = dict(norm_seed)
+            best_site_overrides = {}
+            best_stats = seed_stats
+        elif _is_strictly_faster(seed_stats, best_stats, alpha):
+            _try_bisect_fast_seed(norm_seed)
+
     c_uniform_top: dict[str, int] = {
         gid: max(allowed_sets[gid]) if allowed_sets is not None else num_candidates[gid] - 1
         for gid in group_ids
     }
-    if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
+    if c_uniform_top not in exclude_seeds_db and len(group_ids) >= 2:
         exclude_seeds_db.append(c_uniform_top)
         top_eval = _evaluate_path(c_uniform_top, "s2_top")
         if top_eval is not None and top_eval is not _FAILED_TRIAL:
@@ -1649,7 +1669,7 @@ def _resolve_whole_graph_disk_backed(
         len(group_ids) >= 2
         and bp_allowed
         and any(v != 0 for v in c_uniform_base_prec.values())
-        and c_uniform_base_prec not in (c_base, c_init, c_uniform_top)
+        and c_uniform_base_prec not in exclude_seeds_db
     ):
         exclude_seeds_db.append(c_uniform_base_prec)
         bp_eval = _evaluate_path(c_uniform_base_prec, "s2_bprec")
@@ -1661,25 +1681,6 @@ def _resolve_whole_graph_disk_backed(
                 best_stats = bp_stats
             elif _is_strictly_faster(bp_stats, best_stats, alpha):
                 _try_bisect_fast_seed(c_uniform_base_prec)
-
-    for norm_seed in _normalize_extra_seeds(
-        group_ids,
-        num_candidates,
-        extra_seeds,
-        exclude_seeds_db,
-    ):
-        seed_eval = _evaluate_path(norm_seed, "s2_xseed")
-        if seed_eval is None:
-            break
-        if seed_eval is _FAILED_TRIAL:
-            continue
-        seed_path, seed_stats = seed_eval
-        if _accept_if_better(norm_seed, seed_path, seed_stats, best_stats, "s2_xseed_p"):
-            best_choices = dict(norm_seed)
-            best_site_overrides = {}
-            best_stats = seed_stats
-        elif _is_strictly_faster(seed_stats, best_stats, alpha):
-            _try_bisect_fast_seed(norm_seed)
 
     if best_stats.profile_trace_opt is not None:
         profile_trace = best_stats.profile_trace_opt
@@ -2343,14 +2344,40 @@ def resolve_whole_graph(
     # Drop extra reference to base_model when best_model already moved on.
     del base_model
 
-    # 1b. Evaluate uniform all-top-candidate seed so multi-group models can
-    # eliminate internal boundary Cast round-trips in a single step.
+    # 1b. Evaluate optional backend-specific boundary seeds first (e.g. TRT
+    # structural+precision seeds) so tight budgets never starve them behind
+    # unranked baseline seeds.
     exclude_seeds_mem: list[Mapping[str, int]] = [c_base, c_init]
+    for norm_seed in _normalize_extra_seeds(
+        group_ids,
+        num_candidates,
+        extra_seeds,
+        exclude_seeds_mem,
+    ):
+        exclude_seeds_mem.append(norm_seed)
+        seed_eval = _evaluate(norm_seed)
+        if seed_eval is None:
+            break
+        if seed_eval is _FAILED_TRIAL:
+            continue
+        seed_model, seed_stats = seed_eval
+        if _is_strictly_faster(seed_stats, best_stats, alpha):
+            seed_model_mat = seed_model if seed_model is not None else _materialize(norm_seed)
+            if _passes_parity(seed_model_mat, norm_seed):
+                best_choices = dict(norm_seed)
+                best_site_overrides = {}
+                best_model = seed_model_mat
+                best_stats = seed_stats
+            else:
+                _try_bisect_fast_seed(norm_seed)
+
+    # 1c. Evaluate uniform all-top-candidate seed so multi-group models can
+    # eliminate internal boundary Cast round-trips in a single step.
     c_uniform_top: dict[str, int] = {
         gid: max(allowed_sets[gid]) if allowed_sets is not None else num_candidates[gid] - 1
         for gid in group_ids
     }
-    if c_uniform_top != c_base and c_uniform_top != c_init and len(group_ids) >= 2:
+    if c_uniform_top not in exclude_seeds_mem and len(group_ids) >= 2:
         exclude_seeds_mem.append(c_uniform_top)
         top_eval = _evaluate(c_uniform_top)
         if top_eval is not None and top_eval is not _FAILED_TRIAL:
@@ -2365,7 +2392,7 @@ def resolve_whole_graph(
                 else:
                     _try_bisect_fast_seed(c_uniform_top)
 
-    # 1c. Evaluate uniform baseline-precision seed (e.g. v1.1 all-base-FP16) so
+    # 1d. Evaluate uniform baseline-precision seed (e.g. v1.1 all-base-FP16) so
     # structural precision alternatives can never starve or regress vs baseline precision.
     c_uniform_base_prec: dict[str, int] = {
         gid: baseline_prec_indices.get(gid, 0) for gid in group_ids
@@ -2377,7 +2404,7 @@ def resolve_whole_graph(
         len(group_ids) >= 2
         and bp_allowed
         and any(v != 0 for v in c_uniform_base_prec.values())
-        and c_uniform_base_prec not in (c_base, c_init, c_uniform_top)
+        and c_uniform_base_prec not in exclude_seeds_mem
     ):
         exclude_seeds_mem.append(c_uniform_base_prec)
         bp_eval = _evaluate(c_uniform_base_prec)
@@ -2394,29 +2421,6 @@ def resolve_whole_graph(
                     best_stats = bp_stats
                 else:
                     _try_bisect_fast_seed(c_uniform_base_prec)
-
-    # 1d. Evaluate optional backend-specific boundary seeds (e.g. TRT Myelin).
-    for norm_seed in _normalize_extra_seeds(
-        group_ids,
-        num_candidates,
-        extra_seeds,
-        exclude_seeds_mem,
-    ):
-        seed_eval = _evaluate(norm_seed)
-        if seed_eval is None:
-            break
-        if seed_eval is _FAILED_TRIAL:
-            continue
-        seed_model, seed_stats = seed_eval
-        if _is_strictly_faster(seed_stats, best_stats, alpha):
-            seed_model_mat = seed_model if seed_model is not None else _materialize(norm_seed)
-            if _passes_parity(seed_model_mat, norm_seed):
-                best_choices = dict(norm_seed)
-                best_site_overrides = {}
-                best_model = seed_model_mat
-                best_stats = seed_stats
-            else:
-                _try_bisect_fast_seed(norm_seed)
 
     if best_stats.profile_trace_opt is not None:
         profile_trace = best_stats.profile_trace_opt

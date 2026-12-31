@@ -706,7 +706,19 @@ def extract_trt_boundary_seeds(
             )
         return out_seed
 
-    # 1. Per-group lowest TRT surrogate cost within allowed candidates.
+    # 1. Pure trt_structural seed FIRST (e.g. dwsplit/reparam/gelu_tanh lowered
+    #    directly by TRT fp16_enable=True with zero extra Cast barriers).
+    s_fp32_indices = _extract_structural_precision_indices(ponnx_model, None)
+    if s_fp32_indices:
+        _add_seed(_filter_seed(s_fp32_indices))
+
+    # 2. Structural + precision seeds (struct+fp16, struct+int8_static_qdq).
+    for target_prec in ("fp16", "int8_static_qdq"):
+        s_indices = _extract_structural_precision_indices(ponnx_model, target_prec)
+        if s_indices:
+            _add_seed(_filter_seed(s_indices))
+
+    # 3. Per-group lowest TRT surrogate cost within allowed candidates.
     min_boundary_seed: dict[str, int] = {}
     for gid in ordered_groups:
         cand_models = candidates_by_group[gid]
@@ -727,16 +739,52 @@ def extract_trt_boundary_seeds(
         min_boundary_seed[gid] = best_idx
     _add_seed(min_boundary_seed)
 
-    # 2. Structural-first seeds (struct+fp16, struct+int8_static_qdq, struct fp32).
-    for target_prec in ("fp16", "int8_static_qdq", None):
-        s_indices = _extract_structural_precision_indices(ponnx_model, target_prec)
-        if s_indices:
-            _add_seed(_filter_seed(s_indices))
-
-    # 3. Uniform baseline FP16 and INT8 static QDQ seeds when metadata declares them.
+    # 4. Uniform baseline FP16 and INT8 static QDQ seeds when metadata declares them.
     for target_prec in ("fp16", "int8_static_qdq"):
         prec_indices = _extract_precision_indices(ponnx_model, target_prec)
         if prec_indices:
             _add_seed(_filter_seed(prec_indices))
 
     return seeds
+
+
+def build_analytical_trt_stage1(
+    group_ids: Sequence[str],
+    allowed_candidates_by_group: Mapping[str, Sequence[int]] | None,
+    trt_scores: Mapping[str, Mapping[int, float]] | None,
+    candidates_by_group: Mapping[str, Sequence[ModelProto]] | None = None,
+) -> Any:
+    """Build a zero-engine-build analytical Stage-1 result ranked by TRT structural score.
+
+    Avoids starving Stage-2 under TensorRT's per-engine build time budget: all
+    groups start at baseline ``0`` so Stage-2 evaluates ``s2_base`` followed
+    immediately by the structural-first TRT boundary seeds sharing one timing cache.
+    """
+    from markat.resolve.screener import Stage1ScreeningResult
+
+    ordered = list(group_ids)
+    n_groups = max(1, len(ordered))
+    uniform_share = 1.0 / float(n_groups)
+    winners: dict[str, int] = {}
+    rankings: dict[str, list[int]] = {}
+    shares: dict[str, float] = {}
+    for gid in ordered:
+        if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group:
+            pool = [int(i) for i in allowed_candidates_by_group[gid]]
+        elif candidates_by_group is not None and gid in candidates_by_group:
+            pool = list(range(len(candidates_by_group[gid])))
+        else:
+            pool = [0]
+        g_scores = trt_scores.get(gid, {}) if trt_scores is not None else {}
+        if g_scores:
+            ranked = sorted(pool, key=lambda idx: (g_scores.get(idx, float("inf")), idx))
+        else:
+            ranked = pool
+        winners[gid] = 0 if (0 in pool or not pool) else pool[0]
+        rankings[gid] = ranked
+        shares[gid] = uniform_share
+    return Stage1ScreeningResult(
+        winner_choices=winners,
+        rankings=rankings,
+        relative_latency_shares=shares,
+    )

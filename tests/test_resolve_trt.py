@@ -843,3 +843,36 @@ def test_trt_erf_penalty_structural_diversity_and_seeds() -> None:
     assert {"g0": 4} in seeds
     assert {"g0": 5} in seeds
     assert {"g0": 1} in seeds
+    # Pure trt_structural seed is prioritized first ahead of precision seeds.
+    assert seeds[0] == {"g0": 1}
+
+    # Verify default trt_screen_stage1=False skips Stage-1 micro-subgraph builds.
+    fake_s1_skip = _FakeTrtOracle()
+    res_skip = resolve_ponnx(
+        pm,
+        backend="trt",
+        oracle=fake_s1_skip,
+        cache=TimingCache(),
+        budget=6,
+        initial_iters=1,
+        max_iters=2,
+        warmup_iters=0,
+    )
+    assert res_skip.stage1_result.rounds_run == {}
+    assert res_skip.stage1_result.winner_choices == {"g0": 0}
+    assert res_skip.lockfile.metadata["evaluations_used"] >= 1
+
+    # Opt-in trt_screen_stage1=True runs Stage-1 micro-subgraph screening.
+    fake_s1_run = _FakeTrtOracle()
+    res_run = resolve_ponnx(
+        pm,
+        backend="trt",
+        oracle=fake_s1_run,
+        cache=TimingCache(),
+        budget=6,
+        initial_iters=1,
+        max_iters=2,
+        warmup_iters=0,
+        trt_screen_stage1=True,
+    )
+    assert res_run.stage1_result.rounds_run.get("g0", 0) >= 1
