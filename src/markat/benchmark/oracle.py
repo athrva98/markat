@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import gc
 import importlib
 import json
+import logging
 import math
 from pathlib import Path
 import subprocess
@@ -37,6 +38,8 @@ from markat.benchmark.runner import (
     _has_external_data,
     _session_source,
 )
+
+_logger = logging.getLogger(__name__)
 
 _EP_ALIASES: dict[str, str] = {
     "cpu": "CPUExecutionProvider",
@@ -1534,6 +1537,7 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
         }
     )
     new_nodes: list[onnx.NodeProto] = []
+    graph_output_names = {o.name for o in patched.graph.output if o.name}
     eps_counter = 0
 
     for node in patched.graph.node:
@@ -1846,7 +1850,11 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
             out_name = node.output[0]
             non_empty_inputs = [inp for inp in node.input if inp]
             folded_arr: np.ndarray | None = None
-            if non_empty_inputs and all(inp in init_arrays for inp in non_empty_inputs):
+            if (
+                out_name not in graph_output_names
+                and non_empty_inputs
+                and all(inp in init_arrays for inp in non_empty_inputs)
+            ):
                 try:
                     from onnx.reference import ReferenceEvaluator
 
@@ -1878,7 +1886,12 @@ def _lower_unsupported_ops_for_jaxort(model_proto: onnx.ModelProto) -> onnx.Mode
                     )
                     eval_out = ReferenceEvaluator(tmp_model).run(None, {})[0]
                     folded_arr = np.asarray(eval_out)
-                except (ValueError, TypeError, RuntimeError, IndexError, KeyError):
+                except (ValueError, TypeError, RuntimeError, IndexError, KeyError) as exc:
+                    _logger.debug(
+                        "Skipping static Resize constant fold for %s: %s",
+                        node.name or out_name,
+                        exc,
+                    )
                     folded_arr = None
             if folded_arr is not None:
                 folded_proto = onnx.numpy_helper.from_array(folded_arr, name=out_name)

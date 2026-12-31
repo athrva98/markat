@@ -688,9 +688,9 @@ models:
     input_shape: [1, 64]
     min_sqnr_db: 35.0
     min_cosine: 0.999
-    required_backends: [cuda, openvino, cpu]
+    required_backends: [cuda, trt, openvino, cpu]
     colab_gpu: L4
-    notes: "prefill; v1.2 RMSNorm FP32 fence achieves 70.39 dB CUDA; TRT10 excluded in excluded_known_blockers (smollm2_135m_instruct_trt: global trt_fp16_enable overrides FP32 RMSNorm reductions to 0.19 dB, #779); OOM on T4 12.7 GB CPU RAM"
+    notes: "prefill; v1.2 verified CUDA 1.074x / 66.39 dB (L4), TRT10 native FP32 retry (trt_fp16_enable=false) 1.000x / 66.33 dB (L4); OOM on T4 12.7 GB CPU RAM"
 
   - key: wav2vec2_base_960h
     repo: facebook/wav2vec2-base-960h
@@ -890,12 +890,6 @@ excluded_known_blockers:
     domain: object_detection
     blocker_type: runtime_bug
     reason: "Tracked #779 (openvino backend excluded while cuda/trt/cpu remain gated at 35.0 dB / 0.999): OpenVINO EP fails on Cos(7) float64 positional embedding"
-
-  - key: smollm2_135m_instruct_trt
-    repo: HuggingFaceTB/SmolLM2-135M-Instruct
-    domain: timeseries_slm
-    blocker_type: runtime_bug
-    reason: "Tracked #779 (trt backend excluded while cuda/openvino/cpu remain gated at 35.0 dB / 0.999): global TRT10 trt_fp16_enable=True overrides FP32 RMSNorm reduction fence (0.19 dB)"
 
   - key: diffusion_planner_encoder
     repo: AutowareFoundation/diffusion_planner

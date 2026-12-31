@@ -731,10 +731,12 @@ def screen_choice_groups(
         try:
             if _budget_expired():
                 if streaming_disk:
+                    sites_with_cands = grouped_sites[group_id]
+                    num_skip_cands = len(sites_with_cands[0][1]) if sites_with_cands else 0
                     pool_skip = (
                         list(candidate_indices_by_group[group_id])
                         if candidate_indices_by_group is not None and group_id in candidate_indices_by_group
-                        else [0]
+                        else list(range(num_skip_cands))
                     )
                 else:
                     pool_skip = (
@@ -742,6 +744,12 @@ def screen_choice_groups(
                         if candidate_indices_by_group is not None and group_id in candidate_indices_by_group
                         else list(range(len(resolved_candidates[group_id])))
                     )
+                warnings.warn(
+                    f"Stage-1 time budget expired before screening group {group_id!r}; "
+                    f"keeping unscreened candidate indices {pool_skip}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 rankings[group_id] = pool_skip
                 winner_choices[group_id] = pool_skip[0] if pool_skip else 0
                 candidate_stats[group_id] = {}

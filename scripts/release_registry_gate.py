@@ -557,6 +557,11 @@ def verify_release_registry_proof(
                 f"{label}: eps_active {eps_active!r} missing required native EP ({expected_desc})"
             )
 
+        if "trt_fp16_enable" in row and not isinstance(row["trt_fp16_enable"], bool):
+            raise ReleaseProofValidationError(
+                f"{label}: trt_fp16_enable must be a bool, got {row['trt_fp16_enable']!r}"
+            )
+
         if row.get("finite") is not True:
             raise ReleaseProofValidationError(
                 f"{label}: finite must be strictly True, got {row.get('finite')!r}"
@@ -788,8 +793,12 @@ def render_release_registry_markdown(
         res_ms = row.get("resolved_p50_ms")
         base_str = f"{float(base_ms):.3f}" if _is_real_number(base_ms) else "-"
         res_str = f"{float(res_ms):.3f}" if _is_real_number(res_ms) else "-"
+        backend_label = str(row["backend"])
+        if backend_label == "trt" and isinstance(row.get("trt_fp16_enable"), bool):
+            prec_label = "FP16" if row["trt_fp16_enable"] else "FP32"
+            backend_label = f"{backend_label} ({prec_label})"
         lines.append(
-            f"| `{key}` | `{domain}` | `{repo}` | `{row['backend']}` | {eps} | "
+            f"| `{key}` | `{domain}` | `{repo}` | `{backend_label}` | {eps} | "
             f"{base_str} | {res_str} | {float(row['speedup']):.2f}x | "
             f"{float(row['sqnr_db']):.2f} | {float(row['cos']):.6f} | "
             f"`{row['finite']}` | `{row['status']}` |"
@@ -865,6 +874,7 @@ def build_colab_commands(
     runner_script: Path = Path("_colab_registry_runner.py"),
     timeout_seconds: int = 1800,
     time_budget_s: float | None = None,
+    manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     """Construct the exact ``google-colab-cli`` command sequence."""
     target_kind, target_value = validate_colab_target(gpu, tpu)
@@ -879,6 +889,8 @@ def build_colab_commands(
         "--out",
         remote_json,
     ]
+    if manifest_path is not None:
+        gate_cmd.extend(["--manifest", str(manifest_path)])
     if models:
         gate_cmd.extend(["--models", *models])
     if shard is not None:
@@ -1087,6 +1099,7 @@ def dispatch_colab(
     local_json: Path = Path("registry_shard.json"),
     timeout_seconds: int = 1800,
     time_budget_s: float | None = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
     runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Run a shard remotely on Google Colab with guaranteed ``colab stop`` cleanup."""
@@ -1102,6 +1115,7 @@ def dispatch_colab(
                 f"Invalid backend {backend!r}; expected one of {sorted(VALID_BACKENDS)}"
             )
 
+    custom_manifest = manifest_path if manifest_path != DEFAULT_MANIFEST_PATH else None
     with tempfile.TemporaryDirectory(prefix="markat_reg_colab_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         archive_path = tmp_path / "markat_src.tar.gz"
@@ -1117,6 +1131,7 @@ def dispatch_colab(
             runner_script=runner_script,
             timeout_seconds=timeout_seconds,
             time_budget_s=time_budget_s,
+            manifest_path=custom_manifest,
         )
         export_cmd = [
             "python",
@@ -1124,14 +1139,16 @@ def dispatch_colab(
             "--mode",
             "export",
         ]
+        if custom_manifest is not None:
+            export_cmd.extend(["--manifest", str(custom_manifest)])
         if models:
             export_cmd.extend(["--models", *models])
         if shard is not None:
             export_cmd.extend(["--shard", shard])
         extra_pip_packages: list[str] = []
-        if DEFAULT_MANIFEST_PATH.is_file():
+        if manifest_path.is_file():
             selected_entries = select_models(
-                load_manifest(DEFAULT_MANIFEST_PATH), models=models, shard=shard
+                load_manifest(manifest_path), models=models, shard=shard
             )
             if any(entry.get("loader") == "lerobot" for entry in selected_entries):
                 extra_pip_packages.extend(["lerobot", "num2words"])
@@ -1265,6 +1282,23 @@ def _load_external_onnx_adapter(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
             )
             hf_hub_download(repo_id=repo, filename=sidecar_repo_path, local_dir=tmp_dir)
         return onnx.load(local_path, load_external_data=True), ()
+
+
+_HIVT_CKPT_SHA256: dict[int, str] = {
+    128: "c00d54fecb4b4965f1951975939e2ddb94861f62dd33fdc1e92e77acb56d8b3a",
+    64: "626c5442a9f6388b959d7618e03c3dc979a9ef9674e35cec5322d83e33e2a350",
+}
+_HIVT_ALLOWED_PICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("collections", "OrderedDict"),
+        ("torch", "FloatStorage"),
+        ("torch._utils", "_rebuild_tensor_v2"),
+        ("pytorch_lightning.callbacks.model_checkpoint", "ModelCheckpoint"),
+    }
+)
+_TIMING_PAIRS = 5
+_TIMING_WARMUP_ITERS = 2
+_TIMING_TIMED_ITERS = 5
 
 
 def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[Any, ...]]:
@@ -1782,21 +1816,52 @@ def _load_real_model_and_inputs(entry: Mapping[str, Any]) -> tuple[Any, tuple[An
         cache_dir = Path.home() / ".cache" / "markat" / "hivt"
         cache_dir.mkdir(parents=True, exist_ok=True)
         ckpt_path = cache_dir / f"HiVT-{ckpt_dim}-epoch63.ckpt"
+        expected_sha = _HIVT_CKPT_SHA256[ckpt_dim]
         if not ckpt_path.is_file():
             tmp_ckpt = ckpt_path.with_suffix(".ckpt.tmp")
-            urllib.request.urlretrieve(ckpt_urls[ckpt_dim], tmp_ckpt)
-            tmp_ckpt.replace(ckpt_path)
+            try:
+                digest = hashlib.sha256()
+                with urllib.request.urlopen(ckpt_urls[ckpt_dim], timeout=120) as resp:
+                    with tmp_ckpt.open("wb") as fh:
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            digest.update(chunk)
+                actual_sha = digest.hexdigest()
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"HiVT-{ckpt_dim} checkpoint SHA-256 mismatch: "
+                        f"expected {expected_sha}, got {actual_sha}"
+                    )
+                tmp_ckpt.replace(ckpt_path)
+            except BaseException:
+                tmp_ckpt.unlink(missing_ok=True)
+                raise
+        else:
+            cached_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+            if cached_sha != expected_sha:
+                raise RuntimeError(
+                    f"Cached HiVT-{ckpt_dim} checkpoint SHA-256 mismatch: "
+                    f"expected {expected_sha}, got {cached_sha}"
+                )
 
         class _SafeUnpickler(pickle.Unpickler):
             def find_class(self, module: str, name: str) -> Any:
-                if module.startswith(("pytorch_lightning", "lightning")):
+                key_pair = (module, name)
+                if key_pair not in _HIVT_ALLOWED_PICKLE_GLOBALS:
+                    raise pickle.UnpicklingError(
+                        f"Disallowed pickle global in HiVT checkpoint: {module}.{name}"
+                    )
+                if key_pair == ("pytorch_lightning.callbacks.model_checkpoint", "ModelCheckpoint"):
                     return lambda *_a, **_k: None
                 return super().find_class(module, name)
 
         safe_pickle = types.SimpleNamespace(
             __name__="safe_hivt_pickle",
             Unpickler=_SafeUnpickler,
-            load=lambda f: _SafeUnpickler(f).load(),
+            load=lambda f, **kwargs: _SafeUnpickler(f, **kwargs).load(),
             PersistentLoad=None,
         )
         ckpt = torch.load(
@@ -2109,9 +2174,9 @@ def _paired_interleaved_p50(
     win_src: Any,
     feed: dict[str, Any],
     *,
-    pairs: int = 5,
-    warmup_iters: int = 2,
-    timed_iters: int = 5,
+    pairs: int = _TIMING_PAIRS,
+    warmup_iters: int = _TIMING_WARMUP_ITERS,
+    timed_iters: int = _TIMING_TIMED_ITERS,
 ) -> tuple[float, float]:
     """Run paired interleaved ``(base, resolved)`` timing returning ``(base_p50, win_p50)``."""
     import statistics
@@ -2354,12 +2419,12 @@ def _cmd_local(args: argparse.Namespace) -> int:
                             if is_identical_baseline:
                                 live_oracle = unwrap_oracle(oracle)
                                 base_samples: list[float] = []
-                                for _ in range(5):
+                                for _ in range(_TIMING_PAIRS):
                                     bs = live_oracle.benchmark(
                                         timing_base_src,
                                         feed,
-                                        warmup_iters=2,
-                                        timed_iters=5,
+                                        warmup_iters=_TIMING_WARMUP_ITERS,
+                                        timed_iters=_TIMING_TIMED_ITERS,
                                         enable_profiling=False,
                                     )
                                     base_samples.extend(
@@ -2517,6 +2582,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             local_json=args.out if args.out is not None else Path("registry_shard.json"),
             timeout_seconds=args.timeout,
             time_budget_s=args.time_budget_s,
+            manifest_path=args.manifest,
         )
         return 0
     if args.mode == "merge":

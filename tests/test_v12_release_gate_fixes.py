@@ -18,12 +18,11 @@ import onnx
 import pytest
 import torch
 import torch.nn as nn
-from onnx import TensorProto, helper, numpy_helper
 
 from markat.benchmark.oracle import LatencyStats, compute_latency_stats
 from markat.ponnx import export_ponnx
 from markat.resolve.screener import Stage1ScreeningResult, screen_choice_groups
-from markat.resolve.stage2 import _paired_interleaved_accept, resolve_whole_graph
+from markat.resolve.stage2 import resolve_whole_graph
 
 ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location(
@@ -234,18 +233,40 @@ def test_stage2_and_screener_respect_deterministic_step_clock_time_budget() -> N
 
     # Stage-1: budget expires immediately after first tick, leaving remaining groups unscreened with choice 0.
     s1_oracle = _CpuMockOracle()
-    s1 = screen_choice_groups(
-        pm,
-        s1_oracle,
-        None,
-        initial_iters=1,
-        max_iters=2,
-        warmup_iters=0,
-        time_budget_s=0.5,
-        _clock=_StepClock(start=0.0, step=1.0),
-    )
+    with pytest.warns(RuntimeWarning, match="time budget expired"):
+        s1 = screen_choice_groups(
+            pm,
+            s1_oracle,
+            None,
+            initial_iters=1,
+            max_iters=2,
+            warmup_iters=0,
+            time_budget_s=0.5,
+            _clock=_StepClock(start=0.0, step=1.0),
+        )
     assert s1.winner_choices[group_ids[0]] == 0
     assert s1_oracle.calls == 0
+
+    # Stage-1 streaming_disk preserves all candidate indices (not truncated to [0]) and warns.
+    from markat.ponnx.external_data import DiskBackedWorkspace
+
+    with DiskBackedWorkspace() as ws:
+        s1_disk_oracle = _CpuMockOracle()
+        with pytest.warns(RuntimeWarning, match="time budget expired"):
+            s1_disk = screen_choice_groups(
+                pm,
+                s1_disk_oracle,
+                None,
+                initial_iters=1,
+                max_iters=2,
+                warmup_iters=0,
+                time_budget_s=0.5,
+                disk_workspace=ws,
+                _clock=_StepClock(start=0.0, step=1.0),
+            )
+    assert s1_disk.rankings[group_ids[0]] == s1.rankings[group_ids[0]]
+    assert len(s1_disk.rankings[group_ids[0]]) >= 1
+    assert s1_disk_oracle.calls == 0
 
     # Stage-2: budget expires before evaluating non-baseline candidates; returns baseline cleanly.
     s1_fake = Stage1ScreeningResult(
@@ -637,6 +658,10 @@ def test_cmd_local_records_error_row_and_flushes_incrementally(tmp_path: Path) -
     def _spy_resolve(path: Path, **_kwargs: Any) -> Any:
         if "boom_model" in str(path):
             raise RuntimeError("simulated runtime failure")
+        assert out_json.is_file(), "boom_model error row must be flushed before ok_model starts"
+        flushed = json.loads(out_json.read_text(encoding="utf-8"))["results"]
+        assert [(r["model"], r["status"]) for r in flushed] == [("boom_model", "error")]
+        assert "simulated runtime failure" in flushed[0]["error"]
         pm = onnx.load(str(path), load_external_data=False)
         bc = gate._collect_base_choices(pm)
         from markat.ponnx import materialize_onnx
@@ -724,8 +749,4 @@ def test_cmd_export_moves_nn_module_to_cpu_before_export_ponnx(tmp_path: Path) -
         )
     assert rc == 0
     assert saw_cpu == [True]
-
-
-
-
 

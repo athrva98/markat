@@ -548,19 +548,25 @@ def test_jax_xla_oracle_tpu_defaults_to_high_matmul_precision() -> None:
 
 
 def test_lower_resize_and_transpose_fallback_paths_for_jaxort() -> None:
-    """Invalid Transpose perm and non-foldable Resize must fail open cleanly and propagate dtype."""
-    # 1) Transpose constant with mismatched perm hits ValueError handler and leaves graph intact.
+    """Invalid Transpose perm and non-foldable/output Resize must fail open cleanly and propagate dtype."""
+    # 1) Transpose constant with mismatched perm alongside a Resize target op hits
+    #    the ValueError handler at oracle.py:1467-1468 without materializing t_bad.
     bad_tr_model = _make_model(
         [
             helper.make_node("Transpose", ["c_2d"], ["t_bad"], perm=[0, 1, 2]),
-            helper.make_node("Identity", ["t_bad"], ["y"]),
+            helper.make_node("Resize", ["t_bad", "roi", "scales_ok"], ["y"], mode="nearest"),
         ],
         [],
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
-        inits=[numpy_helper.from_array(np.ones((2, 3), dtype=np.float32), "c_2d")],
+        inits=[
+            numpy_helper.from_array(np.ones((2, 3), dtype=np.float32), "c_2d"),
+            numpy_helper.from_array(np.array([], dtype=np.float32), "roi"),
+            numpy_helper.from_array(np.array([1.0, 1.0], dtype=np.float32), "scales_ok"),
+        ],
     )
     lowered_tr = _lower_unsupported_ops_for_jaxort(bad_tr_model)
     assert any(n.op_type == "Transpose" for n in lowered_tr.graph.node)
+    assert not any(i.name == "t_bad" for i in lowered_tr.graph.initializer)
 
     # 2) Static Resize with invalid scales length hits ReferenceEvaluator fallback and propagates dtype.
     bad_resize_model = _make_model(
@@ -584,4 +590,26 @@ def test_lower_resize_and_transpose_fallback_paths_for_jaxort() -> None:
     lowered_rs = _lower_unsupported_ops_for_jaxort(bad_resize_model)
     assert any(n.op_type == "Resize" for n in lowered_rs.graph.node)
     assert not any(i.name == "r_out" for i in lowered_rs.graph.initializer)
+
+    # 3) Static Resize that directly produces a graph output must NOT be folded away.
+    output_resize_model = _make_model(
+        [
+            helper.make_node(
+                "Resize",
+                ["c_img", "roi", "scales_4d"],
+                ["r_graph_out"],
+                mode="nearest",
+            ),
+        ],
+        [],
+        [helper.make_tensor_value_info("r_graph_out", TensorProto.FLOAT, None)],
+        inits=[
+            numpy_helper.from_array(np.ones((1, 1, 2, 2), dtype=np.float32), "c_img"),
+            numpy_helper.from_array(np.array([], dtype=np.float32), "roi"),
+            numpy_helper.from_array(np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float32), "scales_4d"),
+        ],
+    )
+    lowered_out = _lower_unsupported_ops_for_jaxort(output_resize_model)
+    assert any(n.op_type == "Resize" and n.output[0] == "r_graph_out" for n in lowered_out.graph.node)
+    assert not any(i.name == "r_graph_out" for i in lowered_out.graph.initializer)
 

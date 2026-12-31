@@ -2,8 +2,8 @@
   "schema": "markat-release-registry-proof/v1",
   "markat_version": "1.2.0",
   "git_sha": "cf47ea7405c494f10f69e99e4a5326fd4f9cff47",
-  "manifest_sha256": "b3dcf5495d3605c52db211bf8c2452d0598b47d889b760d3a41ce3455996bb83",
-  "timestamp_utc": "2026-12-31T02:09:32Z",
+  "manifest_sha256": "992f3092482983c9dea40259042f24351644af977787eb62359b11266f025cd2",
+  "timestamp_utc": "2026-12-31T04:24:40Z",
   "results": [
     {
       "model": "act_aloha_insertion",
@@ -3995,6 +3995,25 @@
       "cos": 0.999999999999656,
       "finite": true,
       "artifact_bytes": 542978356
+    },
+    {
+      "model": "smollm2_135m_instruct",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.383368999991035,
+      "resolved_p50_ms": 6.383368999991035,
+      "speedup": 1.0,
+      "sqnr_db": 66.33008938671495,
+      "cos": 0.9999998836920159,
+      "finite": true,
+      "artifact_bytes": 543094794,
+      "trt_fp16_enable": false
     },
     {
       "model": "smolvla_base_vision",
