@@ -932,6 +932,13 @@ class ExternalWeightStore:
                         int(params.get("axis", 0)),
                         bool(params.get("qdq_safe", True)),
                     )
+                elif op == "w_dw_slice":
+                    attrs = (
+                        int(params["m_idx"]),
+                        int(params["mult"]),
+                    )
+                elif op == "w_conv_add_identity":
+                    attrs = (int(params["groups"]),)
                 else:
                     attrs = ()
                 enode = ENode(op=op, args=child_ids, attrs=attrs)

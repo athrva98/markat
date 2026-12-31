@@ -1,206 +1,265 @@
 # Copyright 2026 Athrva Pandhare
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for profiler-guided structural ONNX rewrites for TensorRT 10 (EPIC 21)."""
+"""Tests for native Rust e-graph TensorRT 10 structural rewrites and lazy weights (EPIC 21)."""
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, helper
 import onnxruntime as ort
 import pytest
 import torch
-import torch.nn.functional as F
+import torch.nn as nn
 
-from markat.ponnx.schema import make_choice_site_node, PONNX_DOMAIN, PONNX_OPSET_VERSION
-from markat.ponnx.trt_structural import (
-    build_trt_structural_variants,
-    rewrite_gelu_erf_to_tanh,
-    rewrite_grouped_depthwise_multiplier,
-    rewrite_parallel_conv_reparam,
+from markat.egraph._rs_bridge import trt_structural_rule_names, unified_ported_rule_names
+from markat.egraph.choice_partitioner import partition_choice_sites
+from markat.egraph.core import ClassMeta, ENode
+from markat.egraph.lazy_weights import WeightRecipeEvaluator, propagate_weight_meta
+from markat.ponnx import export_ponnx, materialize_onnx
+from markat.ponnx.schema import (
+    PONNX_DOMAIN,
+    PONNX_OPSET_VERSION,
+    WeightRecipe,
+    make_choice_site_node,
+    read_weight_recipes,
+    validate_ponnx,
 )
 from markat.resolve.screener import screen_choice_groups
 
 
-def _run_ort(graph: onnx.GraphProto, feed: dict[str, np.ndarray], weights: dict[str, torch.Tensor]) -> np.ndarray:
-    g = onnx.GraphProto()
-    g.CopyFrom(graph)
-    existing = {i.name for i in g.initializer}
-    for n in g.node:
-        for inp in n.input:
-            if inp in weights and inp not in existing:
-                g.initializer.append(numpy_helper.from_array(weights[inp].detach().cpu().numpy(), name=inp))
-                existing.add(inp)
-    model = helper.make_model(g, ir_version=10, opset_imports=[helper.make_opsetid("", 18)])
-    onnx.checker.check_model(model)
-    sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
-    return np.asarray(sess.run(None, feed)[0])
+def test_trt_structural_rules_live_in_rust_outside_unified_ported() -> None:
+    trt_rules = trt_structural_rule_names()
+    assert set(trt_rules) == {
+        "gelu_exact_to_gelu_tanh",
+        "grouped_depthwise_multiplier_split",
+        "grouped_depthwise_multiplier_split_bias",
+        "parallel_conv2d_reparam",
+        "conv2d_identity_skip_reparam",
+    }
+    unified = set(unified_ported_rule_names())
+    # Approximate / TRT-specific rewrites must never pollute non-TRT AOT rule suites.
+    assert "gelu_exact_to_gelu_tanh" not in unified
+    assert "grouped_depthwise_multiplier_split" not in unified
+    assert "parallel_conv2d_reparam" not in unified
 
 
-@pytest.mark.parametrize("groups,mult,k,stride,pad", [(48, 2, 7, 2, 3), (384, 2, 3, 1, 1)])
-def test_grouped_depthwise_multiplier_split_bit_exact(
-    groups: int, mult: int, k: int, stride: int, pad: int
-) -> None:
+def test_lazy_weight_ops_meta_and_materialization_and_guards() -> None:
     torch.manual_seed(0)
-    x = torch.randn(2, groups, 12, 12, dtype=torch.float32)
-    w = torch.randn(groups * mult, 1, k, k, dtype=torch.float32)
-    b = torch.randn(groups * mult, dtype=torch.float32)
+    w_dw = torch.randn(32, 1, 3, 3, dtype=torch.float32)
+    b_dw = torch.randn(32, dtype=torch.float32)
+    w_3x3 = torch.randn(8, 8, 3, 3, dtype=torch.float32)
+    w_1x1 = torch.randn(8, 8, 1, 1, dtype=torch.float32)
 
+    ev = WeightRecipeEvaluator({"dw": w_dw, "b": b_dw, "w3": w_3x3, "w1": w_1x1})
+    # w_dw_slice (4D & 1D)
+    s0 = ev.evaluate_node(ENode("w_dw_slice", (0,), (0, 2)), lambda _i: w_dw)
+    s1 = ev.evaluate_node(ENode("w_dw_slice", (0,), (1, 2)), lambda _i: w_dw)
+    assert s0.shape == (16, 1, 3, 3)
+    assert torch.equal(s0, w_dw[0::2])
+    assert torch.equal(s1, w_dw[1::2])
+    bs0 = ev.evaluate_node(ENode("w_dw_slice", (0,), (0, 2)), lambda _i: b_dw)
+    assert bs0.shape == (16,)
+    assert torch.equal(bs0, b_dw[0::2])
+
+    # Meta propagation happy paths
+    m_dw = propagate_weight_meta(
+        ENode("w_dw_slice", (0,), (0, 2)),
+        [ClassMeta(shape=(32, 1, 3, 3), dtype=torch.float32, is_const=True)],
+    )
+    assert m_dw.shape == (16, 1, 3, 3) and m_dw.conflict is None
+
+    m_sum = propagate_weight_meta(
+        ENode("w_conv_pad_sum", (0, 1), ()),
+        [
+            ClassMeta(shape=(8, 8, 3, 3), dtype=torch.float32, is_const=True),
+            ClassMeta(shape=(8, 8, 1, 1), dtype=torch.float32, is_const=True),
+        ],
+    )
+    assert m_sum.shape == (8, 8, 3, 3) and m_sum.conflict is None
+
+    m_id = propagate_weight_meta(
+        ENode("w_conv_add_identity", (0,), (1,)),
+        [ClassMeta(shape=(8, 8, 3, 3), dtype=torch.float32, is_const=True)],
+    )
+    assert m_id.shape == (8, 8, 3, 3) and m_id.conflict is None
+
+    # Numerical check: w_conv_pad_sum & w_conv_add_identity
+    w_sum = ev.evaluate_node(ENode("w_conv_pad_sum", (0, 1), ()), lambda i: (w_3x3, w_1x1)[i])
+    w_id = ev.evaluate_node(ENode("w_conv_add_identity", (0,), (1,)), lambda _i: w_3x3)
+    x = torch.randn(1, 8, 6, 6, dtype=torch.float32)
+    ref_sum = nn.functional.conv2d(x, w_3x3, padding=1) + nn.functional.conv2d(x, w_1x1, padding=0)
+    got_sum = nn.functional.conv2d(x, w_sum, padding=1)
+    torch.testing.assert_close(got_sum, ref_sum, rtol=1e-5, atol=1e-5)
+
+    ref_id = nn.functional.conv2d(x, w_3x3, padding=1) + x
+    got_id = nn.functional.conv2d(x, w_id, padding=1)
+    torch.testing.assert_close(got_id, ref_id, rtol=1e-5, atol=1e-5)
+
+    # Boundary / conflict guards
+    assert propagate_weight_meta(ENode("w_dw_slice", (0,), (2, 2)), [ClassMeta(shape=(32, 1, 3, 3), dtype=torch.float32, is_const=True)]).conflict is not None
+    assert propagate_weight_meta(ENode("w_dw_slice", (0,), (0, 3)), [ClassMeta(shape=(32, 1, 3, 3), dtype=torch.float32, is_const=True)]).conflict is not None
+    assert propagate_weight_meta(
+        ENode("w_conv_pad_sum", (0, 1), ()),
+        [
+            ClassMeta(shape=(8, 8, 2, 2), dtype=torch.float32, is_const=True),
+            ClassMeta(shape=(8, 8, 1, 1), dtype=torch.float32, is_const=True),
+        ],
+    ).conflict is not None
+    assert propagate_weight_meta(
+        ENode("w_conv_add_identity", (0,), (2,)),
+        [ClassMeta(shape=(8, 8, 3, 3), dtype=torch.float32, is_const=True)],
+    ).conflict is not None
+    with pytest.raises(ValueError, match="w_dw_slice"):
+        ev.evaluate_node(ENode("w_dw_slice", (0,), (0, 3)), lambda _i: w_dw)
+    with pytest.raises(ValueError, match="w_conv_pad_sum"):
+        ev.evaluate_node(ENode("w_conv_pad_sum", (0, 1), ()), lambda i: (w_dw, w_1x1)[i])
+    with pytest.raises(ValueError, match="w_conv_add_identity"):
+        ev.evaluate_node(ENode("w_conv_add_identity", (0,), (2,)), lambda _i: w_3x3)
+
+    # Schema validation accepts the 3 new recipe ops and enforces arity.
+    assert WeightRecipe(op="w_dw_slice", inputs=("w",), params={"m_idx": 0, "mult": 2}).op == "w_dw_slice"
+    assert WeightRecipe(op="w_conv_pad_sum", inputs=("w1", "w2"), params={}).op == "w_conv_pad_sum"
+    assert WeightRecipe(op="w_conv_add_identity", inputs=("w",), params={"groups": 1}).op == "w_conv_add_identity"
+    with pytest.raises(ValueError, match="exactly 2"):
+        WeightRecipe(op="w_conv_pad_sum", inputs=("w1",), params={})
+
+
+def test_export_ponnx_discovers_all_trt_structural_rewrites_via_rust_egraph() -> None:
+    """Native Rust e-graph discovers dw_split, parallel reparam, identity skip, and gelu_tanh."""
+
+    class _AllTrtEgraphOps(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dw_mult = nn.Conv2d(16, 32, kernel_size=3, padding=1, groups=16)
+            self.b3 = nn.Conv2d(32, 32, kernel_size=3, padding=1)
+            self.b1 = nn.Conv2d(32, 32, kernel_size=1, padding=0)
+            self.id_conv = nn.Conv2d(32, 32, kernel_size=3, padding=1)
+            self.gelu = nn.GELU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.dw_mult(x)
+            h = self.b3(h) + self.b1(h)
+            h = self.id_conv(h) + h
+            return self.gelu(h)
+
+    torch.manual_seed(7)
+    model = _AllTrtEgraphOps().eval()
+    gm = torch.fx.symbolic_trace(model)
+    sites = partition_choice_sites(gm)
+    assert any(
+        any(str(n.target) == "b3" for n in s.nodes)
+        and any(str(n.target) == "b1" for n in s.nodes)
+        for s in sites
+    )
+
+    x = torch.randn(1, 16, 8, 8, dtype=torch.float32)
     with torch.no_grad():
-        ref = F.conv2d(x, w, b, stride=stride, padding=pad, groups=groups).numpy()
+        ref = model(x).numpy()
 
-    g = helper.make_graph(
-        [
-            helper.make_node(
-                "Conv",
-                ["x", "w", "b"],
-                ["y"],
-                name="dw_mult",
-                strides=[stride, stride],
-                pads=[pad, pad, pad, pad],
-                dilations=[1, 1],
-                group=groups,
-            )
-        ],
-        "dw_src",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, groups, 12, 12])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, groups * mult, (12 + 2 * pad - k) // stride + 1, (12 + 2 * pad - k) // stride + 1])],
-    )
-    extra: dict[str, torch.Tensor] = {}
-    rewritten = rewrite_grouped_depthwise_multiplier(
-        g,
-        base_weights={"w": w, "b": b},
-        extra_outer_weights=extra,
-        site_id="s0",
-        cand_idx=1,
-    )
-    assert rewritten is not None
-    convs = [n for n in rewritten.node if n.op_type == "Conv"]
-    assert len(convs) == mult
-    assert all(
-        next(a.i for a in c.attribute if a.name == "group") == groups for c in convs
-    )
-    out = _run_ort(rewritten, {"x": x.numpy()}, {"w": w, "b": b, **extra})
-    assert out.shape == ref.shape
-    max_abs = float(np.max(np.abs(out - ref)))
-    assert max_abs < 1e-4
-    # Verify SQNR > 100 dB
-    noise = float(np.sum((ref.astype(np.float64) - out.astype(np.float64)) ** 2))
-    sig = float(np.sum(ref.astype(np.float64) ** 2))
-    sqnr = 120.0 if noise == 0.0 else 10.0 * np.log10(sig / noise)
-    assert sqnr > 100.0
+    pm, _ = export_ponnx(model, (x,), portable=True, max_k=8, num_workers=1)
+    val = validate_ponnx(pm)
+    assert val.valid, val.issues
 
-    # Non-matching conv (group=1) returns None.
-    g_std = helper.make_graph(
-        [helper.make_node("Conv", ["x", "w"], ["y"], group=1)],
-        "std",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8, 8])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 6, 6])],
-    )
-    assert (
-        rewrite_grouped_depthwise_multiplier(
-            g_std,
-            base_weights={"w": torch.randn(4, 4, 3, 3)},
-            extra_outer_weights={},
-            site_id="s0",
-            cand_idx=1,
-        )
-        is None
-    )
+    recipe_table = read_weight_recipes(pm)
+    assert recipe_table is not None
+    recipe_ops = {r.op for r in recipe_table.recipes.values()}
+    assert "w_dw_slice" in recipe_ops
+    assert "w_conv_pad_sum" in recipe_ops or "w_conv_add_identity" in recipe_ops
+
+    tags: set[str] = set()
+    alt_choices: dict[str, int] = {}
+    for node in pm.graph.node:
+        if node.op_type == "ChoiceSite":
+            gid = next(a.s.decode() for a in node.attribute if a.name == "choice_group_id")
+            ma = next(a for a in node.attribute if a.name == "candidate_meta_json")
+            metas = [json.loads(s.decode()) for s in ma.strings]
+            alt_choices[gid] = 0
+            for idx, m in enumerate(metas):
+                tag = m.get("trt_structural")
+                if tag:
+                    tags.update(str(tag).split("+"))
+                    if alt_choices[gid] == 0:
+                        alt_choices[gid] = idx
+
+    assert "grouped_depthwise_split" in tags
+    assert "parallel_conv_reparam" in tags
+    assert "gelu_erf_to_tanh" in tags
+
+    mat, _ = materialize_onnx(pm, alt_choices)
+    onnx.checker.check_model(mat)
+    out = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {mat.graph.input[0].name: x.numpy()}
+    )[0]
+    np.testing.assert_allclose(out, ref, rtol=1e-2, atol=1e-2)
 
 
-def test_parallel_conv_reparam_and_identity_skip_exact() -> None:
-    torch.manual_seed(1)
-    c = 8
-    x = torch.randn(2, c, 10, 10, dtype=torch.float32)
-    w3 = torch.randn(c, c, 3, 3, dtype=torch.float32)
-    b3 = torch.randn(c, dtype=torch.float32)
-    w1 = torch.randn(c, c, 1, 1, dtype=torch.float32)
-    b1 = torch.randn(c, dtype=torch.float32)
+def test_parallel_reparam_bn_composes_with_grouped_dw_split_bias_parity() -> None:
+    """w_conv_pad_sum + w_add + w_dw_slice composes cleanly and preserves FP32 parity."""
 
+    class _ParallelDwMultBn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.large_conv = nn.Conv2d(16, 32, kernel_size=7, stride=2, padding=3, groups=16, bias=False)
+            self.large_bn = nn.BatchNorm2d(32)
+            self.small_conv = nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1, groups=16, bias=False)
+            self.small_bn = nn.BatchNorm2d(32)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.large_bn(self.large_conv(x)) + self.small_bn(self.small_conv(x))
+
+    torch.manual_seed(11)
+    model = _ParallelDwMultBn().eval()
+    # Give BN non-trivial affine parameters so w_add is exercised on non-zero biases.
     with torch.no_grad():
-        ref_branch = (F.conv2d(x, w3, b3, padding=1) + F.conv2d(x, w1, b1, padding=0)).numpy()
-        ref_id = (F.conv2d(x, w3, b3, padding=1) + x).numpy()
+        for bn in (model.large_bn, model.small_bn):
+            bn.weight.copy_(torch.randn_like(bn.weight) * 0.5 + 1.0)
+            bn.bias.copy_(torch.randn_like(bn.bias) * 0.25)
+            bn.running_mean.copy_(torch.randn_like(bn.running_mean) * 0.1)
+            bn.running_var.copy_(torch.rand_like(bn.running_var) + 0.5)
 
-    g_branch = helper.make_graph(
-        [
-            helper.make_node("Conv", ["x", "w3", "b3"], ["c3"], strides=[1, 1], pads=[1, 1, 1, 1], dilations=[1, 1], group=1),
-            helper.make_node("Conv", ["x", "w1", "b1"], ["c1"], strides=[1, 1], pads=[0, 0, 0, 0], dilations=[1, 1], group=1),
-            helper.make_node("Add", ["c3", "c1"], ["y"]),
-        ],
-        "mob_branch",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, c, 10, 10])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, c, 10, 10])],
-    )
-    extra: dict[str, torch.Tensor] = {}
-    fused = rewrite_parallel_conv_reparam(
-        g_branch,
-        base_weights={"w3": w3, "b3": b3, "w1": w1, "b1": b1},
-        extra_outer_weights=extra,
-        site_id="s1",
-        cand_idx=1,
-    )
-    assert fused is not None
-    assert [n.op_type for n in fused.node] == ["Conv"]
-    out_branch = _run_ort(fused, {"x": x.numpy()}, extra)
-    np.testing.assert_allclose(out_branch, ref_branch, rtol=1e-4, atol=1e-4)
+    x = torch.randn(1, 16, 16, 16, dtype=torch.float32)
+    with torch.no_grad():
+        ref = model(x).numpy().astype(np.float64)
 
-    g_id = helper.make_graph(
-        [
-            helper.make_node("Conv", ["x", "w3", "b3"], ["c3"], strides=[1, 1], pads=[1, 1, 1, 1], dilations=[1, 1], group=1),
-            helper.make_node("Add", ["c3", "x"], ["y"]),
-        ],
-        "mob_id",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, c, 10, 10])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, c, 10, 10])],
-    )
-    extra_id: dict[str, torch.Tensor] = {}
-    fused_id = rewrite_parallel_conv_reparam(
-        g_id,
-        base_weights={"w3": w3, "b3": b3},
-        extra_outer_weights=extra_id,
-        site_id="s2",
-        cand_idx=1,
-    )
-    assert fused_id is not None
-    assert [n.op_type for n in fused_id.node] == ["Conv"]
-    out_id = _run_ort(fused_id, {"x": x.numpy()}, extra_id)
-    np.testing.assert_allclose(out_id, ref_id, rtol=1e-4, atol=1e-4)
+    pm, _ = export_ponnx(model, (x,), portable=True, max_k=6, num_workers=1)
+    val = validate_ponnx(pm)
+    assert val.valid, val.issues
 
+    recipe_table = read_weight_recipes(pm)
+    assert recipe_table is not None
+    recipe_ops = {r.op for r in recipe_table.recipes.values()}
+    assert {"w_conv_pad_sum", "w_add", "w_dw_slice"}.issubset(recipe_ops), recipe_ops
 
-def test_gelu_erf_to_tanh_and_build_variants() -> None:
-    # Decomposed Erf-GELU: (x * 0.5) * (1 + erf(x * 0.70710678))
-    g_erf = helper.make_graph(
-        [
-            helper.make_node("Constant", [], ["c_half"], value=numpy_helper.from_array(np.array(0.5, dtype=np.float32), "c_half")),
-            helper.make_node("Constant", [], ["c_one"], value=numpy_helper.from_array(np.array(1.0, dtype=np.float32), "c_one")),
-            helper.make_node("Constant", [], ["c_inv"], value=numpy_helper.from_array(np.array(1.0 / np.sqrt(2.0), dtype=np.float32), "c_inv")),
-            helper.make_node("Mul", ["x", "c_half"], ["xh"]),
-            helper.make_node("Mul", ["x", "c_inv"], ["xi"]),
-            helper.make_node("Erf", ["xi"], ["xe"]),
-            helper.make_node("Add", ["c_one", "xe"], ["xa"]),
-            helper.make_node("Mul", ["xh", "xa"], ["y"]),
-        ],
-        "erf_gelu",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 16])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 16])],
-    )
-    rewritten = rewrite_gelu_erf_to_tanh(g_erf, site_id="sg", cand_idx=1)
-    assert rewritten is not None
-    ops = [n.op_type for n in rewritten.node]
-    assert "Erf" not in ops
-    assert "Tanh" in ops
+    choices: dict[str, int] = {}
+    found_combined = False
+    for node in pm.graph.node:
+        if node.op_type == "ChoiceSite":
+            gid = next(a.s.decode() for a in node.attribute if a.name == "choice_group_id")
+            ma = next(a for a in node.attribute if a.name == "candidate_meta_json")
+            metas = [json.loads(s.decode()) for s in ma.strings]
+            choices[gid] = 0
+            for idx, m in enumerate(metas):
+                tag = str(m.get("trt_structural") or "")
+                if "grouped_depthwise_split" in tag and "parallel_conv_reparam" in tag:
+                    choices[gid] = idx
+                    found_combined = True
+                    break
+    assert found_combined
 
-    x = torch.randn(2, 16, dtype=torch.float32)
-    ref = F.gelu(x, approximate="none").numpy()
-    out = _run_ort(rewritten, {"x": x.numpy()}, {})
-    np.testing.assert_allclose(out, ref, rtol=1e-3, atol=1e-3)
-
-    variants = build_trt_structural_variants(
-        g_erf, base_weights={}, extra_outer_weights={}, site_id="sg", start_cand_idx=1
-    )
-    assert [tag for _, tag in variants] == ["gelu_erf_to_tanh"]
+    mat, _ = materialize_onnx(pm, choices)
+    onnx.checker.check_model(mat)
+    out = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {mat.graph.input[0].name: x.numpy()}
+    )[0].astype(np.float64)
+    err = out - ref
+    sqnr = 10.0 * np.log10((np.sum(ref * ref) + 1e-30) / (np.sum(err * err) + 1e-30))
+    cos = float(np.sum(out * ref) / (np.linalg.norm(out) * np.linalg.norm(ref) + 1e-30))
+    assert sqnr >= 50.0, f"SQNR too low: {sqnr:.2f} dB"
+    assert cos >= 0.99999, f"cosine too low: {cos:.8f}"
 
 
 def test_screener_skips_trivial_single_candidate_group() -> None:
@@ -254,64 +313,3 @@ def test_screener_skips_trivial_single_candidate_group() -> None:
     assert res.winner_choices == {"g_single": 0}
     assert res.rankings == {"g_single": [0]}
     assert res.rounds_run == {"g_single": 0}
-
-
-def test_choice_partitioner_keeps_parallel_conv_and_export_ponnx_variants() -> None:
-    import torch.nn as nn
-    from markat.egraph.choice_partitioner import partition_choice_sites
-    from markat.ponnx import export_ponnx, materialize_onnx
-
-    class _ParallelAndDwModel(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.dw_mult = nn.Conv2d(16, 32, kernel_size=3, padding=1, groups=16)
-            self.b3 = nn.Conv2d(32, 32, kernel_size=3, padding=1)
-            self.b1 = nn.Conv2d(32, 32, kernel_size=1, padding=0)
-            self.gelu = nn.GELU()
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            h = self.dw_mult(x)
-            h = self.b3(h) + self.b1(h)
-            return self.gelu(h)
-
-    model = _ParallelAndDwModel().eval()
-    gm = torch.fx.symbolic_trace(model)
-    sites = partition_choice_sites(gm)
-    # Parallel Conv+Conv+Add must land in the same ChoiceSite.
-    assert any(
-        any(str(n.target) == "b3" for n in s.nodes)
-        and any(str(n.target) == "b1" for n in s.nodes)
-        and any(n.op == "call_function" for n in s.nodes)
-        for s in sites
-    )
-
-    x = torch.randn(1, 16, 8, 8, dtype=torch.float32)
-    with torch.no_grad():
-        ref = model(x).numpy()
-
-    pm, _ = export_ponnx(model, (x,), portable=True, max_k=8, num_workers=1)
-    tags: set[str] = set()
-    alt_choices: dict[str, int] = {}
-    import json
-
-    for node in pm.graph.node:
-        if node.op_type == "ChoiceSite":
-            gid = next(a.s.decode() for a in node.attribute if a.name == "choice_group_id")
-            ma = next(a for a in node.attribute if a.name == "candidate_meta_json")
-            metas = [json.loads(s.decode()) for s in ma.strings]
-            alt_choices[gid] = 0
-            for idx, m in enumerate(metas):
-                tag = m.get("trt_structural")
-                if tag:
-                    tags.add(tag)
-                    if alt_choices[gid] == 0:
-                        alt_choices[gid] = idx
-
-    assert "grouped_depthwise_split" in tags or "parallel_conv_reparam" in tags
-    assert "gelu_erf_to_tanh" in tags
-    mat, _ = materialize_onnx(pm, alt_choices)
-    onnx.checker.check_model(mat)
-    out = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"]).run(
-        None, {mat.graph.input[0].name: x.numpy()}
-    )[0]
-    np.testing.assert_allclose(out, ref, rtol=1e-3, atol=1e-3)

@@ -664,3 +664,213 @@ def test_stage2_pair_swap_improvement_and_budget_exhaustion() -> None:
     res_cap = resolve_whole_graph(ponnx_model, stage1, oracle_cap, feed, max_evaluations=7)
     assert res_cap.evaluations_used == 7
     assert res_cap.winning_choices == {"grp_a": 1, "grp_b": 1}
+
+
+def test_stage2_fp16_bisect_fallback_mem_and_disk_and_trt_ort_adjust(tmp_path: Any) -> None:
+    """Cover INT8->FP16-first bisection (both hit & FP32 fallback) in-memory and disk-backed."""
+    from pathlib import Path
+    import onnxruntime as real_ort
+    from unittest.mock import patch
+    from markat.ponnx.external_data import DiskBackedWorkspace
+    from markat.resolve.stage2 import (
+        _build_fp16_bisect_fallback,
+        _extract_group_precision_map,
+        _run_ort_outputs,
+    )
+
+    # _extract_group_precision_map skips malformed JSON.
+    bad_node = helper.make_node(
+        CHOICE_SITE_OP,
+        ["in0"],
+        ["out0"],
+        domain=PONNX_DOMAIN,
+        site_id="s_bad",
+        choice_group_id="g_bad",
+        candidates=[
+            helper.make_graph(
+                [helper.make_node("Relu", ["in0"], ["out0"])],
+                "c0",
+                [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+                [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+            )
+        ],
+        candidate_meta_json=[b"{invalid-json"],
+    )
+    g_bad = helper.make_graph(
+        [bad_node],
+        "g_bad",
+        [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+    )
+    assert _extract_group_precision_map(g_bad) == {}
+
+    # _build_fp16_bisect_fallback returns None when no INT8 QDQ or no distinct FP16 fallback.
+    assert _build_fp16_bisect_fallback({"g0": 1}, {"g0": 0}, ["g0"], {"g0": {0: "fp32", 1: "fp16"}}, None) is None
+    assert _build_fp16_bisect_fallback({"g0": 1}, {"g0": 0}, ["g0"], {"g0": {0: "fp32", 1: "int8_static_qdq"}}, None) is None
+    assert _build_fp16_bisect_fallback(
+        {"g0": 2, "g1": 1},
+        {"g0": 0, "g1": 0},
+        ["g0", "g1"],
+        {"g0": {0: "fp32", 1: "fp16", 2: "int8_static_qdq"}, "g1": {0: "fp32", 1: "fp16"}},
+        None,
+    ) == {"g0": 1, "g1": 1}
+
+    # Two-group .ponnx with candidates [fp32=0, fp16=1, int8_static_qdq=2].
+    def _mk_site(sid: str, gid: str, inp: str, out: str) -> onnx.NodeProto:
+        c0 = helper.make_graph(
+            [helper.make_node("Relu", [inp], [out])],
+            f"{sid}_c0",
+            [helper.make_tensor_value_info(inp, TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info(out, TensorProto.FLOAT, [1, 4])],
+        )
+        c1 = helper.make_graph(
+            [helper.make_node("Sigmoid", [inp], [out])],
+            f"{sid}_c1",
+            [helper.make_tensor_value_info(inp, TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info(out, TensorProto.FLOAT, [1, 4])],
+        )
+        c2 = helper.make_graph(
+            [helper.make_node("Tanh", [inp], [out])],
+            f"{sid}_c2",
+            [helper.make_tensor_value_info(inp, TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info(out, TensorProto.FLOAT, [1, 4])],
+        )
+        return make_choice_site_node(
+            site_id=sid,
+            choice_group_id=gid,
+            candidates=[c0, c1, c2],
+            candidate_meta=[
+                {"precision": "fp32"},
+                {"precision": "fp16"},
+                {"precision": "int8_static_qdq"},
+            ],
+            inputs=[inp],
+            outputs=[out],
+        )
+
+    pm = helper.make_model(
+        helper.make_graph(
+            [_mk_site("sa", "ga", "x", "h"), _mk_site("sb", "gb", "h", "y")],
+            "int8_bisect",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"ga": 2, "gb": 2},
+        rankings={"ga": [2, 1, 0], "gb": [2, 1, 0]},
+        relative_latency_shares={"ga": 0.5, "gb": 0.5},
+    )
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+
+    class _BisectOracle:
+        providers = ["CPUExecutionProvider"]
+
+        def __init__(self, *, allow_fp16_bisect: bool) -> None:
+            self.allow_fp16_bisect = allow_fp16_bisect
+
+        def _ops(self, model_or_path: Any) -> tuple[str, str]:
+            m = onnx.load(str(model_or_path), load_external_data=False) if isinstance(model_or_path, (str, Path)) else model_or_path
+            return tuple(n.op_type for n in m.graph.node)  # type: ignore[return-value]
+
+        def benchmark(self, model_or_path: Any, *_a: Any, **_kw: Any) -> LatencyStats:
+            ops = self._ops(model_or_path)
+            if ops == ("Tanh", "Tanh"):
+                lat = 2.0
+            elif ops == ("Sigmoid", "Tanh"):
+                lat = 3.0
+            elif ops == ("Relu", "Tanh"):
+                lat = 4.0
+            else:
+                lat = 10.0
+            return LatencyStats(
+                p50_ms=lat,
+                p95_ms=lat,
+                p99_ms=lat,
+                mean_ms=lat,
+                std_ms=0.0,
+                ci_low_ms=lat,
+                ci_high_ms=lat,
+                num_samples=1,
+                samples_ms=(lat,),
+            )
+
+        def run_outputs(self, model_or_path: Any, _feed: Any) -> list[np.ndarray]:
+            ops = self._ops(model_or_path)
+            if ops == ("Relu", "Relu"):
+                return [np.ones((1, 4), dtype=np.float32)]
+            if ops == ("Sigmoid", "Tanh") and self.allow_fp16_bisect:
+                return [np.ones((1, 4), dtype=np.float32)]
+            if ops == ("Relu", "Tanh") and not self.allow_fp16_bisect:
+                return [np.ones((1, 4), dtype=np.float32)]
+            return [np.full((1, 4), 100.0, dtype=np.float32)]
+
+    # In-memory: FP16 bisect succeeds AND secondary FP32 bisect succeeds when FP16 fails.
+    for allow_fp16, expected_ga in ((True, 1), (False, 0)):
+        res_mem = resolve_whole_graph(
+            pm,
+            stage1,
+            _BisectOracle(allow_fp16_bisect=allow_fp16),
+            feed,
+            max_evaluations=10,
+            min_sqnr_db=35.0,
+            min_cosine=0.999,
+            max_parity_bisect_probes=6,
+        )
+        assert res_mem.winning_choices == {"ga": expected_ga, "gb": 2}
+        assert res_mem.bisect_probes_used >= 1
+
+    # Disk-backed: FP16 bisect succeeds AND secondary FP32 bisect succeeds when FP16 fails.
+    for allow_fp16, expected_ga in ((True, 1), (False, 0)):
+        with DiskBackedWorkspace(tmp_path / f"ws_{allow_fp16}") as ws:
+            res_disk = resolve_whole_graph(
+                pm,
+                stage1,
+                _BisectOracle(allow_fp16_bisect=allow_fp16),
+                feed,
+                max_evaluations=10,
+                min_sqnr_db=35.0,
+                min_cosine=0.999,
+                max_parity_bisect_probes=6,
+                disk_workspace=ws,
+            )
+            assert res_disk.winning_choices == {"ga": expected_ga, "gb": 2}
+            assert res_disk.bisect_probes_used >= 1
+
+    # _run_ort_outputs invokes adjust_trt_providers_for_model for TensorrtExecutionProvider.
+    seen_eps: list[Any] = []
+    simple_m = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Relu", ["x"], ["y"])],
+            "s",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+
+    class _FakeTrtSess:
+        def __init__(self, _src: Any, sess_options: Any = None, providers: Any = None) -> None:
+            seen_eps.extend(providers or [])
+
+        def get_providers(self) -> list[str]:
+            return ["TensorrtExecutionProvider"]
+
+        def get_inputs(self) -> list[Any]:
+            return [type("_I", (), {"name": "x"})()]
+
+        def run(self, _o: Any, _f: Any) -> list[np.ndarray]:
+            return [np.ones((1, 4), dtype=np.float32)]
+
+    with patch.object(real_ort, "InferenceSession", _FakeTrtSess):
+        outs = _run_ort_outputs(
+            simple_m,
+            feed,
+            providers=[("TensorrtExecutionProvider", {"trt_fp16_enable": True, "trt_int8_enable": True})],
+        )
+    assert outs is not None
+    assert seen_eps[0][1]["trt_int8_enable"] is False
+

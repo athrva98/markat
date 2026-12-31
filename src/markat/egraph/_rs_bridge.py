@@ -135,6 +135,11 @@ def unified_ported_rule_names(backend: Any = None) -> list[str]:
     return list(_require_rs_module(backend).RustEGraph.unified_ported_rule_names())
 
 
+def trt_structural_rule_names(backend: Any = None) -> list[str]:
+    """Names of the TensorRT 10 profiler-guided structural e-graph rules (EPIC 21)."""
+    return list(_require_rs_module(backend).RustEGraph.trt_structural_rule_names())
+
+
 def classify_rule_tier(name: str, backend: Any = None) -> str:
     """Return ``'tier1'`` or ``'tier2'`` for a rule name via Rust (MKT-1802)."""
     if not isinstance(name, str):
@@ -1056,6 +1061,7 @@ __all__ = [
     "affine_fold_rule_names",
     "idiom_structured_rule_names",
     "multistream_zipper_rule_names",
+    "trt_structural_rule_names",
     "unified_ported_rule_names",
     "sdpa_head_rule_names",
     "standard_rule_names",

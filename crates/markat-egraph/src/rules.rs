@@ -174,7 +174,7 @@ pub const MULTISTREAM_ZIPPER_RULE_NAMES: [&str; 10] = [
 ];
 
 /// Ported external pass rules for unified e-graph mode (MKT-1826, MKT-1850, MKT-1703).
-pub const UNIFIED_PORTED_RULE_NAMES: [&str; 51] = [
+pub const UNIFIED_PORTED_RULE_NAMES: [&str; 50] = [
     "detach_elision",
     "decomposed_silu_to_silu_left",
     "decomposed_silu_to_silu_right",
@@ -225,7 +225,18 @@ pub const UNIFIED_PORTED_RULE_NAMES: [&str; 51] = [
     "layernorm_affine_absorption_linear",
     "layernorm_affine_absorption_linear_no_bias",
     "rmsnorm_affine_absorption_linear",
+];
+
+/// TensorRT 10 profiler-guided structural e-graph rules (EPIC 21).
+///
+/// Kept outside `UNIFIED_PORTED_RULE_NAMES` so non-TRT AOT corpus goldens are
+/// unaffected while `.ponnx` export runs them natively inside equality saturation.
+pub const TRT_STRUCTURAL_RULE_NAMES: [&str; 5] = [
     "gelu_exact_to_gelu_tanh",
+    "grouped_depthwise_multiplier_split",
+    "grouped_depthwise_multiplier_split_bias",
+    "parallel_conv2d_reparam",
+    "conv2d_identity_skip_reparam",
 ];
 
 /// Layout e-nodes the slot map composes.
@@ -744,6 +755,13 @@ pub fn pattern_for(name: &str) -> Option<Pattern> {
             ],
         ),
         "gelu_exact_to_gelu_tanh" => Pattern::op("gelu", vec![x]),
+        "grouped_depthwise_multiplier_split" => Pattern::op("conv2d", vec![x, Pattern::var("w")]),
+        "grouped_depthwise_multiplier_split_bias" => {
+            Pattern::op("conv2d", vec![x, Pattern::var("w"), Pattern::var("b")])
+        }
+        "parallel_conv2d_reparam" | "conv2d_identity_skip_reparam" => {
+            Pattern::op("add", vec![x, y])
+        }
         "layernorm_affine_absorption" => Pattern::op(
             "matmul",
             vec![
@@ -3887,11 +3905,25 @@ pub fn apply_rule(eg: &mut EGraph, name: &str, cid: usize, subst: &Subst) -> Opt
             return None;
         }
         "gelu_exact_to_gelu_tanh" => {
-            if !is_float_dtype_tag(dtype_tag_of(&meta(eg, cid).dtype)) {
-                return None;
+            if let Some(ref dt) = meta(eg, cid).dtype {
+                if !is_float_dtype_tag(dtype_tag_of(&Some(dt.clone()))) {
+                    return None;
+                }
             }
             let meta = eg.class(cid)?.meta.clone();
             return Some(add_node(eg, "gelu_tanh", vec![x], meta));
+        }
+        "grouped_depthwise_multiplier_split" => {
+            return apply_grouped_depthwise_multiplier_split(eg, cid, false);
+        }
+        "grouped_depthwise_multiplier_split_bias" => {
+            return apply_grouped_depthwise_multiplier_split(eg, cid, true);
+        }
+        "parallel_conv2d_reparam" => {
+            return apply_parallel_conv2d_reparam(eg, cid, x, y?);
+        }
+        "conv2d_identity_skip_reparam" => {
+            return apply_conv2d_identity_skip_reparam(eg, cid, x, y?);
         }
         "layernorm_affine_absorption" => {
             return apply_layernorm_affine_absorption(eg, cid, x, subst, true);
@@ -8932,6 +8964,382 @@ fn apply_matmul_horizontal_fuse(
     ))
 }
 
+fn conv2d_attr_tuple(attrs: &[Attr]) -> Option<[i64; 7]> {
+    if attrs.len() < 7 {
+        return None;
+    }
+    Some([
+        attrs[0].as_int()?,
+        attrs[1].as_int()?,
+        attrs[2].as_int()?,
+        attrs[3].as_int()?,
+        attrs[4].as_int()?,
+        attrs[5].as_int()?,
+        attrs[6].as_int()?,
+    ])
+}
+
+fn conv2d_concrete_4d_weight(
+    eg: &mut EGraph,
+    w_cid: usize,
+) -> Option<(i64, i64, i64, i64, ClassMeta)> {
+    let w_root = eg.find(w_cid);
+    let wm = meta(eg, w_root);
+    if !wm.is_const || !is_float_dtype_tag(dtype_tag_of(&wm.dtype)) {
+        return None;
+    }
+    let shape = wm.shape.as_ref()?;
+    if shape.len() != 4 {
+        return None;
+    }
+    let (Dim::Int(out_c), Dim::Int(in_c_g), Dim::Int(kh), Dim::Int(kw)) =
+        (&shape[0], &shape[1], &shape[2], &shape[3])
+    else {
+        return None;
+    };
+    Some((*out_c, *in_c_g, *kh, *kw, wm))
+}
+
+fn class_has_conv_with_weight_op(eg: &mut EGraph, cid: usize, weight_op: &str) -> bool {
+    let root = eg.find(cid);
+    let Some(cls) = eg.class(root) else {
+        return false;
+    };
+    let w_args: Vec<usize> = cls
+        .nodes
+        .iter()
+        .filter(|n| n.op == "conv2d" && n.args.len() >= 2)
+        .map(|n| n.args[1])
+        .collect();
+    w_args.into_iter().any(|wc| {
+        let wr = eg.find(wc);
+        eg.class(wr)
+            .map(|wcls| wcls.nodes.iter().any(|wn| wn.op == weight_op))
+            .unwrap_or(false)
+    })
+}
+
+fn apply_grouped_depthwise_multiplier_split(
+    eg: &mut EGraph,
+    cid: usize,
+    has_bias: bool,
+) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    let expected_args = if has_bias { 3 } else { 2 };
+    let cid_meta = meta(eg, cid_root);
+    let out_shape = cid_meta.shape.clone();
+    if let Some(ref os) = out_shape {
+        if os.len() != 4 {
+            return None;
+        }
+    }
+    let candidates: Vec<(Vec<usize>, Vec<Attr>)> = eg
+        .class(cid_root)?
+        .nodes
+        .iter()
+        .filter(|n| n.op == "conv2d" && n.args.len() == expected_args)
+        .map(|n| (n.args.clone(), n.attrs.clone()))
+        .collect();
+    // Guard against re-emitting if already split in this e-class.
+    if eg
+        .class(cid_root)?
+        .nodes
+        .iter()
+        .any(|n| n.op == "flatten" && n.attrs == vec![Attr::Int(1), Attr::Int(2)])
+    {
+        return None;
+    }
+    for (args, attrs) in candidates {
+        let Some([sh, sw, ph, pw, dh, dw, groups]) = conv2d_attr_tuple(&attrs) else {
+            continue;
+        };
+        if groups < 16 {
+            continue;
+        }
+        let Some((out_c, in_c_g, kh, kw, wm)) = conv2d_concrete_4d_weight(eg, args[1]) else {
+            continue;
+        };
+        if in_c_g != 1 || out_c <= groups || out_c % groups != 0 {
+            continue;
+        }
+        let mult = out_c / groups;
+        if !(2..=8).contains(&mult) {
+            continue;
+        }
+        let bias_info: Option<(usize, ClassMeta)> = if has_bias {
+            let b_root = eg.find(args[2]);
+            let bm = meta(eg, b_root);
+            if !bm.is_const || !is_float_dtype_tag(dtype_tag_of(&bm.dtype)) {
+                continue;
+            }
+            match bm.shape.as_ref() {
+                Some(bs) if bs.len() == 1 && bs[0] == Dim::Int(out_c) => Some((b_root, bm)),
+                _ => continue,
+            }
+        } else {
+            None
+        };
+
+        let x_root = eg.find(args[0]);
+        let w_root = eg.find(args[1]);
+        let dw_attrs: Vec<Attr> = vec![
+            Attr::Int(sh),
+            Attr::Int(sw),
+            Attr::Int(ph),
+            Attr::Int(pw),
+            Attr::Int(dh),
+            Attr::Int(dw),
+            Attr::Int(groups),
+        ];
+        let mut ym_meta = cid_meta.clone();
+        ym_meta.shape = out_shape.as_ref().map(|os| {
+            vec![
+                os[0].clone(),
+                Dim::Int(groups),
+                os[2].clone(),
+                os[3].clone(),
+            ]
+        });
+        let mut um_meta = cid_meta.clone();
+        um_meta.shape = out_shape.as_ref().map(|os| {
+            vec![
+                os[0].clone(),
+                Dim::Int(groups),
+                Dim::Int(1),
+                os[2].clone(),
+                os[3].clone(),
+            ]
+        });
+        let mut cat_meta = cid_meta.clone();
+        cat_meta.shape = out_shape.as_ref().map(|os| {
+            vec![
+                os[0].clone(),
+                Dim::Int(groups),
+                Dim::Int(mult),
+                os[2].clone(),
+                os[3].clone(),
+            ]
+        });
+        let mut wm_slice_meta = wm.clone();
+        wm_slice_meta.shape = Some(vec![
+            Dim::Int(groups),
+            Dim::Int(1),
+            Dim::Int(kh),
+            Dim::Int(kw),
+        ]);
+        let mut u_cids: Vec<usize> = Vec::with_capacity(mult as usize);
+        for m in 0..mult {
+            let wm_cid = add_node_attrs(
+                eg,
+                "w_dw_slice",
+                vec![w_root],
+                vec![Attr::Int(m), Attr::Int(mult)],
+                wm_slice_meta.clone(),
+            );
+            let mut conv_args = vec![x_root, wm_cid];
+            if let Some((b_root, ref bm)) = bias_info {
+                let mut bm_slice_meta = bm.clone();
+                bm_slice_meta.shape = Some(vec![Dim::Int(groups)]);
+                let bm_cid = add_node_attrs(
+                    eg,
+                    "w_dw_slice",
+                    vec![b_root],
+                    vec![Attr::Int(m), Attr::Int(mult)],
+                    bm_slice_meta,
+                );
+                conv_args.push(bm_cid);
+            }
+            let ym_cid = add_node_attrs(eg, "conv2d", conv_args, dw_attrs.clone(), ym_meta.clone());
+            let um_cid = add_node_attrs(
+                eg,
+                "unsqueeze",
+                vec![ym_cid],
+                vec![Attr::Int(2)],
+                um_meta.clone(),
+            );
+            u_cids.push(um_cid);
+        }
+        let cat_cid = add_node_attrs(eg, "cat", u_cids, vec![Attr::Int(2)], cat_meta);
+        return Some(add_node_attrs(
+            eg,
+            "flatten",
+            vec![cat_cid],
+            vec![Attr::Int(1), Attr::Int(2)],
+            cid_meta,
+        ));
+    }
+    None
+}
+
+fn apply_parallel_conv2d_reparam(
+    eg: &mut EGraph,
+    cid: usize,
+    lhs: usize,
+    rhs: usize,
+) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    if class_has_conv_with_weight_op(eg, cid_root, "w_conv_pad_sum") {
+        return None;
+    }
+    let lhs_root = eg.find(lhs);
+    let rhs_root = eg.find(rhs);
+    let l_convs: Vec<(Vec<usize>, Vec<Attr>)> = eg
+        .class(lhs_root)?
+        .nodes
+        .iter()
+        .filter(|n| n.op == "conv2d" && (n.args.len() == 2 || n.args.len() == 3))
+        .map(|n| (n.args.clone(), n.attrs.clone()))
+        .collect();
+    let r_convs: Vec<(Vec<usize>, Vec<Attr>)> = eg
+        .class(rhs_root)?
+        .nodes
+        .iter()
+        .filter(|n| n.op == "conv2d" && (n.args.len() == 2 || n.args.len() == 3))
+        .map(|n| (n.args.clone(), n.attrs.clone()))
+        .collect();
+    let cid_meta = meta(eg, cid_root);
+    for (la, lattrs) in &l_convs {
+        let Some([sh1, sw1, ph1, pw1, dh1, dw1, g1]) = conv2d_attr_tuple(lattrs) else {
+            continue;
+        };
+        if dh1 != 1 || dw1 != 1 {
+            continue;
+        }
+        let Some((oc1, ic1, kh1, kw1, wm1)) = conv2d_concrete_4d_weight(eg, la[1]) else {
+            continue;
+        };
+        if kh1 <= 0 || kw1 <= 0 || kh1 % 2 == 0 || kw1 % 2 == 0 {
+            continue;
+        }
+        let x1 = eg.find(la[0]);
+        for (ra, rattrs) in &r_convs {
+            let Some([sh2, sw2, ph2, pw2, dh2, dw2, g2]) = conv2d_attr_tuple(rattrs) else {
+                continue;
+            };
+            if dh2 != 1 || dw2 != 1 || sh1 != sh2 || sw1 != sw2 || g1 != g2 {
+                continue;
+            }
+            if eg.find(ra[0]) != x1 {
+                continue;
+            }
+            let Some((oc2, ic2, kh2, kw2, _)) = conv2d_concrete_4d_weight(eg, ra[1]) else {
+                continue;
+            };
+            if kh2 <= 0 || kw2 <= 0 || kh2 % 2 == 0 || kw2 % 2 == 0 {
+                continue;
+            }
+            if oc1 != oc2 || ic1 != ic2 {
+                continue;
+            }
+            if (ph1 - kh1 / 2) != (ph2 - kh2 / 2) || (pw1 - kw1 / 2) != (pw2 - kw2 / 2) {
+                continue;
+            }
+            let w1_root = eg.find(la[1]);
+            let w2_root = eg.find(ra[1]);
+            let mut w_sum_meta = wm1.clone();
+            w_sum_meta.shape = Some(vec![
+                Dim::Int(oc1),
+                Dim::Int(ic1),
+                Dim::Int(kh1.max(kh2)),
+                Dim::Int(kw1.max(kw2)),
+            ]);
+            let w_sum = add_node_attrs(
+                eg,
+                "w_conv_pad_sum",
+                vec![w1_root, w2_root],
+                Vec::new(),
+                w_sum_meta,
+            );
+            let b1 = la.get(2).map(|&b| eg.find(b));
+            let b2 = ra.get(2).map(|&b| eg.find(b));
+            let mut fused_args = vec![x1, w_sum];
+            match (b1, b2) {
+                (Some(bb1), Some(bb2)) => {
+                    let b_meta = meta(eg, bb1);
+                    let b_sum = add_node(eg, "w_add", vec![bb1, bb2], b_meta);
+                    fused_args.push(b_sum);
+                }
+                (Some(bb1), None) => fused_args.push(bb1),
+                (None, Some(bb2)) => fused_args.push(bb2),
+                (None, None) => {}
+            }
+            let fused_attrs = vec![
+                Attr::Int(sh1),
+                Attr::Int(sw1),
+                Attr::Int(ph1.max(ph2)),
+                Attr::Int(pw1.max(pw2)),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(g1),
+            ];
+            return Some(add_node_attrs(
+                eg,
+                "conv2d",
+                fused_args,
+                fused_attrs,
+                cid_meta,
+            ));
+        }
+    }
+    None
+}
+
+fn apply_conv2d_identity_skip_reparam(
+    eg: &mut EGraph,
+    cid: usize,
+    lhs: usize,
+    rhs: usize,
+) -> Option<usize> {
+    let cid_root = eg.find(cid);
+    if class_has_conv_with_weight_op(eg, cid_root, "w_conv_add_identity") {
+        return None;
+    }
+    let cid_meta = meta(eg, cid_root);
+    for (c_side, id_side) in [(eg.find(lhs), eg.find(rhs)), (eg.find(rhs), eg.find(lhs))] {
+        let convs: Vec<(Vec<usize>, Vec<Attr>)> = eg
+            .class(c_side)?
+            .nodes
+            .iter()
+            .filter(|n| n.op == "conv2d" && (n.args.len() == 2 || n.args.len() == 3))
+            .map(|n| (n.args.clone(), n.attrs.clone()))
+            .collect();
+        for (args, attrs) in convs {
+            if eg.find(args[0]) != id_side {
+                continue;
+            }
+            let Some([sh, sw, ph, pw, dh, dw, groups]) = conv2d_attr_tuple(&attrs) else {
+                continue;
+            };
+            if sh != 1 || sw != 1 || dh != 1 || dw != 1 || groups < 1 {
+                continue;
+            }
+            let Some((oc, ic, kh, kw, wm)) = conv2d_concrete_4d_weight(eg, args[1]) else {
+                continue;
+            };
+            if kh <= 0 || kw <= 0 || kh % 2 == 0 || kw % 2 == 0 {
+                continue;
+            }
+            if ph != kh / 2 || pw != kw / 2 || oc != ic * groups {
+                continue;
+            }
+            let w_root = eg.find(args[1]);
+            let w_id = add_node_attrs(
+                eg,
+                "w_conv_add_identity",
+                vec![w_root],
+                vec![Attr::Int(groups)],
+                wm,
+            );
+            let mut fused_args = vec![id_side, w_id];
+            if let Some(&b) = args.get(2) {
+                fused_args.push(eg.find(b));
+            }
+            return Some(add_node_attrs(eg, "conv2d", fused_args, attrs, cid_meta));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12598,6 +13006,159 @@ mod tests {
         let cls = eg.class(root).unwrap();
         assert!(cls.nodes.iter().any(|n| n.op == "gelu"));
         assert!(cls.nodes.iter().any(|n| n.op == "gelu_tanh"));
+    }
+
+    #[test]
+    fn test_trt_structural_native_egraph_rules() {
+        // 1. grouped_depthwise_multiplier_split (no bias & with bias)
+        let mut eg = EGraph::new();
+        let x = eg.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x".into())]),
+            Some(tensor_meta(&[1, 16, 8, 8], "torch.float32", false)),
+        );
+        let w = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("dw_w".into())]),
+            Some(tensor_meta(&[32, 1, 3, 3], "torch.float32", true)),
+        );
+        let b = eg.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("dw_b".into())]),
+            Some(tensor_meta(&[32], "torch.float32", true)),
+        );
+        let conv_attrs = vec![
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(1),
+            Attr::Int(16),
+        ];
+        let c_nobias = eg.add(
+            ENode::new("conv2d", vec![x, w], conv_attrs.clone()),
+            Some(tensor_meta(&[1, 32, 8, 8], "torch.float32", false)),
+        );
+        let c_bias = eg.add(
+            ENode::new("conv2d", vec![x, w, b], conv_attrs),
+            Some(tensor_meta(&[1, 32, 8, 8], "torch.float32", false)),
+        );
+        let fired = saturate(
+            &mut eg,
+            &[
+                "grouped_depthwise_multiplier_split".to_string(),
+                "grouped_depthwise_multiplier_split_bias".to_string(),
+            ],
+            2,
+            100,
+        );
+        assert!(fired.contains(&"grouped_depthwise_multiplier_split".to_string()));
+        assert!(fired.contains(&"grouped_depthwise_multiplier_split_bias".to_string()));
+        let r_nb = eg.find(c_nobias);
+        let r_b = eg.find(c_bias);
+        assert!(eg
+            .class(r_nb)
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.op == "flatten"));
+        assert!(eg
+            .class(r_b)
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.op == "flatten"));
+
+        // 2. parallel_conv2d_reparam (3x3 + 1x1 + biases) & conv2d_identity_skip_reparam
+        let mut eg2 = EGraph::new();
+        let x2 = eg2.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("x2".into())]),
+            Some(tensor_meta(&[1, 8, 6, 6], "torch.float32", false)),
+        );
+        let w3 = eg2.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w3".into())]),
+            Some(tensor_meta(&[8, 8, 3, 3], "torch.float32", true)),
+        );
+        let w1 = eg2.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w1".into())]),
+            Some(tensor_meta(&[8, 8, 1, 1], "torch.float32", true)),
+        );
+        let b3 = eg2.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("b3".into())]),
+            Some(tensor_meta(&[8], "torch.float32", true)),
+        );
+        let b1 = eg2.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("b1".into())]),
+            Some(tensor_meta(&[8], "torch.float32", true)),
+        );
+        let c3 = eg2.add(
+            ENode::new(
+                "conv2d",
+                vec![x2, w3, b3],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            Some(tensor_meta(&[1, 8, 6, 6], "torch.float32", false)),
+        );
+        let c1 = eg2.add(
+            ENode::new(
+                "conv2d",
+                vec![x2, w1, b1],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            Some(tensor_meta(&[1, 8, 6, 6], "torch.float32", false)),
+        );
+        let par_add = eg2.add(
+            ENode::new("add", vec![c3, c1], vec![]),
+            Some(tensor_meta(&[1, 8, 6, 6], "torch.float32", false)),
+        );
+        let id_add = eg2.add(
+            ENode::new("add", vec![c3, x2], vec![]),
+            Some(tensor_meta(&[1, 8, 6, 6], "torch.float32", false)),
+        );
+        let id_add_rev = eg2.add(
+            ENode::new("add", vec![x2, c1], vec![]),
+            Some(tensor_meta(&[1, 8, 6, 6], "torch.float32", false)),
+        );
+        let fired2 = saturate(
+            &mut eg2,
+            &[
+                "parallel_conv2d_reparam".to_string(),
+                "conv2d_identity_skip_reparam".to_string(),
+            ],
+            2,
+            100,
+        );
+        assert!(fired2.contains(&"parallel_conv2d_reparam".to_string()));
+        assert!(fired2.contains(&"conv2d_identity_skip_reparam".to_string()));
+        assert!(class_has_conv_with_weight_op(
+            &mut eg2,
+            par_add,
+            "w_conv_pad_sum"
+        ));
+        assert!(class_has_conv_with_weight_op(
+            &mut eg2,
+            id_add,
+            "w_conv_add_identity"
+        ));
+        assert!(class_has_conv_with_weight_op(
+            &mut eg2,
+            id_add_rev,
+            "w_conv_add_identity"
+        ));
     }
 
     #[test]

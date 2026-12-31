@@ -1343,6 +1343,38 @@ fn price_one_inner(
             let out_bytes = numel(shape_at(0)?)? as f64 * dt;
             (1.0, 1.0, out_bytes)
         }
+        "gelu" => {
+            let out_bytes = numel(shape_at(0)?)? as f64 * dt;
+            (1.0, 1.0, out_bytes)
+        }
+        "gelu_tanh" => {
+            let out_bytes = numel(shape_at(0)?)? as f64 * dt;
+            (1.0, 0.0, out_bytes)
+        }
+        "conv2d" => {
+            let out_bytes = arg_shapes
+                .first()
+                .and_then(|s| numel(s).ok())
+                .map_or(0.0, |n| n as f64 * dt);
+            let mut launches = 1.0;
+            let mut copies = 0.0;
+            if let (Some(weight_s), Ok(vals)) = (arg_shapes.get(1), first_ints(&node.attrs, 7)) {
+                let groups = i128::from(vals[6]);
+                if weight_s.len() == 4 && groups >= 16 {
+                    let out_c = i128::from(weight_s[0]);
+                    let in_c_per_g = i128::from(weight_s[1]);
+                    if in_c_per_g == 1
+                        && out_c > groups
+                        && out_c % groups == 0
+                        && (out_c / groups) <= 8
+                    {
+                        launches = groups as f64;
+                        copies = 1.0;
+                    }
+                }
+            }
+            (launches, copies, out_bytes)
+        }
         _ => {
             let out_bytes = arg_shapes
                 .first()

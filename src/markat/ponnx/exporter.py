@@ -37,6 +37,7 @@ from markat.egraph._rs_bridge import (
     multistream_zipper_rule_names,
     sdpa_head_rule_names,
     standard_rule_names,
+    trt_structural_rule_names,
     unified_ported_rule_names,
 )
 from markat.egraph.core import ClassMeta, ENode
@@ -104,7 +105,14 @@ _SYMBOLIC_WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
         "w_reshape",
         "w_transpose",
         "w_matmul",
+        "w_add",
+        "w_sub",
+        "w_mul",
+        "w_div",
         "w_neg",
+        "w_dw_slice",
+        "w_conv_pad_sum",
+        "w_conv_add_identity",
     }
 )
 
@@ -1104,22 +1112,49 @@ def _compute_island_node_costs(
                 costs.append((0.0, 0.0, 0.0, 0.0, 0.0))
             else:
                 costs.append((0.0, act_bytes * 2.0, 1.0, 1.0, act_bytes))
+        elif op in ("flatten", "unsqueeze", "squeeze", "unflatten"):
+            costs.append((0.0, act_bytes * 0.15, 0.0, 0.0, 0.0))
+        elif op == "cat":
+            costs.append((0.0, act_bytes * 2.0, 1.0, 0.0, act_bytes))
+        elif op == "gelu":
+            # Exact Erf GELU frequently induces an FP32 cast barrier on TensorRT 10.
+            costs.append((float(numel), act_bytes * 2.0, 1.0, 1.0, act_bytes))
+        elif op == "gelu_tanh":
+            # Pure FP16-safe Tanh GELU has slightly higher FLOPs but zero cast barrier.
+            costs.append((float(numel * 2), act_bytes * 2.0, 1.0, 0.0, act_bytes))
         elif op in ("matmul", "conv2d"):
             child_shapes = [
                 eg.classes[island.class_ids[c]].meta.shape or ()
                 for c in node.refs
             ]
+            op_launches = 1.0
+            layout_copies = 0.0
             if op == "matmul" and len(child_shapes) >= 2:
                 flops = float(cost_model.matmul_flops(child_shapes[0], child_shapes[1]))
             elif op == "conv2d" and len(child_shapes) >= 2 and len(child_shapes[1]) == 4:
-                _, w_cin, kh, kw = child_shapes[1]
+                w_out, w_cin, kh, kw = child_shapes[1]
                 if all(isinstance(d, int) and d > 0 for d in (w_cin, kh, kw)):
                     flops = float(2 * numel * int(w_cin) * int(kh) * int(kw))
                 else:
                     flops = float(numel * 16)
+                if len(node.enode.attrs) >= 7:
+                    groups = int(node.enode.attrs[6])
+                    if (
+                        groups >= 16
+                        and isinstance(w_out, int)
+                        and isinstance(w_cin, int)
+                        and w_cin == 1
+                        and w_out > groups
+                        and w_out % groups == 0
+                        and (w_out // groups) <= 8
+                    ):
+                        # Mirror cost.rs: TRT 10 decomposes M>1 grouped depthwise convs
+                        # into G separate FP32 NCHW g1 kernel launches.
+                        op_launches = float(groups)
+                        layout_copies = 1.0
             else:
                 flops = float(numel * 16)
-            costs.append((flops, act_bytes * 2.0, 1.0, 0.0, act_bytes))
+            costs.append((flops, act_bytes * 2.0, op_launches, layout_copies, act_bytes))
         else:
             costs.append((float(numel), act_bytes * 2.0, 1.0, 0.0, act_bytes))
     return costs
@@ -1895,6 +1930,11 @@ def _materialize_candidate_fx(
             params["eps"] = float(enode.attrs[0])
             if len(enode.attrs) > 1 and isinstance(enode.attrs[1], int) and not isinstance(enode.attrs[1], bool):
                 params["channel_axis"] = int(enode.attrs[1])
+        elif op_name == "w_dw_slice" and len(enode.attrs) >= 2:
+            params["m_idx"] = int(enode.attrs[0])
+            params["mult"] = int(enode.attrs[1])
+        elif op_name == "w_conv_add_identity" and enode.attrs:
+            params["groups"] = int(enode.attrs[0])
 
         recipe = WeightRecipe(op=op_name, inputs=child_names, params=params)
         target_name = f"__ponnx_w_{group_key}_c{cand_idx}_{derived_counter}"
@@ -2097,6 +2137,10 @@ def _materialize_candidate_fx(
         elif op == "reshape":
             shape_tuple = tuple(int(d) for d in enode.attrs[0])
             res = sub_graph.call_function(torch.reshape, (_emit(refs[0]), shape_tuple))
+        elif op == "flatten":
+            start_d = int(enode.attrs[0]) if len(enode.attrs) >= 1 else 0
+            end_d = int(enode.attrs[1]) if len(enode.attrs) >= 2 else -1
+            res = sub_graph.call_function(torch.flatten, (_emit(refs[0]), start_d, end_d))
         elif op == "squeeze":
             res = sub_graph.call_function(torch.squeeze, (_emit(refs[0]), int(enode.attrs[0])))
         elif op == "unsqueeze":
@@ -2862,6 +2906,7 @@ def _ponnx_rule_names() -> list[str]:
         *idiom_structured_rule_names(),
         *multistream_zipper_rule_names(),
         *sdpa_head_rule_names(),
+        *trt_structural_rule_names(),
     ):
         if name not in seen and name not in _UNMATERIALIZABLE_PONNX_RULES:
             seen.add(name)
@@ -5461,23 +5506,47 @@ def export_ponnx(
                     if pareto:
                         candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
                     alt_candidates = list(pareto[1:])
-                    if use_surrogate and len(alt_candidates) > 1:
+                    trt_struct_insert_idx = 0
+                    if use_surrogate:
                         from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
 
-                        alt_candidates = [
-                            cand
-                            for _, cand in sorted(
-                                enumerate(alt_candidates),
-                                key=lambda item: (
-                                    float(
-                                        cost_surrogate.predict_delta(
-                                            SurrogateCostVec(*item[1].cost_vec)
-                                        )
-                                    ),
-                                    item[0],
-                                ),
-                            )
-                        ]
+                    def _cand_trt_tags(c_obj: ParetoCandidate) -> tuple[str, ...]:
+                        tags: list[str] = []
+                        ops_used: set[str] = set()
+                        for n_i in c_obj.selection:
+                            if n_i is not None:
+                                ops_used.add(island.nodes[n_i].enode.op)
+                        if "w_dw_slice" in ops_used:
+                            tags.append("grouped_depthwise_split")
+                        if "w_conv_pad_sum" in ops_used or "w_conv_add_identity" in ops_used:
+                            tags.append("parallel_conv_reparam")
+                        if "gelu_tanh" in ops_used:
+                            tags.append("gelu_erf_to_tanh")
+                        return tuple(tags)
+
+                    # Prioritize Rust e-graph candidates that eliminate TRT kernel-launch /
+                    # reformat barriers (e.g. w_dw_slice, parallel conv reparam, gelu_tanh)
+                    # before struct_cap truncation so even max_k=6 keeps the combined winner.
+                    alt_candidates = [
+                        cand
+                        for _, cand in sorted(
+                            enumerate(alt_candidates),
+                            key=lambda item: (
+                                0 if _cand_trt_tags(item[1]) else 1,
+                                float(item[1].cost_vec[2]),  # op_launches
+                                float(item[1].cost_vec[3]),  # layout_copies
+                                -len(_cand_trt_tags(item[1])),
+                                float(
+                                    cost_surrogate.predict_delta(
+                                        SurrogateCostVec(*item[1].cost_vec)
+                                    )
+                                )
+                                if use_surrogate
+                                else 0.0,
+                                item[0],
+                            ),
+                        )
+                    ]
                     for c_idx, cand in enumerate(alt_candidates, start=1):
                         if len(struct_graphs) >= struct_cap:
                             break
@@ -5518,13 +5587,25 @@ def export_ponnx(
                             recipe_table.update(cand_recipes)
                             candidates_graphs.append(cand_graph)
                             cv_list = [float(x) for x in cand.cost_vec]
-                            struct_graphs.append((cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())))
+                            trt_tags = _cand_trt_tags(cand)
+                            if trt_tags:
+                                struct_graphs.insert(
+                                    trt_struct_insert_idx,
+                                    (cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())),
+                                )
+                                trt_struct_insert_idx += 1
+                            else:
+                                struct_graphs.append(
+                                    (cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys()))
+                                )
                             meta_entry: dict[str, Any] = {
                                 "is_baseline": False,
                                 "cost_vec": cv_list,
-                                "exact": bool(cand.exact),
+                                "exact": bool(cand.exact) and ("gelu_erf_to_tanh" not in trt_tags),
                                 "expansions": int(cand.expansions),
                             }
+                            if trt_tags:
+                                meta_entry["trt_structural"] = "+".join(trt_tags)
                             if portable:
                                 meta_entry["dialect"] = "fp32_struct"
                             if use_surrogate:
@@ -5555,47 +5636,6 @@ def export_ponnx(
                     list(base_w_names),
                     list(site_recipes.items()),
                 )
-
-        if effective_max_k > 1 and portable:
-            from markat.ponnx.trt_structural import build_trt_structural_variants
-
-            seen_trt_sigs = {
-                _canonical_graph_signature(g, recipe_table) for g in candidates_graphs
-            }
-            trt_variants = build_trt_structural_variants(
-                base_graph,
-                base_weights=base_weights,
-                extra_outer_weights=extra_outer_weights,
-                site_id=site.site_id,
-                start_cand_idx=len(candidates_graphs),
-            )
-            trt_struct_insert_idx = 0
-            for v_graph, v_tag in trt_variants:
-                if len(candidates_graphs) >= effective_max_k:
-                    break
-                v_sig = _canonical_graph_signature(v_graph, recipe_table)
-                if v_sig in seen_trt_sigs:
-                    continue
-                seen_trt_sigs.add(v_sig)
-                v_cv = list(candidate_meta[0]["cost_vec"])
-                candidates_graphs.append(v_graph)
-                # Keep trt_variants order at the front of struct_graphs so the
-                # combined variant (trt_variants[0]) remains the precision base.
-                struct_graphs.insert(
-                    trt_struct_insert_idx,
-                    (v_graph, v_cv, set(base_w_names) | set(site_recipes.keys()) | set(extra_outer_weights.keys())),
-                )
-                trt_struct_insert_idx += 1
-                v_meta: dict[str, Any] = {
-                    "is_baseline": False,
-                    "cost_vec": v_cv,
-                    "exact": v_tag != "gelu_erf_to_tanh",
-                    "expansions": 0,
-                    "trt_structural": v_tag,
-                }
-                if portable:
-                    v_meta["dialect"] = "fp32_struct"
-                candidate_meta.append(v_meta)
 
         if effective_max_k > 1 and effective_enable_precision and resolved_prec_list:
             # Always emit precision candidates on base_graph first so structural

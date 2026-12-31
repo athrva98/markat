@@ -2777,7 +2777,7 @@ def _make_enode_cost_inner(
                 )
                 * dt_bytes
             )
-        elif enode.op in ("relu", "gelu", "silu", "sigmoid"):
+        elif enode.op in ("relu", "gelu", "gelu_tanh", "silu", "sigmoid"):
             out_n = _numel_from_shape(arg_shapes[0], bindings=resolved)
             flops = float(out_n)
             mem_bytes = 2.0 * float(out_n) * dt_bytes
@@ -5715,6 +5715,12 @@ def run_egraph_simplification(
                 elif enode.op == "gelu":
                     fx_n = gm.graph.call_function(
                         torch.nn.functional.gelu, (child_vals[0],)
+                    )
+                elif enode.op == "gelu_tanh":
+                    fx_n = gm.graph.call_function(
+                        torch.nn.functional.gelu,
+                        (child_vals[0],),
+                        {"approximate": "tanh"},
                     )
                 elif enode.op == "silu":
                     fx_n = gm.graph.call_function(

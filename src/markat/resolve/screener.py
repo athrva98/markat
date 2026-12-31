@@ -141,6 +141,13 @@ def _recipe_to_enode_and_inputs(
             int(recipe.params.get("axis", 0)),
             bool(recipe.params.get("qdq_safe", True)),
         )
+    elif op == "w_dw_slice":
+        attrs = (
+            int(recipe.params["m_idx"]),
+            int(recipe.params["mult"]),
+        )
+    elif op == "w_conv_add_identity":
+        attrs = (int(recipe.params["groups"]),)
     elif op == "w_scale" and "axis" in recipe.params and len(tensors) == 2:
         w, s = tensors
         axis = int(recipe.params["axis"])

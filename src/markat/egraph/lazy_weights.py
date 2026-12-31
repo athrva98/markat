@@ -4,12 +4,13 @@
 """Symbolic lazy weight algebra and on-demand recipe evaluator (MKT-1801).
 
 During e-graph saturation, passes that synthesize new weights emit symbolic
-weight e-nodes instead of eagerly allocating tensors. All 20 operators in
+weight e-nodes instead of eagerly allocating tensors. All 23 operators in
 ``SYMBOLIC_WEIGHT_OPS`` (mirroring ``crates/markat-egraph/src/lazy_weights.rs``)
 are: ``w_ref``, ``w_cat``, ``w_scale``, ``w_bias_shift``, ``w_fold_bn``,
 ``w_svd_u``, ``w_svd_v``, ``w_block_diag``, ``w_reshape``, ``w_transpose``,
 ``w_matmul``, ``w_add``, ``w_sub``, ``w_mul``, ``w_div``, ``w_neg``,
-``w_cast_fp16``, ``w_cast_bf16``, ``w_quant_int8``, and ``w_quant_int8_scale``.
+``w_cast_fp16``, ``w_cast_bf16``, ``w_quant_int8``, ``w_quant_int8_scale``,
+``w_dw_slice``, ``w_conv_pad_sum``, and ``w_conv_add_identity``.
 This module provides:
 
 1. ``SYMBOLIC_WEIGHT_OPS`` and :func:`propagate_weight_meta` — exact Python
@@ -54,6 +55,9 @@ SYMBOLIC_WEIGHT_OPS: frozenset[str] = frozenset(
         "w_cast_bf16",
         "w_quant_int8",
         "w_quant_int8_scale",
+        "w_dw_slice",
+        "w_conv_pad_sum",
+        "w_conv_add_identity",
     }
 )
 
@@ -224,6 +228,90 @@ def _propagate_w_bias_shift(
                     out,
                     "shape conflict: w_bias_shift delta is not broadcastable to bias",
                 )
+
+
+def _propagate_w_dw_slice(
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 1:
+        _set_conflict(out, "shape conflict: w_dw_slice requires 1 operand (w)")
+        return
+    if len(node.attrs) != 2 or not _is_concrete_int(node.attrs[0]) or not _is_concrete_int(node.attrs[1]):
+        _set_conflict(out, "shape conflict: w_dw_slice requires integer (m_idx, mult) attrs")
+        return
+    m_idx, mult = int(node.attrs[0]), int(node.attrs[1])
+    if mult < 2 or m_idx < 0 or m_idx >= mult:
+        _set_conflict(out, "shape conflict: w_dw_slice invalid (m_idx, mult)")
+        return
+    w_meta = child_metas[0]
+    if w_meta is not None and w_meta.shape is not None:
+        if len(w_meta.shape) not in (1, 4):
+            _set_conflict(out, "shape conflict: w_dw_slice expects 1D or 4D weight")
+            return
+        dim0 = w_meta.shape[0]
+        if not _is_concrete_int(dim0) or int(dim0) <= 0 or int(dim0) % mult != 0:
+            _set_conflict(out, "shape conflict: w_dw_slice dim 0 must be positive multiple of mult")
+            return
+        next_shape = list(w_meta.shape)
+        next_shape[0] = int(dim0) // mult
+        out.shape = tuple(next_shape)
+
+
+def _propagate_w_conv_pad_sum(
+    child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 2:
+        _set_conflict(out, "shape conflict: w_conv_pad_sum requires 2 operands (w1, w2)")
+        return
+    w1, w2 = child_metas[0], child_metas[1]
+    if w1 is None or w2 is None or w1.shape is None or w2.shape is None:
+        return
+    if len(w1.shape) != 4 or len(w2.shape) != 4:
+        _set_conflict(out, "shape conflict: w_conv_pad_sum expects 4D weights")
+        return
+    if w1.shape[0] != w2.shape[0] or w1.shape[1] != w2.shape[1]:
+        _set_conflict(out, "shape conflict: w_conv_pad_sum channel dimensions must match")
+        return
+    kh1, kw1, kh2, kw2 = w1.shape[2], w1.shape[3], w2.shape[2], w2.shape[3]
+    if not all(_is_concrete_int(d) for d in (kh1, kw1, kh2, kw2)):
+        _set_conflict(out, "shape conflict: w_conv_pad_sum requires concrete kernel sizes")
+        return
+    ikh1, ikw1, ikh2, ikw2 = int(kh1), int(kw1), int(kh2), int(kw2)
+    if any(d <= 0 or d % 2 == 0 for d in (ikh1, ikw1, ikh2, ikw2)):
+        _set_conflict(out, "shape conflict: w_conv_pad_sum requires positive odd kernel sizes")
+        return
+    out.shape = (w1.shape[0], w1.shape[1], max(ikh1, ikh2), max(ikw1, ikw2))
+
+
+def _propagate_w_conv_add_identity(
+    node: ENode, child_metas: Sequence[ClassMeta | None], out: ClassMeta
+) -> None:
+    if len(child_metas) != 1:
+        _set_conflict(out, "shape conflict: w_conv_add_identity requires 1 operand (w)")
+        return
+    if node.attrs:
+        if not _is_concrete_int(node.attrs[0]) or int(node.attrs[0]) < 1:
+            _set_conflict(out, "shape conflict: w_conv_add_identity groups must be integer >= 1")
+            return
+        groups = int(node.attrs[0])
+    else:
+        groups = 1
+    w_meta = child_metas[0]
+    if w_meta is not None and w_meta.shape is not None:
+        if len(w_meta.shape) != 4:
+            _set_conflict(out, "shape conflict: w_conv_add_identity expects 4D weight")
+            return
+        if not all(_is_concrete_int(d) for d in w_meta.shape):
+            _set_conflict(out, "shape conflict: w_conv_add_identity requires concrete shape")
+            return
+        out_c, in_c_per_g, kh, kw = (int(d) for d in w_meta.shape)
+        if kh <= 0 or kw <= 0 or kh % 2 == 0 or kw % 2 == 0:
+            _set_conflict(out, "shape conflict: w_conv_add_identity requires positive odd kernel sizes")
+            return
+        if out_c != in_c_per_g * groups:
+            _set_conflict(out, "shape conflict: w_conv_add_identity requires out_c == in_c_per_g * groups")
+            return
+        out.shape = tuple(w_meta.shape)
 
 
 def _propagate_w_fold_bn(
@@ -688,6 +776,12 @@ def propagate_weight_meta(
         _propagate_w_cast("w_cast_bf16", "torch.bfloat16", child_metas, out)
     elif node.op in ("w_quant_int8", "w_quant_int8_scale"):
         _propagate_w_quant_int8(node, child_metas, out)
+    elif node.op == "w_dw_slice":
+        _propagate_w_dw_slice(node, child_metas, out)
+    elif node.op == "w_conv_pad_sum":
+        _propagate_w_conv_pad_sum(child_metas, out)
+    elif node.op == "w_conv_add_identity":
+        _propagate_w_conv_add_identity(node, child_metas, out)
 
     if base_meta is not None:
         out.merge_from(base_meta)
@@ -909,6 +1003,53 @@ class WeightRecipeEvaluator:
             if op == "w_mul":
                 return lhs * rhs
             return lhs / rhs
+
+        if op == "w_dw_slice":
+            if len(node.args) != 1 or len(node.attrs) != 2:
+                raise ValueError("w_dw_slice requires 1 operand and (m_idx, mult) attrs")
+            m_idx, mult = int(node.attrs[0]), int(node.attrs[1])
+            w = eval_child(node.args[0])
+            if w.ndim not in (1, 4) or mult < 2 or m_idx < 0 or m_idx >= mult or w.shape[0] % mult != 0:
+                raise ValueError(f"w_dw_slice invalid shape {tuple(w.shape)} or (m_idx={m_idx}, mult={mult})")
+            return w[m_idx::mult].detach().contiguous().clone()
+
+        if op == "w_conv_pad_sum":
+            if len(node.args) != 2:
+                raise ValueError("w_conv_pad_sum requires exactly 2 operands")
+            w1 = eval_child(node.args[0])
+            w2 = eval_child(node.args[1]).to(dtype=w1.dtype, device=w1.device)
+            if w1.ndim != 4 or w2.ndim != 4 or w1.shape[:2] != w2.shape[:2]:
+                raise ValueError(f"w_conv_pad_sum incompatible shapes {tuple(w1.shape)} vs {tuple(w2.shape)}")
+            tkh = max(int(w1.shape[2]), int(w2.shape[2]))
+            tkw = max(int(w1.shape[3]), int(w2.shape[3]))
+
+            def _center_pad(t: torch.Tensor) -> torch.Tensor:
+                kh, kw = int(t.shape[2]), int(t.shape[3])
+                if kh == tkh and kw == tkw:
+                    return t
+                ph = (tkh - kh) // 2
+                pw = (tkw - kw) // 2
+                return torch.nn.functional.pad(t, (pw, tkw - kw - pw, ph, tkh - kh - ph))
+
+            return (_center_pad(w1) + _center_pad(w2)).contiguous()
+
+        if op == "w_conv_add_identity":
+            if len(node.args) != 1:
+                raise ValueError("w_conv_add_identity requires exactly 1 operand")
+            groups = int(node.attrs[0]) if node.attrs else 1
+            w = eval_child(node.args[0])
+            if w.ndim != 4:
+                raise ValueError(f"w_conv_add_identity expects 4D weight, got {w.ndim}D")
+            out_c, in_c_per_g, kh, kw = (int(d) for d in w.shape)
+            if kh % 2 == 0 or kw % 2 == 0 or out_c != in_c_per_g * groups:
+                raise ValueError(
+                    f"w_conv_add_identity invalid kernel/groups for shape {tuple(w.shape)}, groups={groups}"
+                )
+            id_k = torch.zeros_like(w)
+            cy, cx = kh // 2, kw // 2
+            for ch in range(out_c):
+                id_k[ch, ch % in_c_per_g, cy, cx] = 1.0
+            return (w + id_k).contiguous()
 
         raise ValueError(f"Unsupported symbolic weight op: {op!r}")
 

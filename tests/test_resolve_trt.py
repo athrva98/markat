@@ -937,3 +937,131 @@ def test_trt_structural_variants_survive_pruning_and_beat_generic_fp32_struct() 
     )
     assert seeds[0] == {"g0": 2}
 
+
+def test_trt_qdq_helpers_adjust_providers_and_disk_backed_analytical_stage1(
+    tmp_path: Path,
+) -> None:
+    """Cover Q/DQ detection, adjust_trt_providers_for_model, analytical Stage-1, and disk-backed TRT."""
+    from markat.resolve.trt import (
+        adjust_trt_providers_for_model,
+        build_analytical_trt_stage1,
+        onnx_has_explicit_qdq,
+        ponnx_has_int8_qdq_candidates,
+    )
+
+    # onnx_has_explicit_qdq: bytes, missing path, Q-only, DQ-only, nested subgraph, function.
+    q_only = _make_model([helper.make_node("QuantizeLinear", ["x", "s", "z"], ["y"])])
+    assert onnx_has_explicit_qdq(q_only) is False
+    assert onnx_has_explicit_qdq(q_only.SerializeToString()) is False
+    assert onnx_has_explicit_qdq(tmp_path / "does_not_exist.onnx") is False
+
+    dq_only = _make_model([helper.make_node("DequantizeLinear", ["x", "s", "z"], ["y"])])
+    assert onnx_has_explicit_qdq(dq_only) is False
+
+    sub_g = helper.make_graph(
+        [
+            helper.make_node("QuantizeLinear", ["x", "s", "z"], ["qx"]),
+            helper.make_node("DequantizeLinear", ["qx", "s", "z"], ["dx"]),
+        ],
+        "sub_qdq",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("dx", TensorProto.FLOAT, [1, 4])],
+    )
+    if_qdq = _make_model([helper.make_node("If", ["cond"], ["y"], then_branch=sub_g, else_branch=sub_g)])
+    assert onnx_has_explicit_qdq(if_qdq) is True
+
+    func_qdq = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("CustomOp", ["x"], ["y"], domain="custom.dom")],
+            "func_qdq_g",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom.dom", 1)],
+        functions=[
+            helper.make_function(
+                "custom.dom",
+                "CustomOp",
+                ["x"],
+                ["y"],
+                [
+                    helper.make_node("QuantizeLinear", ["x", "s", "z"], ["qx"]),
+                    helper.make_node("DequantizeLinear", ["qx", "s", "z"], ["y"]),
+                ],
+                [helper.make_opsetid("", 17)],
+            )
+        ],
+    )
+    assert onnx_has_explicit_qdq(func_qdq) is True
+
+    # adjust_trt_providers_for_model with non-TRT entry, string TRT, and QDQ vs non-QDQ.
+    passthru = adjust_trt_providers_for_model(
+        ["TensorrtExecutionProvider", "CPUExecutionProvider"], q_only
+    )
+    assert passthru == ["TensorrtExecutionProvider", "CPUExecutionProvider"]
+
+    from markat.ponnx.schema import CHOICE_SITE_OP
+
+    # ponnx_has_int8_qdq_candidates: invalid JSON meta + QDQ graph op fallback.
+    bad_meta_node = helper.make_node(
+        CHOICE_SITE_OP,
+        ["in0"],
+        ["out0"],
+        domain=PONNX_DOMAIN,
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[sub_g],
+        candidate_meta_json=[b"{not-json"],
+    )
+    pm_qdq_graph = helper.make_model(
+        helper.make_graph(
+            [bad_meta_node],
+            "pm_qdq",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert ponnx_has_int8_qdq_candidates(pm_qdq_graph) is True
+
+    # build_analytical_trt_stage1 fallback branches (candidates_by_group + empty pool).
+    dummy = _make_model([helper.make_node("Relu", ["x"], ["y"])])
+    s1_cb = build_analytical_trt_stage1(["g0", "g1"], None, None, candidates_by_group={"g0": [dummy, dummy]})
+    assert s1_cb.rankings["g0"] == [0, 1]
+    assert s1_cb.rankings["g1"] == [0]
+    assert s1_cb.winner_choices == {"g0": 0, "g1": 0}
+
+    # Disk-backed resolve_ponnx(..., backend="trt") hits analytical Stage-1 branch in pipeline.py.
+    node_db = make_choice_site_node(
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[dummy.graph, dummy.graph],
+        candidate_meta=[{"is_baseline": True}, {"precision": "fp16", "precision_source": "baseline"}],
+        inputs=["in0"],
+        outputs=["out0"],
+    )
+    pm_db = helper.make_model(
+        helper.make_graph(
+            [node_db],
+            "pm_db",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    res_db = resolve_ponnx(
+        pm_db,
+        backend="trt",
+        oracle=_FakeTrtOracle(),
+        cache=TimingCache(),
+        budget=4,
+        initial_iters=1,
+        max_iters=2,
+        warmup_iters=0,
+        disk_backed_threshold_bytes=0,
+    )
+    assert res_db.stage1_result.rounds_run == {}
+
+

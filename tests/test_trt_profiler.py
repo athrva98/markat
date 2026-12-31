@@ -943,3 +943,15 @@ def test_profiler_int8_auto_detect_and_gelu_fp32_conv_classifiers(tmp_path: Path
     assert _MockBuilderFlag.INT8 in captured_flags
     assert "ort note" in qdq_rep.notes
 
+
+def test_load_nsys_strings_without_string_ids_table() -> None:
+    import sqlite3
+    from markat.benchmark.trt_profiler import _load_nsys_strings
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        assert _load_nsys_strings(conn) == {}
+    finally:
+        conn.close()
+
+
