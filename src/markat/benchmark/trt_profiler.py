@@ -32,6 +32,8 @@ BOTTLENECK_CATEGORIES: frozenset[str] = frozenset(
     {
         "REFORMAT_THRASH",
         "CAST_FUSION_BARRIER",
+        "GELU_ERF_CAST_BARRIER",
+        "FP32_FALLBACK_CONV",
         "UNFUSED_ATTENTION",
         "UNFUSED_HORIZONTAL_GEMM",
         "NORM_BARRIER",
@@ -126,6 +128,7 @@ class TrtModelProfileReport:
     compute_capability: str = ""
     tensorrt_version: str = ""
     fp16_enabled: bool = True
+    int8_enabled: bool = False
     cupti_collector: str = "none"
     total_layer_ms: float = 0.0
     total_kernel_ms: float = 0.0
@@ -149,6 +152,7 @@ class TrtModelProfileReport:
             "compute_capability": self.compute_capability,
             "tensorrt_version": self.tensorrt_version,
             "fp16_enabled": bool(self.fp16_enabled),
+            "int8_enabled": bool(self.int8_enabled),
             "cupti_collector": self.cupti_collector,
             "total_layer_ms": float(self.total_layer_ms),
             "total_kernel_ms": float(self.total_kernel_ms),
@@ -526,6 +530,62 @@ def classify_trt_bottlenecks(
             )
         )
 
+    gelu_erf_layers = [
+        layer
+        for layer in layers
+        if layer.time_ms > 0.0
+        and (
+            ("erf" in layer.name.lower() and "cast" in layer.name.lower())
+            or "f16f16_f16f32_f32" in layer.tactic_name.lower()
+        )
+    ]
+    gelu_erf_ms = sum(layer.time_ms for layer in gelu_erf_layers)
+    if gelu_erf_layers and _pct(gelu_erf_ms) >= cast_threshold_pct:
+        findings.append(
+            BottleneckFinding(
+                category="GELU_ERF_CAST_BARRIER",
+                severity_ms=gelu_erf_ms,
+                pct_total=_pct(gelu_erf_ms),
+                evidence=(
+                    f"{len(gelu_erf_layers)} Myelin Erf/Cast or FP32-output GEMM fusion layers "
+                    f"consume {gelu_erf_ms:.3f} ms ({_pct(gelu_erf_ms):.1f}%)"
+                ),
+                suggested_rule_family="gelu_exact_to_gelu_tanh FP16-native lowering (#783)",
+                layer_names=tuple(layer.name for layer in gelu_erf_layers[:10]),
+            )
+        )
+
+    if fp16_enabled:
+        fp32_conv_layers = [
+            layer
+            for layer in layers
+            if layer.time_ms > 0.0
+            and any(h in layer.layer_type.lower() for h in ("caskconvolution", "convolution"))
+            and (
+                "f32f32_f32" in layer.tactic_name.lower()
+                or (
+                    layer.input_formats
+                    and layer.output_formats
+                    and all("float" in fmt.lower() or "fp32" in fmt.lower() for fmt in (*layer.input_formats, *layer.output_formats))
+                )
+            )
+        ]
+        fp32_conv_ms = sum(layer.time_ms for layer in fp32_conv_layers)
+        if fp32_conv_layers and _pct(fp32_conv_ms) >= cast_threshold_pct:
+            findings.append(
+                BottleneckFinding(
+                    category="FP32_FALLBACK_CONV",
+                    severity_ms=fp32_conv_ms,
+                    pct_total=_pct(fp32_conv_ms),
+                    evidence=(
+                        f"{len(fp32_conv_layers)} Conv layers fell back to FP32 despite FP16 enabled "
+                        f"({fp32_conv_ms:.3f} ms, {_pct(fp32_conv_ms):.1f}%)"
+                    ),
+                    suggested_rule_family="parallel-branch Conv2d reparameterization & FP16 Conv lowering (#783)",
+                    layer_names=tuple(layer.name for layer in fp32_conv_layers[:10]),
+                )
+            )
+
     unfused_attn_layers = [
         layer
         for layer in layers
@@ -558,6 +618,10 @@ def classify_trt_bottlenecks(
     if len(gemm_layers) >= 2:
         gemm_ms = sum(layer.time_ms for layer in gemm_layers)
         if _pct(gemm_ms) >= 5.0:
+            pair_groups: dict[tuple[str, tuple[str, ...]], int] = defaultdict(int)
+            for gl in gemm_layers:
+                pair_groups[(gl.precision, gl.input_formats)] += 1
+            sibling_count = sum(cnt for cnt in pair_groups.values() if cnt >= 2)
             findings.append(
                 BottleneckFinding(
                     category="UNFUSED_HORIZONTAL_GEMM",
@@ -565,7 +629,8 @@ def classify_trt_bottlenecks(
                     pct_total=_pct(gemm_ms),
                     evidence=(
                         f"{len(gemm_layers)} separate GEMM/MatMul layers total {gemm_ms:.3f} ms "
-                        f"({_pct(gemm_ms):.1f}%); inspect shared-input QKV / SwiGLU gate+up pairs"
+                        f"({_pct(gemm_ms):.1f}%; {sibling_count} share precision/layout signatures); "
+                        "inspect shared-input QKV / SwiGLU gate+up pairs"
                     ),
                     suggested_rule_family="horizontal QKV & SwiGLU gate+up MatMul packing (#783)",
                     layer_names=tuple(layer.name for layer in gemm_layers[:10]),
@@ -728,17 +793,29 @@ def collect_cupti_activity(
     return [], "none", notes
 
 
+def _onnx_file_has_qdq(path: Path) -> bool:
+    import onnx
+
+    model = onnx.load(str(path), load_external_data=False)
+    for node in model.graph.node:
+        if node.op_type in ("QuantizeLinear", "DequantizeLinear"):
+            return True
+    return False
+
+
 def profile_onnx_trt(
     onnx_path: Path | str,
     feed: Mapping[str, Any],
     *,
     model_key: str = "",
     fp16_enable: bool = True,
+    int8_enable: bool | None = None,
     layer_norm_fp32_fallback: bool = False,
     warmup_iters: int = 5,
     profile_iters: int = 10,
     nsys_sqlite_path: Path | str | None = None,
     ort_trt_p50_ms: float = 0.0,
+    extra_notes: Sequence[str] = (),
 ) -> TrtModelProfileReport:
     """Build an instrumented TensorRT 10 engine and capture ``IEngineInspector`` + ``IProfiler`` + CUPTI."""
     path = Path(onnx_path)
@@ -748,6 +825,14 @@ def profile_onnx_trt(
     import numpy as np
     import tensorrt as trt
     import torch
+
+    if int8_enable is None:
+        try:
+            wants_int8 = _onnx_file_has_qdq(path)
+        except Exception:
+            wants_int8 = False
+    else:
+        wants_int8 = bool(int8_enable)
 
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -761,8 +846,12 @@ def profile_onnx_trt(
 
     config = builder.create_builder_config()
     config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
-    if fp16_enable and builder.platform_has_fast_fp16:
+    effective_fp16 = bool(fp16_enable and builder.platform_has_fast_fp16)
+    if effective_fp16:
         config.set_flag(trt.BuilderFlag.FP16)
+    effective_int8 = bool(wants_int8 and getattr(builder, "platform_has_fast_int8", False))
+    if effective_int8:
+        config.set_flag(trt.BuilderFlag.INT8)
     if layer_norm_fp32_fallback:
         config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
 
@@ -844,12 +933,16 @@ def profile_onnx_trt(
         major, minor = torch.cuda.get_device_capability(0)
         cc_str = f"{major}.{minor}"
 
+    if extra_notes:
+        notes.extend(str(n) for n in extra_notes)
+
     return TrtModelProfileReport(
         model_key=model_key or path.stem,
         gpu_name=gpu_name,
         compute_capability=cc_str,
         tensorrt_version=str(trt.__version__),
-        fp16_enabled=bool(fp16_enable),
+        fp16_enabled=effective_fp16,
+        int8_enabled=effective_int8,
         cupti_collector=collector_name,
         total_layer_ms=total_layer_ms,
         total_kernel_ms=total_kernel_ms,

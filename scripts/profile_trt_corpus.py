@@ -111,6 +111,7 @@ def _report_from_dict(data: Mapping[str, Any]) -> TrtModelProfileReport:
         compute_capability=str(data.get("compute_capability", "")),
         tensorrt_version=str(data.get("tensorrt_version", "")),
         fp16_enabled=bool(data.get("fp16_enabled", True)),
+        int8_enabled=bool(data.get("int8_enabled", False)),
         cupti_collector=str(data.get("cupti_collector", "none")),
         total_layer_ms=float(data.get("total_layer_ms", 0.0)),
         total_kernel_ms=float(data.get("total_kernel_ms", 0.0)),
@@ -163,6 +164,7 @@ def aggregate_profile_reports(reports: Sequence[TrtModelProfileReport]) -> dict[
                 "gpu_name": r.gpu_name,
                 "tensorrt_version": r.tensorrt_version,
                 "fp16_enabled": r.fp16_enabled,
+                "int8_enabled": r.int8_enabled,
                 "cupti_collector": r.cupti_collector,
                 "total_layer_ms": r.total_layer_ms,
                 "ort_trt_p50_ms": r.ort_trt_p50_ms,
@@ -224,31 +226,47 @@ def _measure_ort_trt_p50_ms(
     feed: Mapping[str, Any],
     *,
     fp16_enable: bool,
+    int8_enable: bool = False,
     warmup_iters: int,
     timed_iters: int,
 ) -> float:
+    import os
+    import site
     import statistics
     import time
+
+    # Ensure tensorrt_libs is visible to ORT's libonnxruntime_providers_tensorrt.so.
+    lib_dirs: list[str] = []
+    for base in (*site.getsitepackages(), site.getusersitepackages(), *sys.path):
+        bp = Path(base)
+        if not bp.is_dir():
+            continue
+        for sub in ("tensorrt_libs", "tensorrt"):
+            cand = bp / sub
+            if cand.is_dir():
+                lib_dirs.append(str(cand))
+    if lib_dirs:
+        prev_ld = os.environ.get("LD_LIBRARY_PATH", "")
+        merged_ld = ":".join(list(dict.fromkeys(lib_dirs)) + ([prev_ld] if prev_ld else []))
+        os.environ["LD_LIBRARY_PATH"] = merged_ld
+
     import onnxruntime as ort
 
     so = ort.SessionOptions()
     so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     with tempfile.TemporaryDirectory(prefix="markat_trt_prof_cache_") as cache_dir:
+        trt_opts: dict[str, Any] = {
+            "trt_fp16_enable": bool(fp16_enable),
+            "trt_timing_cache_enable": True,
+            "trt_timing_cache_path": cache_dir,
+            "trt_engine_cache_enable": False,
+        }
+        if int8_enable:
+            trt_opts["trt_int8_enable"] = True
         sess = ort.InferenceSession(
             str(onnx_path),
             sess_options=so,
-            providers=[
-                (
-                    "TensorrtExecutionProvider",
-                    {
-                        "trt_fp16_enable": bool(fp16_enable),
-                        "trt_timing_cache_enable": True,
-                        "trt_timing_cache_path": cache_dir,
-                        "trt_engine_cache_enable": False,
-                    },
-                ),
-                "CPUExecutionProvider",
-            ],
+            providers=[("TensorrtExecutionProvider", trt_opts)],
         )
         run_feed = {inp.name: np.asarray(feed[inp.name]) for inp in sess.get_inputs()}
         for _ in range(max(0, warmup_iters)):
@@ -339,20 +357,24 @@ def _cmd_manifest(args: argparse.Namespace) -> int:
                     key, model_obj, ex_inputs, export_dir
                 )
                 ort_p50 = 0.0
+                extra_notes: list[str] = []
                 if args.include_ort_p50:
                     try:
+                        from markat.benchmark.trt_profiler import _onnx_file_has_qdq
+
+                        has_qdq = _onnx_file_has_qdq(onnx_path)
                         ort_p50 = _measure_ort_trt_p50_ms(
                             onnx_path,
                             feed,
                             fp16_enable=not args.fp32,
+                            int8_enable=has_qdq,
                             warmup_iters=args.warmup_iters,
                             timed_iters=args.profile_iters,
                         )
                     except Exception as ort_exc:
-                        print(
-                            f"WARN ort_trt_p50_ms skipped for {key}: {type(ort_exc).__name__}: {ort_exc}",
-                            flush=True,
-                        )
+                        ort_msg = f"ort_trt_p50_ms unavailable: {type(ort_exc).__name__}: {ort_exc}"
+                        extra_notes.append(ort_msg)
+                        print(f"WARN {ort_msg} ({key})", flush=True)
                 print(f"PROFILING {key} ...", flush=True)
                 report = profile_onnx_trt(
                     onnx_path,
@@ -362,6 +384,7 @@ def _cmd_manifest(args: argparse.Namespace) -> int:
                     warmup_iters=args.warmup_iters,
                     profile_iters=args.profile_iters,
                     ort_trt_p50_ms=ort_p50,
+                    extra_notes=extra_notes,
                 )
                 report.write_json(out_file)
                 print(

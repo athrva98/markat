@@ -329,6 +329,7 @@ def test_profile_onnx_trt_with_mocked_tensorrt_and_cuda(tmp_path: Path) -> None:
     class _FakeBuilderFlag:
         FP16 = 0
         OBEY_PRECISION_CONSTRAINTS = 1
+        INT8 = 2
 
     class _FakeVerbosity:
         DETAILED = 2
@@ -383,6 +384,7 @@ def test_profile_onnx_trt_with_mocked_tensorrt_and_cuda(tmp_path: Path) -> None:
 
     class _FakeBuilder:
         platform_has_fast_fp16 = True
+        platform_has_fast_int8 = True
 
         def __init__(self, _log: Any) -> None:
             pass
@@ -744,4 +746,197 @@ def test_dispatch_colab_profiler_and_manifest_mode(tmp_path: Path) -> None:
     assert rc == 0
     saved = json.loads((tmp_path / "prof_out" / "tiny_lin.json").read_text(encoding="utf-8"))
     assert saved["ort_trt_p50_ms"] == pytest.approx(2.1)
+
+
+def test_profiler_int8_auto_detect_and_gelu_fp32_conv_classifiers(tmp_path: Path) -> None:
+    import onnx
+    from onnx import TensorProto, helper
+    from markat.benchmark.trt_profiler import _onnx_file_has_qdq, profile_onnx_trt
+
+    # 1. GELU_ERF_CAST_BARRIER & FP32_FALLBACK_CONV classification
+    layers = [
+        TrtLayerProfile(
+            name="__myl_FcMulCastErfCastAddMulMul_myl13_22",
+            layer_type="fusion",
+            precision="",
+            tactic_name="sm75_xmma_gemm_f16f16_f16f32_f32_nn",
+            input_formats=("Half",),
+            output_formats=("Half",),
+            time_ms=2.0,
+        ),
+        TrtLayerProfile(
+            name="site_0015_conv",
+            layer_type="CaskConvolution",
+            precision="Convolution",
+            tactic_name="sm70_xmma_fprop_implicit_gemm_f32f32_f32_nchw",
+            input_formats=("Float",),
+            output_formats=("Float",),
+            time_ms=6.0,
+        ),
+        TrtLayerProfile(
+            name="MatMul_a",
+            layer_type="gemm",
+            precision="FP16",
+            input_formats=("Half",),
+            output_formats=("Half",),
+            time_ms=1.0,
+        ),
+        TrtLayerProfile(
+            name="MatMul_b",
+            layer_type="gemm",
+            precision="FP16",
+            input_formats=("Half",),
+            output_formats=("Half",),
+            time_ms=1.0,
+        ),
+    ]
+    findings = classify_trt_bottlenecks(layers, (), fp16_enabled=True)
+    by_cat = {f.category: f for f in findings}
+    assert "GELU_ERF_CAST_BARRIER" in by_cat
+    assert "FP32_FALLBACK_CONV" in by_cat
+    assert "UNFUSED_HORIZONTAL_GEMM" in by_cat
+    assert "2 share precision/layout signatures" in by_cat["UNFUSED_HORIZONTAL_GEMM"].evidence
+
+    # When FP16 is disabled, FP32_FALLBACK_CONV must not fire.
+    fp32_cats = {f.category for f in classify_trt_bottlenecks(layers, (), fp16_enabled=False)}
+    assert "FP32_FALLBACK_CONV" not in fp32_cats
+
+    # 2. QDQ auto-detection + int8_enabled round-trip through JSON & _report_from_dict
+    qdq_path = tmp_path / "qdq.onnx"
+    qdq_model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("QuantizeLinear", ["x", "s", "zp"], ["xq"])],
+            "q",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("xq", TensorProto.INT8, [1, 4])],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    qdq_path.write_bytes(qdq_model.SerializeToString())
+    assert _onnx_file_has_qdq(qdq_path) is True
+
+    rep = TrtModelProfileReport(model_key="qdq", fp16_enabled=True, int8_enabled=True, total_layer_ms=1.0)
+    rep_dict = rep.to_dict()
+    assert rep_dict["int8_enabled"] is True
+    loaded = corpus._report_from_dict(rep_dict)
+    assert loaded.int8_enabled is True
+    # Backward compatibility when int8_enabled is absent in older JSONs.
+    del rep_dict["int8_enabled"]
+    assert corpus._report_from_dict(rep_dict).int8_enabled is False
+
+    # 3. profile_onnx_trt auto-enables BuilderFlag.INT8 on QDQ models
+    captured_flags: list[int] = []
+
+    class _MockLogger:
+        WARNING = 2
+
+        def __init__(self, _lvl: int) -> None:
+            pass
+
+    class _MockNetFlag:
+        EXPLICIT_BATCH = 0
+
+    class _MockBuilderFlag:
+        FP16 = 1
+        INT8 = 2
+        OBEY_PRECISION_CONSTRAINTS = 4
+
+    class _MockConfig:
+        def __init__(self) -> None:
+            self.profiling_verbosity = None
+
+        def set_flag(self, flag: int) -> None:
+            captured_flags.append(flag)
+
+        def add_optimization_profile(self, _p: Any) -> None:
+            pass
+
+    class _MockNet:
+        num_inputs = 1
+
+        def get_input(self, _i: int) -> Any:
+            return types.SimpleNamespace(name="x")
+
+    class _MockBuilder:
+        platform_has_fast_fp16 = True
+        platform_has_fast_int8 = True
+
+        def __init__(self, _l: Any) -> None:
+            pass
+
+        def create_network(self, _f: int) -> Any:
+            return _MockNet()
+
+        def create_builder_config(self) -> Any:
+            return _MockConfig()
+
+        def create_optimization_profile(self) -> Any:
+            return types.SimpleNamespace(set_shape=lambda *_a: None)
+
+        def build_serialized_network(self, _n: Any, _c: Any) -> bytes:
+            return b"eng"
+
+    class _MockCtx:
+        def __init__(self) -> None:
+            self.profiler: Any = None
+
+        def set_input_shape(self, *_a: Any) -> None:
+            pass
+
+        def get_tensor_shape(self, _n: str) -> tuple[int, ...]:
+            return (1, 4)
+
+        def set_tensor_address(self, *_a: Any) -> None:
+            pass
+
+        def execute_async_v3(self, stream_handle: int = 0) -> None:
+            _ = stream_handle
+
+    class _MockEng:
+        num_io_tensors = 1
+
+        def create_engine_inspector(self) -> Any:
+            return types.SimpleNamespace(get_engine_information=lambda _f: json.dumps({"Layers": []}))
+
+        def create_execution_context(self) -> Any:
+            return _MockCtx()
+
+        def get_tensor_name(self, _i: int) -> str:
+            return "x"
+
+        def get_tensor_mode(self, _n: str) -> int:
+            return 0
+
+        def get_tensor_dtype(self, _n: str) -> Any:
+            return np.float32
+
+    fake_trt = types.SimpleNamespace(
+        __version__="10.16.0",
+        Logger=_MockLogger,
+        NetworkDefinitionCreationFlag=_MockNetFlag,
+        BuilderFlag=_MockBuilderFlag,
+        ProfilingVerbosity=types.SimpleNamespace(DETAILED=2),
+        LayerInformationFormat=types.SimpleNamespace(JSON=1),
+        TensorIOMode=types.SimpleNamespace(INPUT=0, OUTPUT=1),
+        IProfiler=type("_P", (), {}),
+        Builder=_MockBuilder,
+        OnnxParser=lambda _n, _l: types.SimpleNamespace(parse_from_file=lambda _p: True, num_errors=0),
+        Runtime=lambda _l: types.SimpleNamespace(deserialize_cuda_engine=lambda _b: _MockEng()),
+        nptype=lambda dt: dt,
+    )
+    fake_buf = types.SimpleNamespace(shape=(1, 4), to=lambda _d: fake_buf, data_ptr=lambda: 1)
+    with (
+        patch.dict(sys.modules, {"tensorrt": fake_trt}),
+        patch("torch.from_numpy", return_value=fake_buf),
+        patch("torch.cuda.Stream", return_value=types.SimpleNamespace(cuda_stream=0, synchronize=lambda: None)),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        qdq_rep = profile_onnx_trt(
+            qdq_path,
+            {"x": np.zeros((1, 4), dtype=np.float32)},
+            extra_notes=("ort note",),
+        )
+    assert qdq_rep.int8_enabled is True
+    assert _MockBuilderFlag.INT8 in captured_flags
+    assert "ort note" in qdq_rep.notes
 
