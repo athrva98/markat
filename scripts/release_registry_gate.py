@@ -2052,16 +2052,35 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 max_chunk_nodes=64,
             )
         else:
+            import torch
             import torch.nn as nn
 
             if isinstance(model, nn.Module):
                 model = model.cpu().eval()
+            calib_samples: list[tuple[Any, ...]] = []
+            if inputs:
+                base_tuple = tuple(inputs)
+                for s_idx in range(1, 4):
+                    gen = torch.Generator(device="cpu").manual_seed(1000 + s_idx)
+                    synth: list[Any] = []
+                    for item in base_tuple:
+                        if isinstance(item, torch.Tensor) and item.is_floating_point():
+                            mean = float(item.detach().float().mean().item()) if item.numel() > 0 else 0.0
+                            std = float(item.detach().float().std().item()) if item.numel() > 1 else 1.0
+                            std = std if std > 1e-6 else 1.0
+                            synth.append(
+                                (torch.randn(item.shape, generator=gen, dtype=torch.float32) * std + mean).to(item.dtype)
+                            )
+                        else:
+                            synth.append(item)
+                    calib_samples.append(tuple(synth))
             ponnx_model, _ = export_ponnx(
                 model,
                 inputs,
                 portable=True,
                 max_k=6,
                 num_workers=4,
+                calibration_data=calib_samples or None,
             )
         report = validate_ponnx(ponnx_model)
         if not report.valid:

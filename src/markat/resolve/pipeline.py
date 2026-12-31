@@ -61,6 +61,7 @@ from markat.resolve.trt import (
     DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
     extract_trt_boundary_seeds,
     is_trt_backend,
+    ponnx_has_int8_qdq_candidates,
     prune_trt_candidates,
     resolve_trt_cache_dir,
 )
@@ -416,6 +417,7 @@ def resolve_ponnx(
     min_cosine: float | None = None,
     trt_cache_dir: Path | str | None = None,
     trt_fp16_enable: bool = True,
+    trt_int8_enable: bool | None = None,
     trt_max_candidates_per_group: int | None = DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
     trt_prune_candidates: bool = True,
     fallback_to_cpu: bool = False,
@@ -502,6 +504,11 @@ def resolve_ponnx(
             _validate_caller_oracle_ep(oracle, canonical_ep)
             raw_oracle: RuntimeOracle = oracle
         elif use_trt:
+            resolved_trt_int8 = (
+                ponnx_has_int8_qdq_candidates(model)
+                if trt_int8_enable is None
+                else bool(trt_int8_enable)
+            )
             raw_oracle = create_oracle(
                 backend,
                 fallback_to_cpu=fallback_to_cpu,
@@ -509,6 +516,7 @@ def resolve_ponnx(
                 alpha=alpha,
                 trt_cache_dir=resolved_trt_dir,
                 trt_fp16_enable=trt_fp16_enable,
+                trt_int8_enable=resolved_trt_int8,
             )
         else:
             raw_oracle = create_oracle(backend, warmup_cv_threshold=0.1, alpha=alpha)

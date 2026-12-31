@@ -3408,8 +3408,7 @@ def _build_whole_site_int8_static_qdq_candidate(
         for inp, outer_name in zip(src_graph.input, act_input_names)
     }
 
-    dq_cache: dict[tuple[str, int], str] = {}
-    t_cache: dict[tuple[str, tuple[int, ...]], str] = {}
+    dq_cache: dict[tuple[str, int, tuple[int, ...] | None], str] = {}
     act_qdq_cache: dict[str, str] = {}
     dq_nodes: list[NodeProto] = []
     body_nodes: list[NodeProto] = []
@@ -3417,6 +3416,36 @@ def _build_whole_site_int8_static_qdq_candidate(
     w_counter = 0
     a_counter = 0
     asymmetric = qdq_symmetry in ("asymmetric_static", "symmetric_weight_asymmetric_act")
+
+    def _compute_act_scale_zp(
+        lo: float,
+        hi: float,
+        samples: Sequence[np.ndarray] | None = None,
+    ) -> tuple[float, np.ndarray]:
+        eff_lo, eff_hi = lo, hi
+        if samples is not None and len(samples) >= 4:
+            # Outlier-resistant 99.99% percentile activation range across multi-sample calibration.
+            chunks = [
+                np.abs(np.asarray(s, dtype=np.float32).ravel())
+                for s in samples
+                if np.asarray(s).size > 0 and np.isfinite(np.asarray(s, dtype=np.float32)).all()
+            ]
+            if chunks:
+                flat_abs = np.concatenate(chunks)
+                if flat_abs.size > 0:
+                    p_abs = float(np.percentile(flat_abs, 99.99))
+                    if math.isfinite(p_abs) and p_abs > 0.0:
+                        eff_lo = max(eff_lo, -p_abs)
+                        eff_hi = min(eff_hi, p_abs)
+        if asymmetric:
+            lo_a = min(eff_lo, 0.0)
+            hi_a = max(eff_hi, 0.0)
+            scale_val = max((hi_a - lo_a) / 255.0, 1e-8)
+            zp_arr = np.array(int(np.clip(round(-lo_a / scale_val), 0, 255)), dtype=np.uint8)
+        else:
+            scale_val = max(max(abs(eff_lo), abs(eff_hi)) / 127.0, 1e-8)
+            zp_arr = np.array(0, dtype=np.int8)
+        return scale_val, zp_arr
 
     for n_idx, orig in enumerate(src_graph.node):
         cloned = NodeProto()
@@ -3479,16 +3508,15 @@ def _build_whole_site_int8_static_qdq_candidate(
                                 hi_s = max(hi_s, float(sm.max()))
                         if not (math.isfinite(lo_s) and math.isfinite(hi_s)):
                             lo_s, hi_s = (act_ranges or {}).get(outer_a_name, (-1.0, 1.0))
-                        if asymmetric:
-                            lo_a = min(lo_s, 0.0)
-                            hi_a = max(hi_s, 0.0)
-                            a_scale_val = max((hi_a - lo_a) / 255.0, 1e-8)
-                            a_zp_arr = np.array(
-                                int(np.clip(round(-lo_a / a_scale_val), 0, 255)), dtype=np.uint8
-                            )
-                        else:
-                            a_scale_val = max(max(abs(lo_s), abs(hi_s)) / 127.0, 1e-8)
-                            a_zp_arr = np.array(0, dtype=np.int8)
+                        smoothed_list: list[np.ndarray] | None = None
+                        if len(sq_samples) >= 4:
+                            smoothed_list = [
+                                np.asarray(sample, dtype=np.float32) * inv_s_bcast
+                                for sample in sq_samples
+                                if np.asarray(sample).size > 0
+                                and np.isfinite(np.asarray(sample, dtype=np.float32)).all()
+                            ]
+                        a_scale_val, a_zp_arr = _compute_act_scale_zp(lo_s, hi_s, smoothed_list)
 
                         a_idx = a_counter
                         a_counter += 1
@@ -3555,18 +3583,35 @@ def _build_whole_site_int8_static_qdq_candidate(
                         )
                         recipe_table[sm_name] = sm_recipe
                         site_recipes[sm_name] = sm_recipe
+                        # Pre-transpose MatMul weights before quantization so DequantizeLinear
+                        # feeds MatMul directly without a fusion-breaking Transpose in between.
+                        if trans_entry is not None:
+                            t_perm = list(trans_entry[1])
+                            q_src_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_t_{idx}"
+                            t_recipe = WeightRecipe(
+                                op="w_transpose",
+                                inputs=(sm_name,),
+                                params={"perm": t_perm},
+                            )
+                            recipe_table[q_src_name] = t_recipe
+                            site_recipes[q_src_name] = t_recipe
+                            q_axis = 1
+                            num_channels = int(t.shape[t_perm[1]]) if len(t_perm) > 1 else int(t.shape[axis])
+                        else:
+                            q_src_name = sm_name
+                            q_axis = axis
+                            num_channels = int(t.shape[axis])
                         w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_q_{idx}"
                         w_scale_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_s_{idx}"
-                        q_params = {"axis": axis, "qdq_safe": True}
-                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(sm_name,), params=q_params)
-                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(sm_name,), params=q_params)
+                        q_params = {"axis": q_axis, "qdq_safe": True}
+                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(q_src_name,), params=q_params)
+                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(q_src_name,), params=q_params)
                         recipe_table[w_q_name] = q_recipe
                         site_recipes[w_q_name] = q_recipe
                         recipe_table[w_scale_name] = s_recipe
                         site_recipes[w_scale_name] = s_recipe
                         zp_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_zp"
                         dq_out_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_out"
-                        num_channels = int(t.shape[axis])
                         dq_nodes.extend(
                             [
                                 helper.make_node(
@@ -3583,26 +3628,11 @@ def _build_whole_site_int8_static_qdq_candidate(
                                     inputs=[w_q_name, w_scale_name, zp_name],
                                     outputs=[dq_out_name],
                                     name=f"{site_id}_c{cand_idx}_w{idx}_sqdq_dq",
-                                    axis=axis,
+                                    axis=q_axis,
                                 ),
                             ]
                         )
-                        if trans_entry is not None:
-                            t_idx = len(t_cache)
-                            t_out_name = f"{site_id}_c{cand_idx}_w{t_idx}_sq_t"
-                            dq_nodes.append(
-                                helper.make_node(
-                                    "Transpose",
-                                    inputs=[dq_out_name],
-                                    outputs=[t_out_name],
-                                    name=f"{site_id}_c{cand_idx}_w{t_idx}_sq_transpose",
-                                    perm=trans_entry[1],
-                                )
-                            )
-                            t_cache[(dq_out_name, tuple(trans_entry[1]))] = t_out_name
-                            cloned.input[1] = t_out_name
-                        else:
-                            cloned.input[1] = dq_out_name
+                        cloned.input[1] = dq_out_name
                         body_nodes.append(cloned)
                         continue
 
@@ -3612,15 +3642,12 @@ def _build_whole_site_int8_static_qdq_candidate(
                         a_idx = a_counter
                         a_counter += 1
                         lo, hi = (act_ranges or {}).get(outer_a_name, (-1.0, 1.0))
-                        if asymmetric:
-                            # Anchor 0.0 inside [lo, hi] so uint8 zp stays in-range and never clips hi.
-                            lo_a = min(lo, 0.0)
-                            hi_a = max(hi, 0.0)
-                            a_scale_val = max((hi_a - lo_a) / 255.0, 1e-8)
-                            a_zp_arr = np.array(int(np.clip(round(-lo_a / a_scale_val), 0, 255)), dtype=np.uint8)
-                        else:
-                            a_scale_val = max(max(abs(lo), abs(hi)) / 127.0, 1e-8)
-                            a_zp_arr = np.array(0, dtype=np.int8)
+                        raw_a_samples = (
+                            (act_samples.get(outer_a_name) or act_samples.get(a_name))
+                            if act_samples
+                            else None
+                        )
+                        a_scale_val, a_zp_arr = _compute_act_scale_zp(lo, hi, raw_a_samples)
                         a_s_name = f"{site_id}_c{cand_idx}_a{a_idx}_s"
                         a_zp_name = f"{site_id}_c{cand_idx}_a{a_idx}_zp"
                         a_q_name = f"{site_id}_c{cand_idx}_a{a_idx}_q"
@@ -3660,24 +3687,39 @@ def _build_whole_site_int8_static_qdq_candidate(
                         act_qdq_cache[a_name] = a_dq
                     cloned.input[0] = a_dq
 
-                    key = (w_name, axis)
+                    t_perm_key = tuple(trans_entry[1]) if trans_entry is not None else None
+                    q_axis = 1 if trans_entry is not None else axis
+                    key = (w_name, q_axis, t_perm_key)
                     dq_out_name = dq_cache.get(key)
                     if dq_out_name is None:
                         idx = w_counter
                         w_counter += 1
+                        if trans_entry is not None:
+                            t_perm = list(trans_entry[1])
+                            q_src_name = f"__ponnx_w_{site_id}_c{cand_idx}_sqdq_t_{idx}"
+                            t_recipe = WeightRecipe(
+                                op="w_transpose",
+                                inputs=(w_name,),
+                                params={"perm": t_perm},
+                            )
+                            recipe_table[q_src_name] = t_recipe
+                            site_recipes[q_src_name] = t_recipe
+                            num_channels = int(t.shape[t_perm[1]]) if len(t_perm) > 1 else int(t.shape[axis])
+                        else:
+                            q_src_name = w_name
+                            num_channels = int(t.shape[axis])
                         w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_sqdq_q_{idx}"
                         w_scale_name = f"__ponnx_w_{site_id}_c{cand_idx}_sqdq_s_{idx}"
                         zp_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_zp"
                         dq_out_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_out"
-                        params = {"axis": axis, "qdq_safe": True}
-                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(w_name,), params=params)
-                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(w_name,), params=params)
+                        params = {"axis": q_axis, "qdq_safe": True}
+                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(q_src_name,), params=params)
+                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(q_src_name,), params=params)
                         recipe_table[w_q_name] = q_recipe
                         site_recipes[w_q_name] = q_recipe
                         recipe_table[w_scale_name] = s_recipe
                         site_recipes[w_scale_name] = s_recipe
 
-                        num_channels = int(t.shape[axis])
                         dq_nodes.extend(
                             [
                                 helper.make_node(
@@ -3692,31 +3734,12 @@ def _build_whole_site_int8_static_qdq_candidate(
                                     inputs=[w_q_name, w_scale_name, zp_name],
                                     outputs=[dq_out_name],
                                     name=f"{site_id}_c{cand_idx}_w{idx}_sqdq_dq",
-                                    axis=axis,
+                                    axis=q_axis,
                                 ),
                             ]
                         )
                         dq_cache[key] = dq_out_name
-                    if trans_entry is not None:
-                        t_perm = tuple(trans_entry[1])
-                        t_key = (dq_out_name, t_perm)
-                        t_out_name = t_cache.get(t_key)
-                        if t_out_name is None:
-                            t_idx = len(t_cache)
-                            t_out_name = f"{site_id}_c{cand_idx}_w{t_idx}_sqdq_t"
-                            dq_nodes.append(
-                                helper.make_node(
-                                    "Transpose",
-                                    inputs=[dq_out_name],
-                                    outputs=[t_out_name],
-                                    name=f"{site_id}_c{cand_idx}_w{t_idx}_sqdq_transpose",
-                                    perm=trans_entry[1],
-                                )
-                            )
-                            t_cache[t_key] = t_out_name
-                        cloned.input[1] = t_out_name
-                    else:
-                        cloned.input[1] = dq_out_name
+                    cloned.input[1] = dq_out_name
         body_nodes.append(cloned)
 
     if not dq_nodes:
@@ -5581,7 +5604,7 @@ def export_ponnx(
                         act_input_names=act_input_names,
                         weight_names_set=src_weights,
                         act_ranges=site_act_ranges,
-                        qdq_symmetry=profile.qdq_symmetry,
+                        qdq_symmetry="symmetric_per_channel" if portable else profile.qdq_symmetry,
                         act_samples=site_act_samples if prec in ("int8_dynamic", "int8_static_qdq") else None,
                         extra_outer_weights=extra_outer_weights,
                     )

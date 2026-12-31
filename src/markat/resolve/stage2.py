@@ -633,6 +633,86 @@ def _check_model_safe(
         onnx.checker.check_model(str(tmp_onnx))
 
 
+def _extract_group_precision_map(graph: GraphProto) -> dict[str, dict[int, str]]:
+    """Return ``{group_id: {candidate_idx: precision_tag}}`` from ChoiceSite metadata."""
+    out: dict[str, dict[int, str]] = {}
+    for node in graph.node:
+        if node.op_type != CHOICE_SITE_OP or node.domain != PONNX_DOMAIN:
+            continue
+        group_id = next(
+            (attr.s.decode("utf-8") for attr in node.attribute if attr.name == "choice_group_id"),
+            "",
+        )
+        if not group_id or group_id in out:
+            continue
+        meta_attr = next(
+            (attr for attr in node.attribute if attr.name == "candidate_meta_json"),
+            None,
+        )
+        if meta_attr is None:
+            continue
+        g_map: dict[int, str] = {}
+        for idx, raw_meta in enumerate(meta_attr.strings):
+            try:
+                parsed = json.loads(raw_meta.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("precision"), str):
+                g_map[idx] = parsed["precision"]
+        if g_map:
+            out[group_id] = g_map
+    return out
+
+
+def _build_fp16_bisect_fallback(
+    seed: Mapping[str, int],
+    c_base: Mapping[str, int],
+    group_ids: Sequence[str],
+    group_prec_map: Mapping[str, Mapping[int, str]],
+    allowed_candidates_by_group: Mapping[str, Sequence[int]] | None,
+) -> dict[str, int] | None:
+    """When *seed* contains ``int8_static_qdq``, build an allowed FP16 fallback map."""
+    has_int8_qdq = any(
+        group_prec_map.get(gid, {}).get(int(seed.get(gid, 0))) == "int8_static_qdq"
+        for gid in group_ids
+    )
+    if not has_int8_qdq:
+        return None
+    fallback: dict[str, int] = dict(c_base)
+    changed_from_base = False
+    differs_from_seed = False
+    for gid in group_ids:
+        seed_idx = int(seed.get(gid, 0))
+        seed_prec = group_prec_map.get(gid, {}).get(seed_idx)
+        if seed_prec != "int8_static_qdq":
+            fallback[gid] = seed_idx
+            if fallback[gid] != int(c_base[gid]):
+                changed_from_base = True
+            continue
+        allowed_set = (
+            {int(i) for i in allowed_candidates_by_group[gid]}
+            if allowed_candidates_by_group is not None and gid in allowed_candidates_by_group
+            else None
+        )
+        fp16_idx = next(
+            (
+                idx
+                for idx, prec in sorted(group_prec_map.get(gid, {}).items())
+                if prec == "fp16" and (allowed_set is None or idx in allowed_set)
+            ),
+            None,
+        )
+        if fp16_idx is not None:
+            fallback[gid] = fp16_idx
+        if fallback[gid] != int(c_base[gid]):
+            changed_from_base = True
+        if fallback[gid] != seed_idx:
+            differs_from_seed = True
+    if not changed_from_base or not differs_from_seed:
+        return None
+    return fallback
+
+
 def _extract_baseline_prec_indices(graph: GraphProto) -> dict[str, int]:
     """Return first baseline-precision candidate index per choice group when metadata declares it."""
     baseline_prec_idx: dict[str, int] = {}
@@ -1419,6 +1499,8 @@ def _resolve_whole_graph_disk_backed(
         finally:
             workspace.remove_file(check_path)
 
+    group_prec_map = _extract_group_precision_map(ponnx_model.graph)
+
     def _try_bisect_fast_seed(seed: Mapping[str, int]) -> None:
         nonlocal best_choices, best_site_overrides, best_stats, bisect_probes_used
         if not parity_enabled or base_ref_outputs is None:
@@ -1426,9 +1508,24 @@ def _resolve_whole_graph_disk_backed(
         remaining = max_parity_bisect_probes - bisect_probes_used
         if remaining <= 0:
             return
+        bisect_base: Mapping[str, int] = c_base
+        fp16_fb = _build_fp16_bisect_fallback(
+            seed, c_base, group_ids, group_prec_map, allowed_candidates_by_group
+        )
+        if fp16_fb is not None and remaining > 1:
+            fb_key = _config_key(group_ids, fp16_fb)
+            if fb_key in bisect_probe_cache:
+                fb_ok = bisect_probe_cache[fb_key]
+            else:
+                bisect_probes_used += 1
+                remaining -= 1
+                fb_ok = bool(_probe_parity_path(dict(fp16_fb), {}))
+                bisect_probe_cache[fb_key] = fb_ok
+            if fb_ok:
+                bisect_base = fp16_fb
         cand, cand_overrides, used = _find_parity_safe_fast_seed_with_site_overrides(
             seed,
-            c_base,
+            bisect_base,
             group_ids,
             sites_by_group,
             _probe_parity_path,
@@ -1436,6 +1533,19 @@ def _resolve_whole_graph_disk_backed(
             probe_cache=bisect_probe_cache,
         )
         bisect_probes_used += used
+        if cand is None and bisect_base is not c_base:
+            rem_fp32 = max_parity_bisect_probes - bisect_probes_used
+            if rem_fp32 > 0:
+                cand, cand_overrides, used_fp32 = _find_parity_safe_fast_seed_with_site_overrides(
+                    seed,
+                    c_base,
+                    group_ids,
+                    sites_by_group,
+                    _probe_parity_path,
+                    max_probes=rem_fp32,
+                    probe_cache=bisect_probe_cache,
+                )
+                bisect_probes_used += used_fp32
         if cand is None:
             return
         clean_overrides = _canonical_site_overrides(cand, cand_overrides, site_to_group)
@@ -2095,6 +2205,8 @@ def resolve_whole_graph(
         eval_cache[key] = stats
         return model, stats
 
+    group_prec_map = _extract_group_precision_map(working_ponnx.graph)
+
     def _try_bisect_fast_seed(seed: Mapping[str, int]) -> None:
         nonlocal best_choices, best_site_overrides, best_model, best_stats, bisect_probes_used
         if not parity_enabled or base_ref_outputs is None:
@@ -2102,9 +2214,24 @@ def resolve_whole_graph(
         remaining = max_parity_bisect_probes - bisect_probes_used
         if remaining <= 0:
             return
+        bisect_base: Mapping[str, int] = c_base
+        fp16_fb = _build_fp16_bisect_fallback(
+            seed, c_base, group_ids, group_prec_map, allowed_candidates_by_group
+        )
+        if fp16_fb is not None and remaining > 1:
+            fb_key = _config_key(group_ids, fp16_fb)
+            if fb_key in bisect_probe_cache:
+                fb_ok = bisect_probe_cache[fb_key]
+            else:
+                bisect_probes_used += 1
+                remaining -= 1
+                fb_ok = bool(_probe_parity_mem(dict(fp16_fb), {}))
+                bisect_probe_cache[fb_key] = fb_ok
+            if fb_ok:
+                bisect_base = fp16_fb
         cand, cand_overrides, used = _find_parity_safe_fast_seed_with_site_overrides(
             seed,
-            c_base,
+            bisect_base,
             group_ids,
             sites_by_group,
             _probe_parity_mem,
@@ -2112,6 +2239,19 @@ def resolve_whole_graph(
             probe_cache=bisect_probe_cache,
         )
         bisect_probes_used += used
+        if cand is None and bisect_base is not c_base:
+            rem_fp32 = max_parity_bisect_probes - bisect_probes_used
+            if rem_fp32 > 0:
+                cand, cand_overrides, used_fp32 = _find_parity_safe_fast_seed_with_site_overrides(
+                    seed,
+                    c_base,
+                    group_ids,
+                    sites_by_group,
+                    _probe_parity_mem,
+                    max_probes=rem_fp32,
+                    probe_cache=bisect_probe_cache,
+                )
+                bisect_probes_used += used_fp32
         if cand is None:
             return
         clean_overrides = _canonical_site_overrides(cand, cand_overrides, site_to_group)

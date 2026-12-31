@@ -17,7 +17,7 @@ from onnx import ModelProto
 from markat.ponnx.schema import CHOICE_SITE_OP, PONNX_DOMAIN
 from markat.resolve.cache import canonical_ep_name
 
-DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP = 2
+DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP = 4
 
 _TRT_REFORMAT_PRODUCER_OPS: frozenset[str] = frozenset(
     {"Transpose", "Reshape", "Expand", "Squeeze", "Unsqueeze"}
@@ -76,6 +76,7 @@ def build_trt_provider_options(
     cache_dir: Path | str,
     *,
     fp16_enable: bool = True,
+    int8_enable: bool = False,
     engine_cache_enable: bool = True,
     timing_cache_enable: bool = True,
     extra_options: Mapping[str, Any] | None = None,
@@ -87,6 +88,8 @@ def build_trt_provider_options(
         "trt_timing_cache_enable": bool(timing_cache_enable),
         "trt_engine_cache_enable": bool(engine_cache_enable),
     }
+    if int8_enable:
+        options["trt_int8_enable"] = True
     if timing_cache_enable:
         timing_dir = base_dir / "timing_cache"
         timing_dir.mkdir(parents=True, exist_ok=True)
@@ -99,6 +102,37 @@ def build_trt_provider_options(
         for key, value in extra_options.items():
             options[str(key)] = value
     return options
+
+
+def ponnx_has_int8_qdq_candidates(model: ModelProto) -> bool:
+    """Return ``True`` if any ``ChoiceSite`` advertises ``int8_static_qdq`` or Q/DQ ops."""
+    for node in model.graph.node:
+        if node.op_type != CHOICE_SITE_OP or node.domain != PONNX_DOMAIN:
+            continue
+        meta_attr = next(
+            (attr for attr in node.attribute if attr.name == "candidate_meta_json"),
+            None,
+        )
+        if meta_attr is not None:
+            for raw_meta in meta_attr.strings:
+                try:
+                    parsed = json.loads(raw_meta.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(parsed, dict) and parsed.get("precision") in (
+                    "int8_static_qdq",
+                    "int8_qdq",
+                ):
+                    return True
+        cands_attr = next(
+            (attr for attr in node.attribute if attr.name == "candidates"),
+            None,
+        )
+        if cands_attr is not None:
+            for cand_g in cands_attr.graphs:
+                if any(n.op_type in ("QuantizeLinear", "DequantizeLinear") for n in cand_g.node):
+                    return True
+    return False
 
 
 def _graph_has_trt_unsupported_op(graph: Any) -> bool:

@@ -589,6 +589,7 @@ def test_resolve_ponnx_trt_end_to_end_pruning_cache_and_replay(
         initial_iters=1,
         max_iters=2,
         warmup_iters=0,
+        trt_max_candidates_per_group=2,
     )
 
     assert len(captured_kwargs) == 1
@@ -648,3 +649,94 @@ def test_resolve_ponnx_trt_end_to_end_pruning_cache_and_replay(
         warmup_iters=0,
     )
     assert "trt_timing_cache_enabled" not in res_cpu.lockfile.metadata
+
+
+def test_trt_int8_default_budget_auto_enable_and_fp16_bisect_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from markat.resolve.stage2 import _build_fp16_bisect_fallback
+    from markat.resolve.trt import (
+        DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
+        ponnx_has_int8_qdq_candidates,
+    )
+
+    assert DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP == 4
+    opts_i8 = build_trt_provider_options(tmp_path / "trt_i8", int8_enable=True)
+    assert opts_i8["trt_int8_enable"] is True
+
+    # Build a 2-group .ponnx with fp32 (0), fp16 (1), int8_static_qdq (2).
+    in_vi = helper.make_tensor_value_info("model_in", TensorProto.FLOAT, [1, 4])
+    out_vi = helper.make_tensor_value_info("model_out", TensorProto.FLOAT, [1, 4])
+    nodes = []
+    for gid, sid, src, dst in [("g0", "s0", "model_in", "mid"), ("g1", "s1", "mid", "model_out")]:
+        c0 = _cand_graph([helper.make_node("Relu", ["x"], ["y"], name=f"{sid}_c0")], f"{sid}_c0")
+        c1 = _cand_graph([helper.make_node("Relu", ["x"], ["y"], name=f"{sid}_c1")], f"{sid}_c1")
+        c2 = _cand_graph(
+            [
+                helper.make_node("QuantizeLinear", ["x", "s", "z"], ["xq"], name=f"{sid}_c2_q"),
+                helper.make_node("DequantizeLinear", ["xq", "s", "z"], ["y"], name=f"{sid}_c2_dq"),
+            ],
+            f"{sid}_c2",
+            inits=[
+                numpy_helper.from_array(np.array(0.1, dtype=np.float32), "s"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "z"),
+            ],
+        )
+        nodes.append(
+            make_choice_site_node(
+                site_id=sid,
+                choice_group_id=gid,
+                candidates=[c0, c1, c2],
+                candidate_meta=[
+                    {"precision": "fp32", "precision_source": "baseline"},
+                    {"precision": "fp16"},
+                    {"precision": "int8_static_qdq"},
+                ],
+                inputs=[src],
+                outputs=[dst],
+            )
+        )
+    ponnx_qdq = helper.make_model(
+        helper.make_graph(nodes, "qdq_trt", [in_vi], [out_vi]),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert ponnx_has_int8_qdq_candidates(ponnx_qdq) is True
+
+    # Non-QDQ model returns False.
+    assert ponnx_has_int8_qdq_candidates(_make_two_group_trt_ponnx()) is False
+
+    # resolve_ponnx auto-passes trt_int8_enable=True when QDQ candidates exist.
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _spy_create_oracle(backend: str, **kwargs: Any) -> Any:
+        seen_kwargs.append({"backend": backend, **kwargs})
+        return _FakeTrtOracle()
+
+    monkeypatch.setattr("markat.resolve.pipeline.create_oracle", _spy_create_oracle)
+    resolve_ponnx(
+        ponnx_qdq,
+        backend="trt",
+        budget=4,
+        cache=TimingCache(),
+        initial_iters=1,
+        max_iters=2,
+        warmup_iters=0,
+    )
+    assert seen_kwargs[0]["trt_int8_enable"] is True
+
+    # _build_fp16_bisect_fallback prefers allowed FP16 candidate over FP32 base.
+    prec_map = {
+        "g0": {0: "fp32", 1: "fp16", 2: "int8_static_qdq"},
+        "g1": {0: "fp32", 1: "fp16", 2: "int8_static_qdq"},
+    }
+    fb = _build_fp16_bisect_fallback(
+        {"g0": 2, "g1": 2},
+        {"g0": 0, "g1": 0},
+        ["g0", "g1"],
+        prec_map,
+        {"g0": [0, 1, 2], "g1": [0, 1, 2]},
+    )
+    assert fb == {"g0": 1, "g1": 1}
+    # Returns None when seed has no int8_static_qdq.
+    assert _build_fp16_bisect_fallback({"g0": 1, "g1": 1}, {"g0": 0, "g1": 0}, ["g0", "g1"], prec_map, None) is None

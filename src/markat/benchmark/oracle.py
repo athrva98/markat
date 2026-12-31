@@ -2370,6 +2370,7 @@ def create_oracle(
     provider_options: dict[str, Any] | None = None,
     trt_cache_dir: Path | str | None = None,
     trt_fp16_enable: bool = True,
+    trt_int8_enable: bool | None = None,
 ) -> RuntimeOracle:
     """Create a :class:`RuntimeOracle` from a matrix preset or backend name.
 
@@ -2400,6 +2401,7 @@ def create_oracle(
             opts = build_trt_provider_options(
                 trt_cache_dir,
                 fp16_enable=trt_fp16_enable,
+                int8_enable=bool(trt_int8_enable) if trt_int8_enable is not None else False,
                 extra_options=provider_options,
             )
         elif provider_options is not None:
