@@ -360,7 +360,7 @@ def test_profile_onnx_trt_with_mocked_tensorrt_and_cuda(tmp_path: Path) -> None:
         def __init__(self, _net: Any, _log: Any) -> None:
             pass
 
-        def parse(self, _raw: bytes) -> bool:
+        def parse_from_file(self, _path: str) -> bool:
             return True
 
         def get_error(self, _i: int) -> str:
@@ -600,7 +600,7 @@ def test_profile_onnx_trt_with_mocked_tensorrt_and_cuda(tmp_path: Path) -> None:
     class _FailParser(_FakeParser):
         num_errors = 1
 
-        def parse(self, _raw: bytes) -> bool:
+        def parse_from_file(self, _path: str) -> bool:
             return False
 
         def get_error(self, _i: int) -> str:
@@ -624,4 +624,124 @@ def test_profile_onnx_trt_with_mocked_tensorrt_and_cuda(tmp_path: Path) -> None:
         pytest.raises(RuntimeError, match="failed to build serialized engine"),
     ):
         profile_onnx_trt(onnx_path, {"x": np.zeros((1, 4), dtype=np.float32)})
+
+
+def test_dispatch_colab_profiler_and_manifest_mode(tmp_path: Path) -> None:
+    import subprocess
+    import torch
+    import torch.nn as nn
+
+    calls: list[list[str]] = []
+
+    def _ok_run(cmd: Any) -> subprocess.CompletedProcess[str]:
+        cl = [str(c) for c in cmd]
+        calls.append(cl)
+        return subprocess.CompletedProcess(cl, 0, stdout="ok", stderr="")
+
+    manifest_path = tmp_path / "m.yaml"
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: tiny_pol\n"
+        "    repo: lerobot/act_test\n"
+        "    domain: robotics_policy\n"
+        "    loader: lerobot\n"
+        "    input_shape: [1, 4]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [trt]\n"
+        "    colab_gpu: T4\n"
+        "    notes: test\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+    plan = corpus.dispatch_colab_profiler(
+        gpu="T4",
+        models=["tiny_pol"],
+        out_dir=out_dir,
+        include_ort_p50=True,
+        manifest_path=manifest_path,
+        runner=_ok_run,
+    )
+    assert "--include-ort-p50" in plan["prof_cmd"]
+    assert [c[:2] for c in calls] == [
+        ["colab", "usage"],
+        ["colab", "new"],
+        ["colab", "upload"],
+        ["colab", "exec"],
+        ["colab", "download"],
+        ["colab", "stop"],
+    ]
+
+    # When exec raises, colab stop MUST still run.
+    fail_calls: list[list[str]] = []
+
+    def _exec_boom(cmd: Any) -> subprocess.CompletedProcess[str]:
+        cl = [str(c) for c in cmd]
+        fail_calls.append(cl)
+        if cl[:2] == ["colab", "exec"]:
+            raise RuntimeError("boom")
+        return subprocess.CompletedProcess(cl, 0, stdout="ok", stderr="")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        corpus.dispatch_colab_profiler(
+            gpu="T4",
+            models=["tiny_pol"],
+            out_dir=out_dir,
+            manifest_path=manifest_path,
+            runner=_exec_boom,
+        )
+    assert [c[:2] for c in fail_calls] == [
+        ["colab", "usage"],
+        ["colab", "new"],
+        ["colab", "upload"],
+        ["colab", "exec"],
+        ["colab", "stop"],
+    ]
+
+    # Manifest mode end-to-end with mocked loader, exporter & profiler.
+    import onnx
+    from onnx import TensorProto, helper
+
+    tiny_onnx = onnx.helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["x"], ["y"])],
+            "tiny",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    fake_gate = types.SimpleNamespace(
+        load_manifest=lambda _p: {"models": [{"key": "tiny_lin", "input_shape": [1, 4]}]},
+        select_models=lambda m, models=None, shard=None: m["models"],
+        _load_real_model_and_inputs=lambda _e: (nn.Linear(4, 4).eval(), (torch.randn(1, 4),)),
+        _collect_base_choices=lambda _pm: {},
+    )
+    fake_report = TrtModelProfileReport(
+        model_key="tiny_lin",
+        gpu_name="Mock T4",
+        tensorrt_version="10.16",
+        total_layer_ms=2.0,
+        ort_trt_p50_ms=2.1,
+    )
+    with (
+        patch.object(corpus, "_load_release_gate", return_value=fake_gate),
+        patch("markat.ponnx.export_ponnx", return_value=(tiny_onnx, {})),
+        patch("markat.ponnx.materialize_onnx", return_value=(tiny_onnx, {})),
+        patch.object(corpus, "profile_onnx_trt", return_value=fake_report),
+    ):
+        rc = corpus.main(
+            [
+                "--mode",
+                "manifest",
+                "--manifest",
+                str(manifest_path),
+                "--out-dir",
+                str(tmp_path / "prof_out"),
+            ]
+        )
+    assert rc == 0
+    saved = json.loads((tmp_path / "prof_out" / "tiny_lin.json").read_text(encoding="utf-8"))
+    assert saved["ort_trt_p50_ms"] == pytest.approx(2.1)
 

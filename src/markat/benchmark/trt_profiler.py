@@ -129,6 +129,7 @@ class TrtModelProfileReport:
     cupti_collector: str = "none"
     total_layer_ms: float = 0.0
     total_kernel_ms: float = 0.0
+    ort_trt_p50_ms: float = 0.0
     reformat_ms: float = 0.0
     reformat_pct: float = 0.0
     memcpy_bytes: int = 0
@@ -151,6 +152,7 @@ class TrtModelProfileReport:
             "cupti_collector": self.cupti_collector,
             "total_layer_ms": float(self.total_layer_ms),
             "total_kernel_ms": float(self.total_kernel_ms),
+            "ort_trt_p50_ms": float(self.ort_trt_p50_ms),
             "reformat_ms": float(self.reformat_ms),
             "reformat_pct": float(self.reformat_pct),
             "memcpy_bytes": int(self.memcpy_bytes),
@@ -736,6 +738,7 @@ def profile_onnx_trt(
     warmup_iters: int = 5,
     profile_iters: int = 10,
     nsys_sqlite_path: Path | str | None = None,
+    ort_trt_p50_ms: float = 0.0,
 ) -> TrtModelProfileReport:
     """Build an instrumented TensorRT 10 engine and capture ``IEngineInspector`` + ``IProfiler`` + CUPTI."""
     path = Path(onnx_path)
@@ -752,7 +755,7 @@ def profile_onnx_trt(
         1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
     )
     parser = trt.OnnxParser(network, logger)
-    if not parser.parse(path.read_bytes()):
+    if not parser.parse_from_file(str(path)):
         errs = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
         raise RuntimeError(f"TensorRT ONNX parse failed for {path}: {errs}")
 
@@ -850,6 +853,7 @@ def profile_onnx_trt(
         cupti_collector=collector_name,
         total_layer_ms=total_layer_ms,
         total_kernel_ms=total_kernel_ms,
+        ort_trt_p50_ms=float(ort_trt_p50_ms),
         reformat_ms=reformat_ms,
         reformat_pct=reformat_pct,
         memcpy_bytes=memcpy_bytes,
