@@ -191,10 +191,84 @@ def test_export_ponnx_discovers_all_trt_structural_rewrites_via_rust_egraph() ->
 
     mat, _ = materialize_onnx(pm, alt_choices)
     onnx.checker.check_model(mat)
+    mat_ops = {n.op_type for n in mat.graph.node}
+    assert "Tanh" in mat_ops
+    assert "Pow" not in mat_ops
+    assert "Erf" not in mat_ops
     out = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"]).run(
         None, {mat.graph.input[0].name: x.numpy()}
     )[0]
     np.testing.assert_allclose(out, ref, rtol=1e-2, atol=1e-2)
+
+
+def test_sdpa_default_scale_with_gelu_tanh_materializes_cleanly() -> None:
+    """SDPA with default scale=None (encoded as '' across Rust bridge) must not drop gelu_tanh."""
+
+    class _MiniTransformerBlock(nn.Module):
+        def __init__(self, dim: int = 32, heads: int = 4) -> None:
+            super().__init__()
+            self.heads = heads
+            self.dim = dim
+            self.norm1 = nn.LayerNorm(dim)
+            self.q = nn.Linear(dim, dim)
+            self.k = nn.Linear(dim, dim)
+            self.v = nn.Linear(dim, dim)
+            self.proj = nn.Linear(dim, dim)
+            self.norm2 = nn.LayerNorm(dim)
+            self.fc1 = nn.Linear(dim, dim * 2)
+            self.fc2 = nn.Linear(dim * 2, dim)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            b, s, d = x.shape
+            h = self.norm1(x)
+            hd = d // self.heads
+            q = self.q(h).view(b, s, self.heads, hd).transpose(1, 2)
+            k = self.k(h).view(b, s, self.heads, hd).transpose(1, 2)
+            v = self.v(h).view(b, s, self.heads, hd).transpose(1, 2)
+            attn = nn.functional.scaled_dot_product_attention(q, k, v)
+            attn = attn.transpose(1, 2).reshape(b, s, d)
+            x = x + self.proj(attn)
+            h2 = self.norm2(x)
+            return x + self.fc2(nn.functional.gelu(self.fc1(h2)))
+
+    torch.manual_seed(13)
+    model = _MiniTransformerBlock().eval()
+    x = torch.randn(1, 8, 32, dtype=torch.float32)
+    with torch.no_grad():
+        ref = model(x).numpy().astype(np.float64)
+
+    pm, _ = export_ponnx(model, (x,), portable=True, max_k=8, num_workers=1)
+    val = validate_ponnx(pm)
+    assert val.valid, val.issues
+
+    choices: dict[str, int] = {}
+    found_gelu_tanh = False
+    for node in pm.graph.node:
+        if node.op_type == "ChoiceSite":
+            gid = next(a.s.decode() for a in node.attribute if a.name == "choice_group_id")
+            ma = next(a for a in node.attribute if a.name == "candidate_meta_json")
+            metas = [json.loads(s.decode()) for s in ma.strings]
+            choices[gid] = 0
+            for idx, m in enumerate(metas):
+                if "gelu_erf_to_tanh" in str(m.get("trt_structural") or ""):
+                    choices[gid] = idx
+                    found_gelu_tanh = True
+                    break
+    assert found_gelu_tanh
+
+    mat, _ = materialize_onnx(pm, choices)
+    onnx.checker.check_model(mat)
+    mat_ops = {n.op_type for n in mat.graph.node}
+    assert "Tanh" in mat_ops
+    assert "Pow" not in mat_ops
+    out = ort.InferenceSession(mat.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {mat.graph.input[0].name: x.numpy()}
+    )[0].astype(np.float64)
+    err = out - ref
+    sqnr = 10.0 * np.log10((np.sum(ref * ref) + 1e-30) / (np.sum(err * err) + 1e-30))
+    cos = float(np.sum(out * ref) / (np.linalg.norm(out) * np.linalg.norm(ref) + 1e-30))
+    assert sqnr >= 40.0, f"SQNR too low: {sqnr:.2f} dB"
+    assert cos >= 0.9999, f"cosine too low: {cos:.8f}"
 
 
 def test_parallel_reparam_bn_composes_with_grouped_dw_split_bias_parity() -> None:

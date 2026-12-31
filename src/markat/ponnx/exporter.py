@@ -1993,7 +1993,16 @@ def _materialize_candidate_fx(
         elif op == "gelu":
             res = sub_graph.call_function(F.gelu, (_emit(refs[0]),))
         elif op == "gelu_tanh":
-            res = sub_graph.call_function(F.gelu, (_emit(refs[0]),), {"approximate": "tanh"})
+            x_v = _emit(refs[0])
+            x2 = sub_graph.call_function(operator.mul, (x_v, x_v))
+            x3 = sub_graph.call_function(operator.mul, (x2, x_v))
+            cx3 = sub_graph.call_function(operator.mul, (x3, 0.044715))
+            inner = sub_graph.call_function(operator.add, (x_v, cx3))
+            scaled = sub_graph.call_function(operator.mul, (inner, 0.7978845608028654))
+            th = sub_graph.call_function(torch.tanh, (scaled,))
+            one_p = sub_graph.call_function(operator.add, (th, 1.0))
+            half_x = sub_graph.call_function(operator.mul, (x_v, 0.5))
+            res = sub_graph.call_function(operator.mul, (half_x, one_p))
         elif op == "silu":
             res = sub_graph.call_function(F.silu, (_emit(refs[0]),))
         elif op == "hardswish":
@@ -2079,7 +2088,7 @@ def _materialize_candidate_fx(
             is_causal = bool(enode.attrs[0]) if enode.attrs else False
             scale_val = enode.attrs[1] if len(enode.attrs) >= 2 else None
             kw: dict[str, Any] = {"is_causal": is_causal}
-            if scale_val is not None:
+            if scale_val not in (None, ""):
                 kw["scale"] = float(scale_val)
             if m_v is None:
                 res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v), kw)
@@ -2095,7 +2104,7 @@ def _materialize_candidate_fx(
             q_shape = q_meta.shape
             kt_v = sub_graph.call_function(torch.transpose, (k_v, -2, -1))
             scores_v = sub_graph.call_function(torch.matmul, (q_v, kt_v))
-            if scale_val is not None:
+            if scale_val not in (None, ""):
                 eff_scale = float(scale_val)
             else:
                 if q_shape is None or not isinstance(q_shape[-1], int) or q_shape[-1] <= 0:

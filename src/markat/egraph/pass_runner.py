@@ -5717,11 +5717,18 @@ def run_egraph_simplification(
                         torch.nn.functional.gelu, (child_vals[0],)
                     )
                 elif enode.op == "gelu_tanh":
-                    fx_n = gm.graph.call_function(
-                        torch.nn.functional.gelu,
-                        (child_vals[0],),
-                        {"approximate": "tanh"},
+                    x_v = child_vals[0]
+                    x2 = gm.graph.call_function(operator.mul, (x_v, x_v))
+                    x3 = gm.graph.call_function(operator.mul, (x2, x_v))
+                    cx3 = gm.graph.call_function(operator.mul, (x3, 0.044715))
+                    inner = gm.graph.call_function(operator.add, (x_v, cx3))
+                    scaled = gm.graph.call_function(
+                        operator.mul, (inner, 0.7978845608028654)
                     )
+                    th = gm.graph.call_function(torch.tanh, (scaled,))
+                    one_p = gm.graph.call_function(operator.add, (th, 1.0))
+                    half_x = gm.graph.call_function(operator.mul, (x_v, 0.5))
+                    fx_n = gm.graph.call_function(operator.mul, (half_x, one_p))
                 elif enode.op == "silu":
                     fx_n = gm.graph.call_function(
                         torch.nn.functional.silu, (child_vals[0],)
