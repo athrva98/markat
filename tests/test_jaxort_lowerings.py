@@ -550,7 +550,8 @@ def test_jax_xla_oracle_tpu_defaults_to_high_matmul_precision() -> None:
 def test_lower_resize_and_transpose_fallback_paths_for_jaxort() -> None:
     """Invalid Transpose perm and non-foldable/output Resize must fail open cleanly and propagate dtype."""
     # 1) Transpose constant with mismatched perm alongside a Resize target op hits
-    #    the ValueError handler at oracle.py:1467-1468 without materializing t_bad.
+    #    the Transpose except (ValueError, TypeError) handler in _lower_unsupported_ops_for_jaxort
+    #    without materializing t_bad.
     bad_tr_model = _make_model(
         [
             helper.make_node("Transpose", ["c_2d"], ["t_bad"], perm=[0, 1, 2]),

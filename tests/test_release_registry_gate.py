@@ -1220,6 +1220,37 @@ def test_hivt_loaders_happy_path_synthetic_checkpoints(
 def test_dispatch_colab_forwards_custom_manifest_and_detects_lerobot(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    calls: list[list[str]] = []
+    captured_runner_src: list[str] = []
+    orig_render = gate._render_colab_runner_script
+
+    def _spy_render(*args: Any, **kwargs: Any) -> str:
+        rendered = orig_render(*args, **kwargs)
+        captured_runner_src.append(rendered)
+        return rendered
+
+    def _ok_run(cmd: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = [str(c) for c in cmd]
+        calls.append(cmd_list)
+        return subprocess.CompletedProcess(cmd_list, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(gate, "_render_colab_runner_script", _spy_render)
+    monkeypatch.setattr(gate, "_create_source_archive", lambda path: path.write_bytes(b"tar"))
+    monkeypatch.setattr(gate.subprocess, "run", _ok_run)
+
+    # 1) Missing custom manifest fails fast before any colab command runs.
+    with pytest.raises(FileNotFoundError, match="Custom manifest file not found"):
+        gate.dispatch_colab(
+            gpu="T4",
+            tpu=None,
+            backends=["cuda"],
+            manifest_path=tmp_path / "does_not_exist.yaml",
+            local_json=tmp_path / "out.json",
+        )
+    assert calls == []
+
+    # 2) Valid custom manifest is uploaded to /content/registry_manifest_custom.yaml
+    #    after archive upload and before colab exec; remote cmds never reference local path.
     custom_manifest = tmp_path / "custom_manifest.yaml"
     custom_manifest.write_text(
         "schema: markat-registry-manifest/v1\n"
@@ -1236,21 +1267,6 @@ def test_dispatch_colab_forwards_custom_manifest_and_detects_lerobot(
         "    notes: custom manifest test\n",
         encoding="utf-8",
     )
-    captured_runner_src: list[str] = []
-    orig_render = gate._render_colab_runner_script
-
-    def _spy_render(*args: Any, **kwargs: Any) -> str:
-        rendered = orig_render(*args, **kwargs)
-        captured_runner_src.append(rendered)
-        return rendered
-
-    def _ok_run(cmd: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess([str(c) for c in cmd], 0, stdout="ok", stderr="")
-
-    monkeypatch.setattr(gate, "_render_colab_runner_script", _spy_render)
-    monkeypatch.setattr(gate, "_create_source_archive", lambda path: path.write_bytes(b"tar"))
-    monkeypatch.setattr(gate.subprocess, "run", _ok_run)
-
     plan = gate.dispatch_colab(
         gpu="T4",
         tpu=None,
@@ -1258,13 +1274,44 @@ def test_dispatch_colab_forwards_custom_manifest_and_detects_lerobot(
         manifest_path=custom_manifest,
         local_json=tmp_path / "out.json",
     )
+    remote_m = gate._COLAB_REMOTE_CUSTOM_MANIFEST
+    assert plan["upload_manifest"] == ["colab", "upload", str(custom_manifest), remote_m]
+    upload_archive_idx = next(
+        i for i, c in enumerate(calls) if c[:2] == ["colab", "upload"] and c[-1] == "/content/markat_src.tar.gz"
+    )
+    upload_manifest_idx = next(
+        i for i, c in enumerate(calls) if c == ["colab", "upload", str(custom_manifest), remote_m]
+    )
+    exec_idx = next(i for i, c in enumerate(calls) if c[:2] == ["colab", "exec"])
+    assert upload_archive_idx < upload_manifest_idx < exec_idx
+
     assert "--manifest" in plan["gate_cmd"]
     idx = plan["gate_cmd"].index("--manifest")
-    assert plan["gate_cmd"][idx + 1] == str(custom_manifest)
+    assert plan["gate_cmd"][idx + 1] == remote_m
     assert captured_runner_src
-    assert "'lerobot'" in captured_runner_src[0]
-    assert "'num2words'" in captured_runner_src[0]
-    assert repr(str(custom_manifest)) in captured_runner_src[0]
+    runner_src = captured_runner_src[0]
+    assert f"'--manifest', '{remote_m}'" in runner_src
+    assert runner_src.count(remote_m) >= 2
+    assert repr(str(custom_manifest)) not in runner_src
+    assert str(custom_manifest) not in runner_src
+    assert "'lerobot'" in runner_src
+    assert "'num2words'" in runner_src
+
+    # 3) Relative path resolving to DEFAULT_MANIFEST_PATH is NOT treated as custom.
+    calls.clear()
+    captured_runner_src.clear()
+    monkeypatch.chdir(gate.ROOT)
+    rel_plan = gate.dispatch_colab(
+        gpu="T4",
+        tpu=None,
+        backends=["cuda"],
+        manifest_path=Path("benchmarks/registry_manifest.yaml"),
+        local_json=tmp_path / "out_rel.json",
+    )
+    assert "upload_manifest" not in rel_plan
+    assert "--manifest" not in rel_plan["gate_cmd"]
+    assert captured_runner_src
+    assert "--manifest" not in captured_runner_src[0]
 
 
 def test_trt_fp16_enable_validation_and_markdown_rendering(tmp_path: Path) -> None:

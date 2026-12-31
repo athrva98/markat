@@ -265,7 +265,8 @@ def test_stage2_and_screener_respect_deterministic_step_clock_time_budget() -> N
                 _clock=_StepClock(start=0.0, step=1.0),
             )
     assert s1_disk.rankings[group_ids[0]] == s1.rankings[group_ids[0]]
-    assert len(s1_disk.rankings[group_ids[0]]) >= 1
+    assert len(s1_disk.rankings[group_ids[0]]) > 1
+    assert s1_disk.rankings[group_ids[0]] == list(range(len(s1.rankings[group_ids[0]])))
     assert s1_disk_oracle.calls == 0
 
     # Stage-2: budget expires before evaluating non-baseline candidates; returns baseline cleanly.

@@ -861,6 +861,9 @@ def validate_colab_target(gpu: str | None, tpu: str | None) -> tuple[str, str]:
     return ("tpu", tpu)
 
 
+_COLAB_REMOTE_CUSTOM_MANIFEST = "/content/registry_manifest_custom.yaml"
+
+
 def build_colab_commands(
     *,
     gpu: str | None,
@@ -874,11 +877,14 @@ def build_colab_commands(
     runner_script: Path = Path("_colab_registry_runner.py"),
     timeout_seconds: int = 1800,
     time_budget_s: float | None = None,
-    manifest_path: Path | None = None,
+    local_manifest: Path | None = None,
+    remote_manifest: str | None = None,
 ) -> dict[str, Any]:
     """Construct the exact ``google-colab-cli`` command sequence."""
     target_kind, target_value = validate_colab_target(gpu, tpu)
     flag = "--gpu" if target_kind == "gpu" else "--tpu"
+    if local_manifest is not None and remote_manifest is None:
+        remote_manifest = _COLAB_REMOTE_CUSTOM_MANIFEST
     gate_cmd = [
         "python",
         "scripts/release_registry_gate.py",
@@ -889,8 +895,8 @@ def build_colab_commands(
         "--out",
         remote_json,
     ]
-    if manifest_path is not None:
-        gate_cmd.extend(["--manifest", str(manifest_path)])
+    if remote_manifest is not None:
+        gate_cmd.extend(["--manifest", remote_manifest])
     if models:
         gate_cmd.extend(["--models", *models])
     if shard is not None:
@@ -898,7 +904,7 @@ def build_colab_commands(
     if time_budget_s is not None:
         gate_cmd.extend(["--time-budget-s", str(time_budget_s)])
 
-    return {
+    plan: dict[str, Any] = {
         "preflight": ["colab", "usage"],
         "accelerator": target_value,
         "target_kind": target_kind,
@@ -909,6 +915,10 @@ def build_colab_commands(
         "download": ["colab", "download", remote_json, str(local_json)],
         "stop": ["colab", "stop"],
     }
+    if local_manifest is not None:
+        assert remote_manifest is not None
+        plan["upload_manifest"] = ["colab", "upload", str(local_manifest), remote_manifest]
+    return plan
 
 
 def _render_colab_runner_script(
@@ -1115,7 +1125,11 @@ def dispatch_colab(
                 f"Invalid backend {backend!r}; expected one of {sorted(VALID_BACKENDS)}"
             )
 
-    custom_manifest = manifest_path if manifest_path != DEFAULT_MANIFEST_PATH else None
+    manifest_p = Path(manifest_path)
+    is_custom_manifest = manifest_p.resolve() != DEFAULT_MANIFEST_PATH.resolve()
+    if is_custom_manifest and not manifest_p.is_file():
+        raise FileNotFoundError(f"Custom manifest file not found: {manifest_p}")
+    remote_manifest = _COLAB_REMOTE_CUSTOM_MANIFEST if is_custom_manifest else None
     with tempfile.TemporaryDirectory(prefix="markat_reg_colab_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         archive_path = tmp_path / "markat_src.tar.gz"
@@ -1131,7 +1145,8 @@ def dispatch_colab(
             runner_script=runner_script,
             timeout_seconds=timeout_seconds,
             time_budget_s=time_budget_s,
-            manifest_path=custom_manifest,
+            local_manifest=(manifest_p if is_custom_manifest else None),
+            remote_manifest=remote_manifest,
         )
         export_cmd = [
             "python",
@@ -1139,16 +1154,16 @@ def dispatch_colab(
             "--mode",
             "export",
         ]
-        if custom_manifest is not None:
-            export_cmd.extend(["--manifest", str(custom_manifest)])
+        if remote_manifest is not None:
+            export_cmd.extend(["--manifest", remote_manifest])
         if models:
             export_cmd.extend(["--models", *models])
         if shard is not None:
             export_cmd.extend(["--shard", shard])
         extra_pip_packages: list[str] = []
-        if manifest_path.is_file():
+        if manifest_p.is_file():
             selected_entries = select_models(
-                load_manifest(manifest_path), models=models, shard=shard
+                load_manifest(manifest_p), models=models, shard=shard
             )
             if any(entry.get("loader") == "lerobot" for entry in selected_entries):
                 extra_pip_packages.extend(["lerobot", "num2words"])
@@ -1179,6 +1194,8 @@ def dispatch_colab(
         exec_error: BaseException | None = None
         try:
             _run_checked(plan["upload"], "upload")
+            if "upload_manifest" in plan:
+                _run_checked(plan["upload_manifest"], "upload manifest")
             try:
                 _run_checked(plan["exec"], "exec")
             except RuntimeError as exec_exc:
