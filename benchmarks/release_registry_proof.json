@@ -1,0 +1,5368 @@
+{
+  "schema": "markat-release-registry-proof/v1",
+  "markat_version": "1.2.0",
+  "git_sha": "cf47ea7405c494f10f69e99e4a5326fd4f9cff47",
+  "manifest_sha256": "b3dcf5495d3605c52db211bf8c2452d0598b47d889b760d3a41ce3455996bb83",
+  "timestamp_utc": "2026-12-31T02:09:32Z",
+  "results": [
+    {
+      "model": "act_aloha_insertion",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 95.07189999567345,
+      "resolved_p50_ms": 95.07189999567345,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 142009770
+    },
+    {
+      "model": "act_aloha_insertion",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 13.421858000583597,
+      "resolved_p50_ms": 7.841220000045723,
+      "speedup": 1.7117053214302536,
+      "sqnr_db": 50.42818883986719,
+      "cos": 0.9999956912995129,
+      "finite": true,
+      "artifact_bytes": 77393908
+    },
+    {
+      "model": "act_aloha_insertion",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 72.30890000937507,
+      "resolved_p50_ms": 72.30890000937507,
+      "speedup": 1.0,
+      "sqnr_db": 122.54215915297092,
+      "cos": 0.9999999999997246,
+      "finite": true,
+      "artifact_bytes": 142010681
+    },
+    {
+      "model": "act_aloha_insertion",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 4.860437999013811,
+      "resolved_p50_ms": 4.860437999013811,
+      "speedup": 1.0,
+      "sqnr_db": 42.85526184732768,
+      "cos": 0.9999756394062618,
+      "finite": true,
+      "artifact_bytes": 142116511,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "act_aloha_transfer_cube",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 63.39229998411611,
+      "resolved_p50_ms": 54.12500002421439,
+      "speedup": 1.171220322508189,
+      "sqnr_db": 40.02584986097756,
+      "cos": 0.9999599159199563,
+      "finite": true,
+      "artifact_bytes": 154319847
+    },
+    {
+      "model": "act_aloha_transfer_cube",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 16.22703800057934,
+      "resolved_p50_ms": 7.016001000010874,
+      "speedup": 2.3128614150075224,
+      "sqnr_db": 62.17599919454794,
+      "cos": 0.999999706482179,
+      "finite": true,
+      "artifact_bytes": 77117026
+    },
+    {
+      "model": "act_aloha_transfer_cube",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 137.26569997379556,
+      "resolved_p50_ms": 97.55710000172257,
+      "speedup": 1.4070293189462566,
+      "sqnr_db": 35.081494731489265,
+      "cos": 0.9998556919807057,
+      "finite": true,
+      "artifact_bytes": 107328101
+    },
+    {
+      "model": "act_aloha_transfer_cube",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 4.94666899976437,
+      "resolved_p50_ms": 4.94666899976437,
+      "speedup": 1.0,
+      "sqnr_db": 56.30181168341849,
+      "cos": 0.9999988283780894,
+      "finite": true,
+      "artifact_bytes": 142117241,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "ast_audioset",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1188.562399998773,
+      "resolved_p50_ms": 1188.562399998773,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999998,
+      "finite": true,
+      "artifact_bytes": 346162223
+    },
+    {
+      "model": "ast_audioset",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 119.55102100000659,
+      "resolved_p50_ms": 48.200515999269555,
+      "speedup": 2.4802850866123154,
+      "sqnr_db": 53.700653135996006,
+      "cos": 0.9999978685420027,
+      "finite": true,
+      "artifact_bytes": 176056756
+    },
+    {
+      "model": "ast_audioset",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 366.70909996610135,
+      "resolved_p50_ms": 366.70909996610135,
+      "speedup": 1.0,
+      "sqnr_db": 114.75639681998831,
+      "cos": 0.9999999999983266,
+      "finite": true,
+      "artifact_bytes": 346163327
+    },
+    {
+      "model": "ast_audioset",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 33.369598000717815,
+      "resolved_p50_ms": 33.369598000717815,
+      "speedup": 1.0,
+      "sqnr_db": 44.69523704793311,
+      "cos": 0.9999830402455734,
+      "finite": true,
+      "artifact_bytes": 346128517,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "chronos_t5_tiny_encoder",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.653300005476922,
+      "resolved_p50_ms": 2.653300005476922,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 17280458
+    },
+    {
+      "model": "chronos_t5_tiny_encoder",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1.394629999595054,
+      "resolved_p50_ms": 1.394629999595054,
+      "speedup": 1.0,
+      "sqnr_db": 126.8211156053772,
+      "cos": 0.9999999999998971,
+      "finite": true,
+      "artifact_bytes": 17274341
+    },
+    {
+      "model": "chronos_t5_tiny_encoder",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.520700000692159,
+      "resolved_p50_ms": 1.158699975349009,
+      "speedup": 5.627600016758501,
+      "sqnr_db": 36.200686333331426,
+      "cos": 0.9998818542576118,
+      "finite": true,
+      "artifact_bytes": 19197717
+    },
+    {
+      "model": "chronos_t5_tiny_encoder",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 0.4797199999302393,
+      "resolved_p50_ms": 0.4797199999302393,
+      "speedup": 1.0,
+      "sqnr_db": 55.450146764804956,
+      "cos": 0.9999985817768663,
+      "finite": true,
+      "artifact_bytes": 17274341,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "clap_htsat_audio",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 124.31850004941225,
+      "resolved_p50_ms": 124.31850004941225,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 113189910
+    },
+    {
+      "model": "clap_htsat_audio",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.793129000172485,
+      "resolved_p50_ms": 5.622071999823675,
+      "speedup": 1.741907432078356,
+      "sqnr_db": 38.16810708305012,
+      "cos": 0.9999237647578675,
+      "finite": true,
+      "artifact_bytes": 56859315
+    },
+    {
+      "model": "clap_htsat_audio",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 84.7036000341177,
+      "resolved_p50_ms": 51.97160004172474,
+      "speedup": 1.629805508510696,
+      "sqnr_db": 36.390669646221035,
+      "cos": 0.9998857872045303,
+      "finite": true,
+      "artifact_bytes": 113233469
+    },
+    {
+      "model": "clap_htsat_audio",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.1067199997778516,
+      "resolved_p50_ms": 3.1067199997778516,
+      "speedup": 1.0,
+      "sqnr_db": 35.435080278737075,
+      "cos": 0.9998569621474495,
+      "finite": true,
+      "artifact_bytes": 113178683,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "clip_vit_base_patch16",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 102.91140002664179,
+      "resolved_p50_ms": 102.91140002664179,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 344331798
+    },
+    {
+      "model": "clip_vit_base_patch16",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 14.343099000143411,
+      "resolved_p50_ms": 4.100337999261683,
+      "speedup": 3.498028455879995,
+      "sqnr_db": 49.334918572418964,
+      "cos": 0.9999941760321874,
+      "finite": true,
+      "artifact_bytes": 173555733
+    },
+    {
+      "model": "clip_vit_base_patch16",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 108.98219997761771,
+      "resolved_p50_ms": 108.98219997761771,
+      "speedup": 1.0,
+      "sqnr_db": 104.55707855489493,
+      "cos": 0.9999999999824949,
+      "finite": true,
+      "artifact_bytes": 344332791
+    },
+    {
+      "model": "clip_vit_base_patch16",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.793686999822967,
+      "resolved_p50_ms": 5.793686999822967,
+      "speedup": 1.0,
+      "sqnr_db": 36.062926011721,
+      "cos": 0.9998768988575977,
+      "finite": true,
+      "artifact_bytes": 344317886,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "coatnet_nano",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 26.78749995538965,
+      "resolved_p50_ms": 26.78749995538965,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 63024832
+    },
+    {
+      "model": "coatnet_nano",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.718722999925376,
+      "resolved_p50_ms": 5.520251999769243,
+      "speedup": 1.398255550697329,
+      "sqnr_db": 50.834282909782914,
+      "cos": 0.9999958963560557,
+      "finite": true,
+      "artifact_bytes": 34874623
+    },
+    {
+      "model": "coatnet_nano",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 62.09570000646636,
+      "resolved_p50_ms": 35.23219999624416,
+      "speedup": 1.7624701271304632,
+      "sqnr_db": 35.935535310017215,
+      "cos": 0.9998752672131759,
+      "finite": true,
+      "artifact_bytes": 60029494
+    },
+    {
+      "model": "coatnet_nano",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.146167000522837,
+      "resolved_p50_ms": 3.146167000522837,
+      "speedup": 1.0,
+      "sqnr_db": 47.79415481208475,
+      "cos": 0.9999921560777485,
+      "finite": true,
+      "artifact_bytes": 63026974,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "convnext_small_384",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 371.7995000188239,
+      "resolved_p50_ms": 371.7995000188239,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 201591742
+    },
+    {
+      "model": "convnext_small_384",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 30.31500600036452,
+      "resolved_p50_ms": 12.714248000065709,
+      "speedup": 2.384333387252463,
+      "sqnr_db": 39.95918505936372,
+      "cos": 0.9999609536094257,
+      "finite": true,
+      "artifact_bytes": 102718614
+    },
+    {
+      "model": "convnext_small_384",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 75.1217000070028,
+      "resolved_p50_ms": 75.1217000070028,
+      "speedup": 1.0,
+      "sqnr_db": 90.67461513197726,
+      "cos": 0.9999999997864444,
+      "finite": true,
+      "artifact_bytes": 201593519
+    },
+    {
+      "model": "convnext_small_384",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.830997000335628,
+      "resolved_p50_ms": 9.830997000335628,
+      "speedup": 1.0,
+      "sqnr_db": 39.608256576853826,
+      "cos": 0.9999551237543561,
+      "finite": true,
+      "artifact_bytes": 201592662,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "convnext_tiny_224",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 74.78389999596402,
+      "resolved_p50_ms": 74.78389999596402,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 112064849
+    },
+    {
+      "model": "convnext_tiny_224",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.994438999754493,
+      "resolved_p50_ms": 4.108514000108698,
+      "speedup": 1.7024254997231218,
+      "sqnr_db": 50.671023721533714,
+      "cos": 0.9999958115384792,
+      "finite": true,
+      "artifact_bytes": 56441947
+    },
+    {
+      "model": "convnext_tiny_224",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 21.759800030849874,
+      "resolved_p50_ms": 12.747200031299144,
+      "speedup": 1.7070258548874597,
+      "sqnr_db": 36.795867353631635,
+      "cos": 0.9998960423773154,
+      "finite": true,
+      "artifact_bytes": 117833156
+    },
+    {
+      "model": "convnext_tiny_224",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.2778719996713335,
+      "resolved_p50_ms": 3.239429000132077,
+      "speedup": 1.0118672147275614,
+      "sqnr_db": 47.8750041345884,
+      "cos": 0.9999937910702453,
+      "finite": true,
+      "artifact_bytes": 56429926,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "convnext_tiny_timm",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 67.11329997051507,
+      "resolved_p50_ms": 67.11329997051507,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 114698778
+    },
+    {
+      "model": "convnext_tiny_timm",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.2201609998737695,
+      "resolved_p50_ms": 3.942985999856319,
+      "speedup": 1.5775255098801848,
+      "sqnr_db": 49.02697456093613,
+      "cos": 0.9999937877570763,
+      "finite": true,
+      "artifact_bytes": 59079677
+    },
+    {
+      "model": "convnext_tiny_timm",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 24.889899999834597,
+      "resolved_p50_ms": 17.517699976451695,
+      "speedup": 1.4208429207768736,
+      "sqnr_db": 40.94818618499754,
+      "cos": 0.9999598998708941,
+      "finite": true,
+      "artifact_bytes": 112401661
+    },
+    {
+      "model": "convnext_tiny_timm",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.3466889999544946,
+      "resolved_p50_ms": 3.3466889999544946,
+      "speedup": 1.0,
+      "sqnr_db": 47.4573945164467,
+      "cos": 0.999991492232848,
+      "finite": true,
+      "artifact_bytes": 114699284,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "convnextv2_pico",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 32.36090001882985,
+      "resolved_p50_ms": 32.36090001882985,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 36593632
+    },
+    {
+      "model": "convnextv2_pico",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.795877000058681,
+      "resolved_p50_ms": 5.708042000151181,
+      "speedup": 1.1905793615181333,
+      "sqnr_db": 36.306906265276005,
+      "cos": 0.9998928223932443,
+      "finite": true,
+      "artifact_bytes": 26996331
+    },
+    {
+      "model": "convnextv2_pico",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.447799995541573,
+      "resolved_p50_ms": 9.447799995541573,
+      "speedup": 1.0,
+      "sqnr_db": 89.68217096457302,
+      "cos": 0.9999999995458195,
+      "finite": true,
+      "artifact_bytes": 36593632
+    },
+    {
+      "model": "convnextv2_pico",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.964111999972374,
+      "resolved_p50_ms": 2.964111999972374,
+      "speedup": 1.0,
+      "sqnr_db": 36.43729558625227,
+      "cos": 0.9999004547239935,
+      "finite": true,
+      "artifact_bytes": 36594552,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "cvt_13",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 106.94359999615699,
+      "resolved_p50_ms": 79.47820000117645,
+      "speedup": 1.3455714899755404,
+      "sqnr_db": 35.11220035666406,
+      "cos": 0.9998462022694299,
+      "finite": true,
+      "artifact_bytes": 90508309
+    },
+    {
+      "model": "cvt_13",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 8.772493999913422,
+      "resolved_p50_ms": 8.772493999913422,
+      "speedup": 1.0,
+      "sqnr_db": 120.0295075749639,
+      "cos": 0.999999999999512,
+      "finite": true,
+      "artifact_bytes": 79529977
+    },
+    {
+      "model": "cvt_13",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 44.9889000155963,
+      "resolved_p50_ms": 44.9889000155963,
+      "speedup": 1.0,
+      "sqnr_db": 115.7792135905578,
+      "cos": 0.9999999999986791,
+      "finite": true,
+      "artifact_bytes": 79528153
+    },
+    {
+      "model": "cvt_13",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.661707999981445,
+      "resolved_p50_ms": 3.661707999981445,
+      "speedup": 1.0,
+      "sqnr_db": 47.50846061130548,
+      "cos": 0.9999911458801986,
+      "finite": true,
+      "artifact_bytes": 79529977,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "deit_small_patch16_224",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 72.39149999804795,
+      "resolved_p50_ms": 72.39149999804795,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 87776277
+    },
+    {
+      "model": "deit_small_patch16_224",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 8.269511999969836,
+      "resolved_p50_ms": 4.992195999875548,
+      "speedup": 1.6564878462656492,
+      "sqnr_db": 48.69730851114609,
+      "cos": 0.9999932791618134,
+      "finite": true,
+      "artifact_bytes": 44037442
+    },
+    {
+      "model": "deit_small_patch16_224",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 94.68949999427423,
+      "resolved_p50_ms": 94.68949999427423,
+      "speedup": 1.0,
+      "sqnr_db": 107.15654560097882,
+      "cos": 0.9999999999903862,
+      "finite": true,
+      "artifact_bytes": 87776277
+    },
+    {
+      "model": "deit_small_patch16_224",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.3187099998031044,
+      "resolved_p50_ms": 3.3187099998031044,
+      "speedup": 1.0,
+      "sqnr_db": 41.868835334337504,
+      "cos": 0.9999676253656711,
+      "finite": true,
+      "artifact_bytes": 87750572,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "deit_tiny_patch16_224",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 37.0713000302203,
+      "resolved_p50_ms": 37.0713000302203,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 23215241
+    },
+    {
+      "model": "deit_tiny_patch16_224",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.250243000067712,
+      "resolved_p50_ms": 3.921557000012399,
+      "speedup": 1.5938166906787152,
+      "sqnr_db": 50.570756178254996,
+      "cos": 0.9999956415518774,
+      "finite": true,
+      "artifact_bytes": 11972781
+    },
+    {
+      "model": "deit_tiny_patch16_224",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 57.12909996509552,
+      "resolved_p50_ms": 57.12909996509552,
+      "speedup": 1.0,
+      "sqnr_db": 112.29854715358259,
+      "cos": 0.9999999999970783,
+      "finite": true,
+      "artifact_bytes": 23215241
+    },
+    {
+      "model": "deit_tiny_patch16_224",
+      "backend": "tpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TPU:0"
+      ],
+      "baseline_p50_ms": 0.4429289999734465,
+      "resolved_p50_ms": 0.43096999991121265,
+      "speedup": 1.0277490314051967,
+      "sqnr_db": 35.02143516281669,
+      "cos": 0.9998426664260466,
+      "finite": true,
+      "artifact_bytes": 19636745
+    },
+    {
+      "model": "deit_tiny_patch16_224",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1.9932599998355727,
+      "resolved_p50_ms": 1.9932599998355727,
+      "speedup": 1.0,
+      "sqnr_db": 44.8770894829475,
+      "cos": 0.9999837461526322,
+      "finite": true,
+      "artifact_bytes": 23185532,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "densenet121",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 45.90570001164451,
+      "resolved_p50_ms": 45.90570001164451,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 32766767
+    },
+    {
+      "model": "densenet121",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.932496000146784,
+      "resolved_p50_ms": 7.684054000492324,
+      "speedup": 1.2926114261443764,
+      "sqnr_db": 52.607682561432334,
+      "cos": 0.9999974508342603,
+      "finite": true,
+      "artifact_bytes": 18620915
+    },
+    {
+      "model": "densenet121",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 19.14560003206134,
+      "resolved_p50_ms": 12.52410002052784,
+      "speedup": 1.5287006651719817,
+      "sqnr_db": 46.02423000718603,
+      "cos": 0.9999886052677542,
+      "finite": true,
+      "artifact_bytes": 31770266
+    },
+    {
+      "model": "densenet121",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.194311000603193,
+      "resolved_p50_ms": 7.194311000603193,
+      "speedup": 1.0,
+      "sqnr_db": 49.49501530428803,
+      "cos": 0.9999952430724479,
+      "finite": true,
+      "artifact_bytes": 32771826,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "depth_anything_v2_metric_indoor_small",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 711.6256000008434,
+      "resolved_p50_ms": 588.5451999492943,
+      "speedup": 1.2091265038983463,
+      "sqnr_db": 38.77349211952942,
+      "cos": 0.9999829399956679,
+      "finite": true,
+      "artifact_bytes": 122116882
+    },
+    {
+      "model": "depth_anything_v2_metric_indoor_small",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 62.93361600000935,
+      "resolved_p50_ms": 32.340353000108735,
+      "speedup": 1.945978016993128,
+      "sqnr_db": 58.90333072724068,
+      "cos": 0.9999996473215231,
+      "finite": true,
+      "artifact_bytes": 52447026
+    },
+    {
+      "model": "depth_anything_v2_metric_indoor_small",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 276.4500000048429,
+      "resolved_p50_ms": 276.4500000048429,
+      "speedup": 1.0,
+      "sqnr_db": 120.80468417330874,
+      "cos": 0.9999999999995977,
+      "finite": true,
+      "artifact_bytes": 100805098
+    },
+    {
+      "model": "depth_anything_v2_metric_indoor_small",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 19.050685000365775,
+      "resolved_p50_ms": 19.050685000365775,
+      "speedup": 1.0,
+      "sqnr_db": 55.287630944658055,
+      "cos": 0.9999985206877541,
+      "finite": true,
+      "artifact_bytes": 100771463,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "depth_anything_v2_metric_outdoor_small",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 718.9902999671176,
+      "resolved_p50_ms": 654.1631000000052,
+      "speedup": 1.09909944472122,
+      "sqnr_db": 35.523196981734024,
+      "cos": 0.9999926419038343,
+      "finite": true,
+      "artifact_bytes": 122103634
+    },
+    {
+      "model": "depth_anything_v2_metric_outdoor_small",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 65.38684400038619,
+      "resolved_p50_ms": 33.43115999996371,
+      "speedup": 1.9558652466877358,
+      "sqnr_db": 59.14517851073298,
+      "cos": 0.9999996866748608,
+      "finite": true,
+      "artifact_bytes": 52440144
+    },
+    {
+      "model": "depth_anything_v2_metric_outdoor_small",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 240.29859999427572,
+      "resolved_p50_ms": 240.29859999427572,
+      "speedup": 1.0,
+      "sqnr_db": 123.81951132907894,
+      "cos": 0.9999999999998015,
+      "finite": true,
+      "artifact_bytes": 100798348
+    },
+    {
+      "model": "depth_anything_v2_metric_outdoor_small",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 20.48801400087541,
+      "resolved_p50_ms": 20.48801400087541,
+      "speedup": 1.0,
+      "sqnr_db": 54.04032059614636,
+      "cos": 0.9999990573867239,
+      "finite": true,
+      "artifact_bytes": 100771463,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "depth_anything_v2_small",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1132.4996000039391,
+      "resolved_p50_ms": 1132.4996000039391,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 100803254
+    },
+    {
+      "model": "depth_anything_v2_small",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 65.34082899997884,
+      "resolved_p50_ms": 33.353100000113045,
+      "speedup": 1.9590631455474117,
+      "sqnr_db": 65.5869822725829,
+      "cos": 0.9999999493263184,
+      "finite": true,
+      "artifact_bytes": 52445160
+    },
+    {
+      "model": "depth_anything_v2_small",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 249.62329998379573,
+      "resolved_p50_ms": 249.62329998379573,
+      "speedup": 1.0,
+      "sqnr_db": 128.80715176159978,
+      "cos": 0.9999999999999679,
+      "finite": true,
+      "artifact_bytes": 100803254
+    },
+    {
+      "model": "depth_anything_v2_small",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 20.41680100001031,
+      "resolved_p50_ms": 20.41680100001031,
+      "speedup": 1.0,
+      "sqnr_db": 57.408565589220245,
+      "cos": 0.9999996985919479,
+      "finite": true,
+      "artifact_bytes": 100769657,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "detr_resnet_50",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 369.3926999694668,
+      "resolved_p50_ms": 369.3926999694668,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 170874661
+    },
+    {
+      "model": "detr_resnet_50",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 47.963225000785314,
+      "resolved_p50_ms": 38.78883600009431,
+      "speedup": 1.236521379519321,
+      "sqnr_db": 47.75183846502499,
+      "cos": 0.9999921779285679,
+      "finite": true,
+      "artifact_bytes": 87839123
+    },
+    {
+      "model": "detr_resnet_50",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 207.11039996240288,
+      "resolved_p50_ms": 207.11039996240288,
+      "speedup": 1.0,
+      "sqnr_db": 113.82234968725116,
+      "cos": 0.9999999999979804,
+      "finite": true,
+      "artifact_bytes": 170877342
+    },
+    {
+      "model": "detr_resnet_50",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 15.720276000138256,
+      "resolved_p50_ms": 15.720276000138256,
+      "speedup": 1.0,
+      "sqnr_db": 45.988044438968664,
+      "cos": 0.9999875621348426,
+      "finite": true,
+      "artifact_bytes": 170811034,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "diffusion_pusht_unet",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 41.06449999380857,
+      "resolved_p50_ms": 41.06449999380857,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 1006858454
+    },
+    {
+      "model": "diffusion_pusht_unet",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 80.91983099984645,
+      "resolved_p50_ms": 80.91983099984645,
+      "speedup": 1.0,
+      "sqnr_db": 127.33737560379592,
+      "cos": 0.999999999999908,
+      "finite": true,
+      "artifact_bytes": 1006857138
+    },
+    {
+      "model": "diffusion_pusht_unet",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 22.70710002630949,
+      "resolved_p50_ms": 20.27300000190735,
+      "speedup": 1.1200660989578817,
+      "sqnr_db": 49.00944467501468,
+      "cos": 0.9999937461539238,
+      "finite": true,
+      "artifact_bytes": 984273505
+    },
+    {
+      "model": "diffusion_pusht_unet",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.202158999964013,
+      "resolved_p50_ms": 5.202158999964013,
+      "speedup": 1.0,
+      "sqnr_db": 68.2233637185722,
+      "cos": 0.9999999251603545,
+      "finite": true,
+      "artifact_bytes": 1006856989,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "dinov2_base",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 127.0527999731712,
+      "resolved_p50_ms": 127.0527999731712,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 347792531
+    },
+    {
+      "model": "dinov2_base",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 20.807366999861188,
+      "resolved_p50_ms": 6.219279999868377,
+      "speedup": 3.345623126841298,
+      "sqnr_db": 41.77745239910443,
+      "cos": 0.9999668228557411,
+      "finite": true,
+      "artifact_bytes": 175861698
+    },
+    {
+      "model": "dinov2_base",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 122.9206999996677,
+      "resolved_p50_ms": 122.9206999996677,
+      "speedup": 1.0,
+      "sqnr_db": 108.72025651932914,
+      "cos": 0.99999999999332,
+      "finite": true,
+      "artifact_bytes": 347793701
+    },
+    {
+      "model": "dinov2_base",
+      "backend": "tpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TPU:0"
+      ],
+      "baseline_p50_ms": 1.512698999931672,
+      "resolved_p50_ms": 1.512698999931672,
+      "speedup": 1.0,
+      "sqnr_db": 76.14573732776915,
+      "cos": 0.999999987938267,
+      "finite": true,
+      "artifact_bytes": 347763700
+    },
+    {
+      "model": "dinov2_base",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.390876000044955,
+      "resolved_p50_ms": 7.390876000044955,
+      "speedup": 1.0,
+      "sqnr_db": 38.19306333549841,
+      "cos": 0.9999248337465771,
+      "finite": true,
+      "artifact_bytes": 347763700,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "dinov2_small",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 192.6619000150822,
+      "resolved_p50_ms": 192.6619000150822,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 89708709
+    },
+    {
+      "model": "dinov2_small",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.4343780001509,
+      "resolved_p50_ms": 5.434923999928287,
+      "speedup": 1.7358803913864085,
+      "sqnr_db": 47.820718429055226,
+      "cos": 0.9999917435408793,
+      "finite": true,
+      "artifact_bytes": 45754170
+    },
+    {
+      "model": "dinov2_small",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 197.6071000099182,
+      "resolved_p50_ms": 38.80500001832843,
+      "speedup": 5.092310267145578,
+      "sqnr_db": 35.330009601822574,
+      "cos": 0.9998535219204854,
+      "finite": true,
+      "artifact_bytes": 89027309
+    },
+    {
+      "model": "dinov2_small",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.519370000503841,
+      "resolved_p50_ms": 3.5019879996980308,
+      "speedup": 1.0049634666958622,
+      "sqnr_db": 42.68675544301503,
+      "cos": 0.9999732410215084,
+      "finite": true,
+      "artifact_bytes": 46629315,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "dpt_hybrid_midas",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 491.87099997652695,
+      "resolved_p50_ms": 491.87099997652695,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 490488901
+    },
+    {
+      "model": "dpt_hybrid_midas",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 80.7135280001603,
+      "resolved_p50_ms": 36.32288500011782,
+      "speedup": 2.2221122578753993,
+      "sqnr_db": 59.7071695535061,
+      "cos": 0.9999995614921472,
+      "finite": true,
+      "artifact_bytes": 256861843
+    },
+    {
+      "model": "dpt_hybrid_midas",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 482.3667000164278,
+      "resolved_p50_ms": 482.3667000164278,
+      "speedup": 1.0,
+      "sqnr_db": 120.18695306018549,
+      "cos": 0.9999999999996305,
+      "finite": true,
+      "artifact_bytes": 490491313
+    },
+    {
+      "model": "dpt_hybrid_midas",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 25.610214000153064,
+      "resolved_p50_ms": 25.610214000153064,
+      "speedup": 1.0,
+      "sqnr_db": 52.17464027632161,
+      "cos": 0.9999987518006176,
+      "finite": true,
+      "artifact_bytes": 490407211,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "edgenext_small",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 27.914499980397522,
+      "resolved_p50_ms": 27.914499980397522,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 22816603
+    },
+    {
+      "model": "edgenext_small",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.091829000069993,
+      "resolved_p50_ms": 4.727908999484498,
+      "speedup": 1.288482709953641,
+      "sqnr_db": 53.68958613413591,
+      "cos": 0.999997862298066,
+      "finite": true,
+      "artifact_bytes": 11657330
+    },
+    {
+      "model": "edgenext_small",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 13.69739999063313,
+      "resolved_p50_ms": 8.471400011330843,
+      "speedup": 1.616899210556968,
+      "sqnr_db": 35.50000643458769,
+      "cos": 0.9998596294655991,
+      "finite": true,
+      "artifact_bytes": 22640438
+    },
+    {
+      "model": "edgenext_small",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.1902290000070934,
+      "resolved_p50_ms": 2.1902290000070934,
+      "speedup": 1.0,
+      "sqnr_db": 52.30654481274221,
+      "cos": 0.9999970603418127,
+      "finite": true,
+      "artifact_bytes": 22817440,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "efficientnet_b3",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 97.80759998830035,
+      "resolved_p50_ms": 97.80759998830035,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 43609693
+    },
+    {
+      "model": "efficientnet_b3",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 8.20108399966557,
+      "resolved_p50_ms": 8.20108399966557,
+      "speedup": 1.0,
+      "sqnr_db": 124.47723077158828,
+      "cos": 0.9999999999998359,
+      "finite": true,
+      "artifact_bytes": 43614384
+    },
+    {
+      "model": "efficientnet_b3",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 18.05030001560226,
+      "resolved_p50_ms": 13.562899956014007,
+      "speedup": 1.3308584501943825,
+      "sqnr_db": 35.39664584325314,
+      "cos": 0.9998653887621526,
+      "finite": true,
+      "artifact_bytes": 40774471
+    },
+    {
+      "model": "efficientnet_b3",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.0640149993341765,
+      "resolved_p50_ms": 5.0640149993341765,
+      "speedup": 1.0,
+      "sqnr_db": 52.82904278628453,
+      "cos": 0.9999976949967245,
+      "finite": true,
+      "artifact_bytes": 43614384,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "eva02_base_patch14_448",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 421.8099999707192,
+      "resolved_p50_ms": 360.27000000467524,
+      "speedup": 1.1708163320988296,
+      "sqnr_db": 36.79202960236269,
+      "cos": 0.9998973039638925,
+      "finite": true,
+      "artifact_bytes": 366605166
+    },
+    {
+      "model": "eva02_base_patch14_448",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 86.6276360000029,
+      "resolved_p50_ms": 33.05936600008863,
+      "speedup": 2.620365919896064,
+      "sqnr_db": 51.7731720244536,
+      "cos": 0.9999971179127196,
+      "finite": true,
+      "artifact_bytes": 185326584
+    },
+    {
+      "model": "eva02_base_patch14_448",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 334.0135000180453,
+      "resolved_p50_ms": 334.0135000180453,
+      "speedup": 1.0,
+      "sqnr_db": 109.3560278077854,
+      "cos": 0.9999999999944417,
+      "finite": true,
+      "artifact_bytes": 361787585
+    },
+    {
+      "model": "eva02_base_patch14_448",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 21.4329989998987,
+      "resolved_p50_ms": 21.4329989998987,
+      "speedup": 1.0,
+      "sqnr_db": 45.715540180763064,
+      "cos": 0.99998663543397,
+      "finite": true,
+      "artifact_bytes": 361786063,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "eva02_tiny_patch14_336",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 55.658600002061576,
+      "resolved_p50_ms": 55.658600002061576,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999998,
+      "finite": true,
+      "artifact_bytes": 30759806
+    },
+    {
+      "model": "eva02_tiny_patch14_336",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.176546000162489,
+      "resolved_p50_ms": 6.074897999951645,
+      "speedup": 1.5105679141008677,
+      "sqnr_db": 49.26926243124526,
+      "cos": 0.9999940957644724,
+      "finite": true,
+      "artifact_bytes": 16193777
+    },
+    {
+      "model": "eva02_tiny_patch14_336",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 172.14589996729046,
+      "resolved_p50_ms": 41.67449998203665,
+      "speedup": 4.130725024691169,
+      "sqnr_db": 35.95734932630385,
+      "cos": 0.9998733701913299,
+      "finite": true,
+      "artifact_bytes": 29854495
+    },
+    {
+      "model": "eva02_tiny_patch14_336",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.03358000019216,
+      "resolved_p50_ms": 3.03358000019216,
+      "speedup": 1.0,
+      "sqnr_db": 44.358120647517055,
+      "cos": 0.9999818351719091,
+      "finite": true,
+      "artifact_bytes": 30759829,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "fastvit_t8",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 20.202499988954514,
+      "resolved_p50_ms": 20.202499988954514,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 16544177
+    },
+    {
+      "model": "fastvit_t8",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 4.575946000841213,
+      "resolved_p50_ms": 3.89893800002028,
+      "speedup": 1.1736390783381043,
+      "sqnr_db": 48.56691420575789,
+      "cos": 0.9999962802558813,
+      "finite": true,
+      "artifact_bytes": 10539954
+    },
+    {
+      "model": "fastvit_t8",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.079200004227459,
+      "resolved_p50_ms": 4.742200020700693,
+      "speedup": 1.4928092390294112,
+      "sqnr_db": 36.457448767049236,
+      "cos": 0.9999127594424059,
+      "finite": true,
+      "artifact_bytes": 13007660
+    },
+    {
+      "model": "fastvit_t8",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 10.04291099980037,
+      "resolved_p50_ms": 10.04291099980037,
+      "speedup": 1.0,
+      "sqnr_db": 106.35077386896424,
+      "cos": 0.9999999999914055,
+      "finite": true,
+      "artifact_bytes": 16547281,
+      "trt_fp16_enable": false
+    },
+    {
+      "model": "ghostnet_100",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 15.903899969998747,
+      "resolved_p50_ms": 15.903899969998747,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 21120871
+    },
+    {
+      "model": "ghostnet_100",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.9463099999702536,
+      "resolved_p50_ms": 2.7404689999457332,
+      "speedup": 1.075111595872311,
+      "sqnr_db": 47.90525691660983,
+      "cos": 0.9999919075112906,
+      "finite": true,
+      "artifact_bytes": 10557102
+    },
+    {
+      "model": "ghostnet_100",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 4.480700008571148,
+      "resolved_p50_ms": 3.4001999883912504,
+      "speedup": 1.3177754319948454,
+      "sqnr_db": 35.22802263810685,
+      "cos": 0.9998499970084282,
+      "finite": true,
+      "artifact_bytes": 21012612
+    },
+    {
+      "model": "ghostnet_100",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.044355999714753,
+      "resolved_p50_ms": 2.044355999714753,
+      "speedup": 1.0,
+      "sqnr_db": 50.19499472789141,
+      "cos": 0.9999952249347923,
+      "finite": true,
+      "artifact_bytes": 21124244,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "hivt_mlp_decoder_n128",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.729400002863258,
+      "resolved_p50_ms": 2.729400002863258,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 187397
+    },
+    {
+      "model": "hivt_mlp_decoder_n128",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 0.5500009999650501,
+      "resolved_p50_ms": 0.5500009999650501,
+      "speedup": 1.0,
+      "sqnr_db": 131.842404230547,
+      "cos": 0.999999999999967,
+      "finite": true,
+      "artifact_bytes": 187397
+    },
+    {
+      "model": "hivt_mlp_decoder_n128",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.7379999519325793,
+      "resolved_p50_ms": 1.9978000200353563,
+      "speedup": 1.370507520509547,
+      "sqnr_db": 37.57028868465889,
+      "cos": 0.9999133468298901,
+      "finite": true,
+      "artifact_bytes": 216810
+    },
+    {
+      "model": "hivt_mlp_decoder_n128",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 0.4016430000319815,
+      "resolved_p50_ms": 0.4016430000319815,
+      "speedup": 1.0,
+      "sqnr_db": 60.37800967534541,
+      "cos": 0.9999995417551042,
+      "finite": true,
+      "artifact_bytes": 187397,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "hivt_mlp_decoder_n512",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 8.525900018867105,
+      "resolved_p50_ms": 8.525900018867105,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 566312
+    },
+    {
+      "model": "hivt_mlp_decoder_n512",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1.215696000144817,
+      "resolved_p50_ms": 1.0484970000561589,
+      "speedup": 1.159465406271742,
+      "sqnr_db": 67.53373414340928,
+      "cos": 0.9999999126747801,
+      "finite": true,
+      "artifact_bytes": 306151
+    },
+    {
+      "model": "hivt_mlp_decoder_n512",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 10.615099978167564,
+      "resolved_p50_ms": 8.994600037112832,
+      "speedup": 1.1801636464510203,
+      "sqnr_db": 38.53360680028758,
+      "cos": 0.9999300066361902,
+      "finite": true,
+      "artifact_bytes": 658799
+    },
+    {
+      "model": "hivt_mlp_decoder_n512",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 0.9466000001339125,
+      "resolved_p50_ms": 0.9466000001339125,
+      "speedup": 1.0,
+      "sqnr_db": 62.738594005101554,
+      "cos": 0.999999733898261,
+      "finite": true,
+      "artifact_bytes": 566312,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "hivt_temporal_encoder",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 91.53469995362684,
+      "resolved_p50_ms": 63.770700013265014,
+      "speedup": 1.4353723564989347,
+      "sqnr_db": 35.448433822977464,
+      "cos": 0.9998574356707435,
+      "finite": true,
+      "artifact_bytes": 3619615
+    },
+    {
+      "model": "hivt_temporal_encoder",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.060817000161478,
+      "resolved_p50_ms": 3.46786099999008,
+      "speedup": 1.7477104763365128,
+      "sqnr_db": 62.097262768949754,
+      "cos": 0.9999996915352004,
+      "finite": true,
+      "artifact_bytes": 1764985
+    },
+    {
+      "model": "hivt_temporal_encoder",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 23.384900006931275,
+      "resolved_p50_ms": 19.442499964497983,
+      "speedup": 1.202772279780487,
+      "sqnr_db": 35.955108405849,
+      "cos": 0.9998731341691047,
+      "finite": true,
+      "artifact_bytes": 3484977
+    },
+    {
+      "model": "hivt_temporal_encoder",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.4707430000034947,
+      "resolved_p50_ms": 2.4707430000034947,
+      "speedup": 1.0,
+      "sqnr_db": 58.73523267948653,
+      "cos": 0.9999993310305613,
+      "finite": true,
+      "artifact_bytes": 3339307,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "hubert_base_ls960",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 100.68049997789785,
+      "resolved_p50_ms": 100.68049997789785,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 379037196
+    },
+    {
+      "model": "hubert_base_ls960",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 11.692560000483354,
+      "resolved_p50_ms": 4.688279000220064,
+      "speedup": 2.493998330716776,
+      "sqnr_db": 40.37986553120871,
+      "cos": 0.9999545282677428,
+      "finite": true,
+      "artifact_bytes": 201766541
+    },
+    {
+      "model": "hubert_base_ls960",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 41.64100001798943,
+      "resolved_p50_ms": 41.64100001798943,
+      "speedup": 1.0,
+      "sqnr_db": 95.15880127869904,
+      "cos": 0.9999999998486706,
+      "finite": true,
+      "artifact_bytes": 379038256
+    },
+    {
+      "model": "hubert_base_ls960",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 4.179241000201728,
+      "resolved_p50_ms": 4.179241000201728,
+      "speedup": 1.0,
+      "sqnr_db": 35.71010447268848,
+      "cos": 0.9998660400556371,
+      "finite": true,
+      "artifact_bytes": 379005497,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "mask2former_swin_tiny",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 775.220800016541,
+      "resolved_p50_ms": 775.220800016541,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 203359463
+    },
+    {
+      "model": "mask2former_swin_tiny",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 67.64446300076088,
+      "resolved_p50_ms": 67.64446300076088,
+      "speedup": 1.0,
+      "sqnr_db": 118.36374263308895,
+      "cos": 0.9999999999993776,
+      "finite": true,
+      "artifact_bytes": 203153846
+    },
+    {
+      "model": "mask2former_swin_tiny",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 151.75389999058098,
+      "resolved_p50_ms": 151.75389999058098,
+      "speedup": 1.0,
+      "sqnr_db": 117.22856811246622,
+      "cos": 0.999999999999155,
+      "finite": true,
+      "artifact_bytes": 203362378
+    },
+    {
+      "model": "mask2former_swin_tiny",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 27.33055200042145,
+      "resolved_p50_ms": 27.33055200042145,
+      "speedup": 1.0,
+      "sqnr_db": 40.1217415475849,
+      "cos": 0.9999549802208347,
+      "finite": true,
+      "artifact_bytes": 203153263,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "mit_b2",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 288.424699974712,
+      "resolved_p50_ms": 286.9596999953501,
+      "speedup": 1.0051052464139933,
+      "sqnr_db": 35.08301980137449,
+      "cos": 0.999844872378282,
+      "finite": true,
+      "artifact_bytes": 98891709
+    },
+    {
+      "model": "mit_b2",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 32.1661769999082,
+      "resolved_p50_ms": 16.5389660000983,
+      "speedup": 1.9448723094126334,
+      "sqnr_db": 47.526590757956775,
+      "cos": 0.9999915022132309,
+      "finite": true,
+      "artifact_bytes": 50369854
+    },
+    {
+      "model": "mit_b2",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 57.092999981250614,
+      "resolved_p50_ms": 57.092999981250614,
+      "speedup": 1.0,
+      "sqnr_db": 110.78638089890335,
+      "cos": 0.9999999999960948,
+      "finite": true,
+      "artifact_bytes": 99011458
+    },
+    {
+      "model": "mit_b2",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 10.459201999765355,
+      "resolved_p50_ms": 10.459201999765355,
+      "speedup": 1.0,
+      "sqnr_db": 41.41266757080855,
+      "cos": 0.99996390164384,
+      "finite": true,
+      "artifact_bytes": 98979186,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "mobilenet_v2_1_0_224",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.221999985631555,
+      "resolved_p50_ms": 7.221999985631555,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 9449063
+    },
+    {
+      "model": "mobilenet_v2_1_0_224",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.40168399977847,
+      "resolved_p50_ms": 2.033173999734572,
+      "speedup": 1.18124862903618,
+      "sqnr_db": 36.17309706254458,
+      "cos": 0.9998796662954768,
+      "finite": true,
+      "artifact_bytes": 4940366
+    },
+    {
+      "model": "mobilenet_v2_1_0_224",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.926899997983128,
+      "resolved_p50_ms": 7.926899997983128,
+      "speedup": 1.0,
+      "sqnr_db": 107.73560395468436,
+      "cos": 0.9999999999916341,
+      "finite": true,
+      "artifact_bytes": 9449063
+    },
+    {
+      "model": "mobilenet_v2_1_0_224",
+      "backend": "tpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TPU:0"
+      ],
+      "baseline_p50_ms": 0.37075999989610864,
+      "resolved_p50_ms": 0.37075999989610864,
+      "speedup": 1.0,
+      "sqnr_db": 70.08133903559313,
+      "cos": 0.9999999517940824,
+      "finite": true,
+      "artifact_bytes": 9442775
+    },
+    {
+      "model": "mobilenet_v2_1_0_224",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 0.7495929994547623,
+      "resolved_p50_ms": 0.7495929994547623,
+      "speedup": 1.0,
+      "sqnr_db": 36.629505642173896,
+      "cos": 0.9998919072644006,
+      "finite": true,
+      "artifact_bytes": 9442775,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "mobilenetv3_large_100",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.28049997612834,
+      "resolved_p50_ms": 6.28049997612834,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 22220783
+    },
+    {
+      "model": "mobilenetv3_large_100",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.5017419993673684,
+      "resolved_p50_ms": 2.334769999833952,
+      "speedup": 1.0715153953260026,
+      "sqnr_db": 47.048518803209625,
+      "cos": 0.9999903545051089,
+      "finite": true,
+      "artifact_bytes": 11231427
+    },
+    {
+      "model": "mobilenetv3_large_100",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 4.574000020511448,
+      "resolved_p50_ms": 3.6655000294558704,
+      "speedup": 1.2478515847101062,
+      "sqnr_db": 36.482427307971534,
+      "cos": 0.999894264535397,
+      "finite": true,
+      "artifact_bytes": 21979920
+    },
+    {
+      "model": "mobilenetv3_large_100",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1.5612200004397891,
+      "resolved_p50_ms": 1.5612200004397891,
+      "speedup": 1.0,
+      "sqnr_db": 49.20010927014813,
+      "cos": 0.9999946375045798,
+      "finite": true,
+      "artifact_bytes": 22223127,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "mobilenetv4_conv_medium",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 16.02519996231422,
+      "resolved_p50_ms": 16.02519996231422,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999998,
+      "finite": true,
+      "artifact_bytes": 39362650
+    },
+    {
+      "model": "mobilenetv4_conv_medium",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.6401139996087295,
+      "resolved_p50_ms": 2.9860089998692274,
+      "speedup": 1.2190566069185151,
+      "sqnr_db": 64.7548089627999,
+      "cos": 0.9999998976255482,
+      "finite": true,
+      "artifact_bytes": 23417691
+    },
+    {
+      "model": "mobilenetv4_conv_medium",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.000399964861572,
+      "resolved_p50_ms": 2.487800025846809,
+      "speedup": 3.617814885180722,
+      "sqnr_db": 37.796588765902996,
+      "cos": 0.9999607865679501,
+      "finite": true,
+      "artifact_bytes": 11321302
+    },
+    {
+      "model": "mobilenetv4_conv_medium",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1.7493599998488207,
+      "resolved_p50_ms": 1.7493599998488207,
+      "speedup": 1.0,
+      "sqnr_db": 56.43579539211036,
+      "cos": 0.9999997883290156,
+      "finite": true,
+      "artifact_bytes": 39366001,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "mobilenetv4_hybrid_medium",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 15.917600016109645,
+      "resolved_p50_ms": 15.917600016109645,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 45132180
+    },
+    {
+      "model": "mobilenetv4_hybrid_medium",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.31926899930113,
+      "resolved_p50_ms": 5.31926899930113,
+      "speedup": 1.0,
+      "sqnr_db": 119.46201723396776,
+      "cos": 0.9999999999999761,
+      "finite": true,
+      "artifact_bytes": 45136935
+    },
+    {
+      "model": "mobilenetv4_hybrid_medium",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.472500008996576,
+      "resolved_p50_ms": 7.146500051021576,
+      "speedup": 1.325474000051606,
+      "sqnr_db": 38.66388167426045,
+      "cos": 0.999998246439201,
+      "finite": true,
+      "artifact_bytes": 43314782
+    },
+    {
+      "model": "mobilenetv4_hybrid_medium",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.670189999662398,
+      "resolved_p50_ms": 2.670189999662398,
+      "speedup": 1.0,
+      "sqnr_db": 43.034444831282464,
+      "cos": 0.9999995208345869,
+      "finite": true,
+      "artifact_bytes": 45136935,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "mobilevit_small",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 44.908100040629506,
+      "resolved_p50_ms": 34.54389999387786,
+      "speedup": 1.3000298185378163,
+      "sqnr_db": 71.00680329346459,
+      "cos": 0.9999999604957089,
+      "finite": true,
+      "artifact_bytes": 23906501
+    },
+    {
+      "model": "mobilevit_small",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.95703699986916,
+      "resolved_p50_ms": 5.470407000302657,
+      "speedup": 1.4545603278565795,
+      "sqnr_db": 45.09894969969767,
+      "cos": 0.9999864619064576,
+      "finite": true,
+      "artifact_bytes": 10596502
+    },
+    {
+      "model": "mobilevit_small",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 14.327900018543005,
+      "resolved_p50_ms": 13.059800025075674,
+      "speedup": 1.097099495477151,
+      "sqnr_db": 70.13876893278338,
+      "cos": 0.9999999547148949,
+      "finite": true,
+      "artifact_bytes": 24056791
+    },
+    {
+      "model": "mobilevit_small",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.691030999812938,
+      "resolved_p50_ms": 2.691030999812938,
+      "speedup": 1.0,
+      "sqnr_db": 45.15182991591334,
+      "cos": 0.9999847628680218,
+      "finite": true,
+      "artifact_bytes": 21347523,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "moonshine_tiny_encoder",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 10.206200007814914,
+      "resolved_p50_ms": 10.206200007814914,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 31779460
+    },
+    {
+      "model": "moonshine_tiny_encoder",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.6820599998463877,
+      "resolved_p50_ms": 2.9101129994160146,
+      "speedup": 1.2652635827492895,
+      "sqnr_db": 55.96806049307118,
+      "cos": 0.9999987424872997,
+      "finite": true,
+      "artifact_bytes": 16032798
+    },
+    {
+      "model": "moonshine_tiny_encoder",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.676000008359551,
+      "resolved_p50_ms": 4.972600028850138,
+      "speedup": 1.5436592454299096,
+      "sqnr_db": 36.460227107302515,
+      "cos": 0.999887069468637,
+      "finite": true,
+      "artifact_bytes": 32471475
+    },
+    {
+      "model": "moonshine_tiny_encoder",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1.2002540006506024,
+      "resolved_p50_ms": 1.2002540006506024,
+      "speedup": 1.0,
+      "sqnr_db": 48.6834418872059,
+      "cos": 0.9999932553842971,
+      "finite": true,
+      "artifact_bytes": 31764973,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "owlvit_base_patch16",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 755.4513999493793,
+      "resolved_p50_ms": 724.5667999959551,
+      "speedup": 1.0426249173348774,
+      "sqnr_db": 35.32775746813804,
+      "cos": 0.9998540276718857,
+      "finite": true,
+      "artifact_bytes": 357977841
+    },
+    {
+      "model": "owlvit_base_patch16",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 233.6461810000401,
+      "resolved_p50_ms": 100.01429200019629,
+      "speedup": 2.336127930591975,
+      "sqnr_db": 53.62263586588714,
+      "cos": 0.9999978287854927,
+      "finite": true,
+      "artifact_bytes": 180766523
+    },
+    {
+      "model": "owlvit_base_patch16",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 594.3501999718137,
+      "resolved_p50_ms": 594.3501999718137,
+      "speedup": 1.0,
+      "sqnr_db": 110.54299870010178,
+      "cos": 0.9999999999956046,
+      "finite": true,
+      "artifact_bytes": 350876621
+    },
+    {
+      "model": "owlvit_base_patch16",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 36.6448169997966,
+      "resolved_p50_ms": 36.6448169997966,
+      "speedup": 1.0,
+      "sqnr_db": 39.21616928716451,
+      "cos": 0.9999403475777158,
+      "finite": true,
+      "artifact_bytes": 350852700,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "poolformerv2_s12",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 33.34399999585003,
+      "resolved_p50_ms": 33.34399999585003,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 47950849
+    },
+    {
+      "model": "poolformerv2_s12",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.4182119999713905,
+      "resolved_p50_ms": 4.702625999925658,
+      "speedup": 1.3648144675066343,
+      "sqnr_db": 53.71328888736159,
+      "cos": 0.9999979270365887,
+      "finite": true,
+      "artifact_bytes": 24213227
+    },
+    {
+      "model": "poolformerv2_s12",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 16.320199996698648,
+      "resolved_p50_ms": 13.935499999206513,
+      "speedup": 1.1711241073250274,
+      "sqnr_db": 37.57190378012446,
+      "cos": 0.9999158653999732,
+      "finite": true,
+      "artifact_bytes": 46349154
+    },
+    {
+      "model": "poolformerv2_s12",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.5409909999325464,
+      "resolved_p50_ms": 2.5409909999325464,
+      "speedup": 1.0,
+      "sqnr_db": 47.91058394040646,
+      "cos": 0.999992554562553,
+      "finite": true,
+      "artifact_bytes": 47951493,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "qwen2_5_0_5b_instruct",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 155.24950000690296,
+      "resolved_p50_ms": 155.24950000690296,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 1980378610
+    },
+    {
+      "model": "qwen2_5_0_5b_instruct",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 11.4246979999848,
+      "resolved_p50_ms": 10.212993999971332,
+      "speedup": 1.1186433674607927,
+      "sqnr_db": 50.81161128258316,
+      "cos": 0.9999958650096059,
+      "finite": true,
+      "artifact_bytes": 2250174769
+    },
+    {
+      "model": "qwen2_5_0_5b_instruct",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 157.51069999532774,
+      "resolved_p50_ms": 157.51069999532774,
+      "speedup": 1.0,
+      "sqnr_db": 110.014353604313,
+      "cos": 0.9999999999949905,
+      "finite": true,
+      "artifact_bytes": 1980380066
+    },
+    {
+      "model": "qwen2_5_0_5b_instruct",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.953142999942429,
+      "resolved_p50_ms": 5.953142999942429,
+      "speedup": 1.0,
+      "sqnr_db": 51.07836014901608,
+      "cos": 0.9999960994995981,
+      "finite": true,
+      "artifact_bytes": 1980360150,
+      "trt_fp16_enable": false
+    },
+    {
+      "model": "regnety_032",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 23.17830000538379,
+      "resolved_p50_ms": 23.17830000538379,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 78333449
+    },
+    {
+      "model": "regnety_032",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 10.30653700036055,
+      "resolved_p50_ms": 6.330010000056063,
+      "speedup": 1.6282023251573483,
+      "sqnr_db": 58.34596712032341,
+      "cos": 0.9999992828940348,
+      "finite": true,
+      "artifact_bytes": 39162437
+    },
+    {
+      "model": "regnety_032",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 14.914600003976375,
+      "resolved_p50_ms": 12.056300009135157,
+      "speedup": 1.2370793686848751,
+      "sqnr_db": 35.19886975061405,
+      "cos": 0.9998518362339855,
+      "finite": true,
+      "artifact_bytes": 52738532
+    },
+    {
+      "model": "regnety_032",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.7097870008437894,
+      "resolved_p50_ms": 3.7097870008437894,
+      "speedup": 1.0,
+      "sqnr_db": 55.997525342091194,
+      "cos": 0.9999987434726785,
+      "finite": true,
+      "artifact_bytes": 78337346,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "repvit_m1",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 22.155000013299286,
+      "resolved_p50_ms": 22.155000013299286,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 22649938
+    },
+    {
+      "model": "repvit_m1",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.381902999943122,
+      "resolved_p50_ms": 4.438515999936499,
+      "speedup": 1.2125455895664499,
+      "sqnr_db": 42.32366257616512,
+      "cos": 0.9999715841804022,
+      "finite": true,
+      "artifact_bytes": 11305627
+    },
+    {
+      "model": "repvit_m1",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 8.320200024172664,
+      "resolved_p50_ms": 5.79899997683242,
+      "speedup": 1.4347646244891685,
+      "sqnr_db": 35.89617853551326,
+      "cos": 0.9998766724068281,
+      "finite": true,
+      "artifact_bytes": 22417434
+    },
+    {
+      "model": "repvit_m1",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.7907499998036656,
+      "resolved_p50_ms": 2.7907499998036656,
+      "speedup": 1.0,
+      "sqnr_db": 43.78838036935803,
+      "cos": 0.9999791072428699,
+      "finite": true,
+      "artifact_bytes": 22655212,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "repvit_m2_3",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 93.32510002423078,
+      "resolved_p50_ms": 93.32510002423078,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 96444794
+    },
+    {
+      "model": "repvit_m2_3",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 11.5780830001313,
+      "resolved_p50_ms": 11.5780830001313,
+      "speedup": 1.0,
+      "sqnr_db": 114.71433465880503,
+      "cos": 0.9999999999983317,
+      "finite": true,
+      "artifact_bytes": 96455752
+    },
+    {
+      "model": "repvit_m2_3",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 26.496500009670854,
+      "resolved_p50_ms": 26.496500009670854,
+      "speedup": 1.0,
+      "sqnr_db": 113.91310948308119,
+      "cos": 0.9999999999982332,
+      "finite": true,
+      "artifact_bytes": 96444794
+    },
+    {
+      "model": "repvit_m2_3",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.068365000122867,
+      "resolved_p50_ms": 7.068365000122867,
+      "speedup": 1.0,
+      "sqnr_db": 38.85571698354888,
+      "cos": 0.9999372838117019,
+      "finite": true,
+      "artifact_bytes": 96455752,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "resnet_50",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 18.172399955801666,
+      "resolved_p50_ms": 18.172399955801666,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 94902723
+    },
+    {
+      "model": "resnet_50",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 8.08252399929188,
+      "resolved_p50_ms": 4.8641559997122386,
+      "speedup": 1.661649831907126,
+      "sqnr_db": 37.345613277843775,
+      "cos": 0.9999079542888261,
+      "finite": true,
+      "artifact_bytes": 49719572
+    },
+    {
+      "model": "resnet_50",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 15.596500015817583,
+      "resolved_p50_ms": 15.596500015817583,
+      "speedup": 1.0,
+      "sqnr_db": 111.98077282540359,
+      "cos": 0.999999999996849,
+      "finite": true,
+      "artifact_bytes": 94902723
+    },
+    {
+      "model": "resnet_50",
+      "backend": "tpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TPU:0"
+      ],
+      "baseline_p50_ms": 0.807249999979831,
+      "resolved_p50_ms": 0.807249999979831,
+      "speedup": 1.0,
+      "sqnr_db": 69.2795176734911,
+      "cos": 0.9999999419212449,
+      "finite": true,
+      "artifact_bytes": 94884466
+    },
+    {
+      "model": "resnet_50",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.516399000342062,
+      "resolved_p50_ms": 2.516399000342062,
+      "speedup": 1.0,
+      "sqnr_db": 35.04926895597378,
+      "cos": 0.9998497991603517,
+      "finite": true,
+      "artifact_bytes": 94884466,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "rtdetr_v2_r18vd",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 439.6861999994144,
+      "resolved_p50_ms": 439.6861999994144,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 84689707
+    },
+    {
+      "model": "rtdetr_v2_r18vd",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 25.268624000091222,
+      "resolved_p50_ms": 25.268624000091222,
+      "speedup": 1.0,
+      "sqnr_db": 120.02558794979768,
+      "cos": 0.9999999999995054,
+      "finite": true,
+      "artifact_bytes": 84581661
+    },
+    {
+      "model": "rtdetr_v2_r18vd",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 18.973688000187394,
+      "resolved_p50_ms": 18.973688000187394,
+      "speedup": 1.0,
+      "sqnr_db": 119.78047697309836,
+      "cos": 0.9999999999994762,
+      "finite": true,
+      "artifact_bytes": 84581661,
+      "trt_fp16_enable": false
+    },
+    {
+      "model": "sam2_1_hiera_small",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1514.6683999919333,
+      "resolved_p50_ms": 1514.6683999919333,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 138772268
+    },
+    {
+      "model": "sam2_1_hiera_small",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 196.05181299994,
+      "resolved_p50_ms": 101.62626300007105,
+      "speedup": 1.9291451561079536,
+      "sqnr_db": 48.14467251114646,
+      "cos": 0.9999924752384062,
+      "finite": true,
+      "artifact_bytes": 69725387
+    },
+    {
+      "model": "sam2_1_hiera_small",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 459.77429999038577,
+      "resolved_p50_ms": 459.77429999038577,
+      "speedup": 1.0,
+      "sqnr_db": 107.53759233654746,
+      "cos": 0.9999999999911963,
+      "finite": true,
+      "artifact_bytes": 138773321
+    },
+    {
+      "model": "sam2_1_hiera_small",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 39.50195600009465,
+      "resolved_p50_ms": 39.50195600009465,
+      "speedup": 1.0,
+      "sqnr_db": 42.247127848672896,
+      "cos": 0.9999702066454794,
+      "finite": true,
+      "artifact_bytes": 138737123,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "sam2_1_hiera_tiny",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1201.2480000266805,
+      "resolved_p50_ms": 1201.2480000266805,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 109893960
+    },
+    {
+      "model": "sam2_1_hiera_tiny",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 169.14166000060504,
+      "resolved_p50_ms": 78.45908700073778,
+      "speedup": 2.1557943950968297,
+      "sqnr_db": 46.873955254389095,
+      "cos": 0.9999898751627563,
+      "finite": true,
+      "artifact_bytes": 55278222
+    },
+    {
+      "model": "sam2_1_hiera_tiny",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 373.7783000105992,
+      "resolved_p50_ms": 373.7783000105992,
+      "speedup": 1.0,
+      "sqnr_db": 103.06312419214504,
+      "cos": 0.9999999999755533,
+      "finite": true,
+      "artifact_bytes": 109893960
+    },
+    {
+      "model": "sam2_1_hiera_tiny",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 36.71796100024949,
+      "resolved_p50_ms": 36.71796100024949,
+      "speedup": 1.0,
+      "sqnr_db": 41.044499113241464,
+      "cos": 0.9999607655219878,
+      "finite": true,
+      "artifact_bytes": 109883875,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "segformer_b0",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 87.80259999912232,
+      "resolved_p50_ms": 83.41900003142655,
+      "speedup": 1.0525491790364825,
+      "sqnr_db": 38.50720076285724,
+      "cos": 0.9999299558381688,
+      "finite": true,
+      "artifact_bytes": 17527911
+    },
+    {
+      "model": "segformer_b0",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 16.651759999149363,
+      "resolved_p50_ms": 9.523497999907704,
+      "speedup": 1.7484919931007221,
+      "sqnr_db": 59.12497808086577,
+      "cos": 0.9999995733801458,
+      "finite": true,
+      "artifact_bytes": 8046461
+    },
+    {
+      "model": "segformer_b0",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 40.02750001382083,
+      "resolved_p50_ms": 24.231299990788102,
+      "speedup": 1.6518923883175023,
+      "sqnr_db": 36.3020326118976,
+      "cos": 0.9998841883958512,
+      "finite": true,
+      "artifact_bytes": 15392224
+    },
+    {
+      "model": "segformer_b0",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 7.32780299949809,
+      "resolved_p50_ms": 7.32780299949809,
+      "speedup": 1.0,
+      "sqnr_db": 59.2691114495898,
+      "cos": 0.9999995414900518,
+      "finite": true,
+      "artifact_bytes": 16405011,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "segformer_b2",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 380.4692000267096,
+      "resolved_p50_ms": 312.32060003094375,
+      "speedup": 1.2182007846713085,
+      "sqnr_db": 38.512624702512056,
+      "cos": 0.9999562890418888,
+      "finite": true,
+      "artifact_bytes": 119813535
+    },
+    {
+      "model": "segformer_b2",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 69.74028600052407,
+      "resolved_p50_ms": 28.233862999513804,
+      "speedup": 2.4700936602874717,
+      "sqnr_db": 66.02843266062537,
+      "cos": 0.9999998894691476,
+      "finite": true,
+      "artifact_bytes": 57009295
+    },
+    {
+      "model": "segformer_b2",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 200.21229999838397,
+      "resolved_p50_ms": 200.21229999838397,
+      "speedup": 1.0,
+      "sqnr_db": 125.62890995686402,
+      "cos": 0.9999999999998501,
+      "finite": true,
+      "artifact_bytes": 112559724
+    },
+    {
+      "model": "segformer_b2",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 15.545433000625053,
+      "resolved_p50_ms": 15.545433000625053,
+      "speedup": 1.0,
+      "sqnr_db": 55.97229300672577,
+      "cos": 0.99999889345139,
+      "finite": true,
+      "artifact_bytes": 112516679,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "siglip2_base_patch16_224",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 114.4071000162512,
+      "resolved_p50_ms": 106.3894999679178,
+      "speedup": 1.0753608208587422,
+      "sqnr_db": 44.11852377558904,
+      "cos": 0.9999806420651823,
+      "finite": true,
+      "artifact_bytes": 372101454
+    },
+    {
+      "model": "siglip2_base_patch16_224",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 17.22003300005781,
+      "resolved_p50_ms": 4.497350000065126,
+      "speedup": 3.8289288135921042,
+      "sqnr_db": 38.99923314706936,
+      "cos": 0.9999371216939896,
+      "finite": true,
+      "artifact_bytes": 192567335
+    },
+    {
+      "model": "siglip2_base_patch16_224",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 315.9876000136137,
+      "resolved_p50_ms": 315.9876000136137,
+      "speedup": 1.0,
+      "sqnr_db": 103.39038652731358,
+      "cos": 0.9999999999771056,
+      "finite": true,
+      "artifact_bytes": 372975244
+    },
+    {
+      "model": "siglip2_base_patch16_224",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.756841999982498,
+      "resolved_p50_ms": 5.756841999982498,
+      "speedup": 1.0,
+      "sqnr_db": 36.624210638819065,
+      "cos": 0.9998912147186275,
+      "finite": true,
+      "artifact_bytes": 372934982,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "smollm2_135m_instruct",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 86.83129999553785,
+      "resolved_p50_ms": 86.83129999553785,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 542976990
+    },
+    {
+      "model": "smollm2_135m_instruct",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 13.357414999973116,
+      "resolved_p50_ms": 12.43702800002211,
+      "speedup": 1.0740037732446506,
+      "sqnr_db": 66.39187803317132,
+      "cos": 0.9999998882415118,
+      "finite": true,
+      "artifact_bytes": 596845087
+    },
+    {
+      "model": "smollm2_135m_instruct",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 168.21740003069863,
+      "resolved_p50_ms": 168.21740003069863,
+      "speedup": 1.0,
+      "sqnr_db": 121.69006222623378,
+      "cos": 0.999999999999656,
+      "finite": true,
+      "artifact_bytes": 542978356
+    },
+    {
+      "model": "smolvla_base_vision",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 907.4216999579221,
+      "resolved_p50_ms": 907.4216999579221,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 347615786
+    },
+    {
+      "model": "smolvla_base_vision",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 84.36336800059507,
+      "resolved_p50_ms": 30.12931099965499,
+      "speedup": 2.8000430544714785,
+      "sqnr_db": 45.289254035361346,
+      "cos": 0.9999852084094167,
+      "finite": true,
+      "artifact_bytes": 176533592
+    },
+    {
+      "model": "smolvla_base_vision",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 314.5298000308685,
+      "resolved_p50_ms": 314.5298000308685,
+      "speedup": 1.0,
+      "sqnr_db": 108.47943322740143,
+      "cos": 0.999999999992903,
+      "finite": true,
+      "artifact_bytes": 347616792
+    },
+    {
+      "model": "smolvla_base_vision",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 22.363094999491295,
+      "resolved_p50_ms": 22.363094999491295,
+      "speedup": 1.0,
+      "sqnr_db": 42.40312887496699,
+      "cos": 0.9999713259010247,
+      "finite": true,
+      "artifact_bytes": 347574375,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "smolvlm2_500m_video_vision",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 940.7239999854937,
+      "resolved_p50_ms": 940.7239999854937,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 347565777
+    },
+    {
+      "model": "smolvlm2_500m_video_vision",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 88.55296699948667,
+      "resolved_p50_ms": 31.298283000069205,
+      "speedup": 2.829323480757423,
+      "sqnr_db": 44.617398915931766,
+      "cos": 0.9999827399543544,
+      "finite": true,
+      "artifact_bytes": 176518621
+    },
+    {
+      "model": "smolvlm2_500m_video_vision",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 363.24799997964874,
+      "resolved_p50_ms": 363.24799997964874,
+      "speedup": 1.0,
+      "sqnr_db": 108.72933571392997,
+      "cos": 0.9999999999932996,
+      "finite": true,
+      "artifact_bytes": 347566785
+    },
+    {
+      "model": "smolvlm2_500m_video_vision",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 22.721994999301387,
+      "resolved_p50_ms": 22.721994999301387,
+      "speedup": 1.0,
+      "sqnr_db": 42.59395652572849,
+      "cos": 0.9999724853526052,
+      "finite": true,
+      "artifact_bytes": 347515086,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "smolvlm_256m_vision",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1614.234699984081,
+      "resolved_p50_ms": 1614.234699984081,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 347571595
+    },
+    {
+      "model": "smolvlm_256m_vision",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 85.58202000040183,
+      "resolved_p50_ms": 30.49212699988857,
+      "speedup": 2.8066923635964973,
+      "sqnr_db": 39.92292715206383,
+      "cos": 0.9999493012234991,
+      "finite": true,
+      "artifact_bytes": 176521470
+    },
+    {
+      "model": "smolvlm_256m_vision",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 322.5995000102557,
+      "resolved_p50_ms": 322.5995000102557,
+      "speedup": 1.0,
+      "sqnr_db": 103.8658121128246,
+      "cos": 0.9999999999794704,
+      "finite": true,
+      "artifact_bytes": 347572603
+    },
+    {
+      "model": "smolvlm_256m_vision",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 22.795419999965816,
+      "resolved_p50_ms": 22.795419999965816,
+      "speedup": 1.0,
+      "sqnr_db": 38.673445201000305,
+      "cos": 0.999932828936591,
+      "finite": true,
+      "artifact_bytes": 347535539,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "sparsedrive_backbone",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 430.37010001717135,
+      "resolved_p50_ms": 430.37010001717135,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999998,
+      "finite": true,
+      "artifact_bytes": 107360523
+    },
+    {
+      "model": "sparsedrive_backbone",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 167.6868760000616,
+      "resolved_p50_ms": 86.40607900019859,
+      "speedup": 1.9406837798955812,
+      "sqnr_db": 57.720715370953926,
+      "cos": 0.9999991657119774,
+      "finite": true,
+      "artifact_bytes": 53716860
+    },
+    {
+      "model": "sparsedrive_backbone",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 392.4530000076629,
+      "resolved_p50_ms": 392.4530000076629,
+      "speedup": 1.0,
+      "sqnr_db": 118.95345684070142,
+      "cos": 0.999999999999352,
+      "finite": true,
+      "artifact_bytes": 107360523
+    },
+    {
+      "model": "sparsedrive_backbone",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 50.35290000000714,
+      "resolved_p50_ms": 50.35290000000714,
+      "speedup": 1.0,
+      "sqnr_db": 47.84776477138841,
+      "cos": 0.9999918033361545,
+      "finite": true,
+      "artifact_bytes": 107360523,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "superpoint_dense",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 44.6659000008367,
+      "resolved_p50_ms": 44.6659000008367,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999998,
+      "finite": true,
+      "artifact_bytes": 5228980
+    },
+    {
+      "model": "superpoint_dense",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 15.7748139990872,
+      "resolved_p50_ms": 8.203183999285102,
+      "speedup": 1.9230111137897135,
+      "sqnr_db": 48.22154473735387,
+      "cos": 0.999992469643619,
+      "finite": true,
+      "artifact_bytes": 2631954
+    },
+    {
+      "model": "superpoint_dense",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 57.93379998067394,
+      "resolved_p50_ms": 57.93379998067394,
+      "speedup": 1.0,
+      "sqnr_db": 112.44090782174551,
+      "cos": 0.9999999999971471,
+      "finite": true,
+      "artifact_bytes": 5228980
+    },
+    {
+      "model": "superpoint_dense",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.608389001281466,
+      "resolved_p50_ms": 5.608389001281466,
+      "speedup": 1.0,
+      "sqnr_db": 40.24706099532827,
+      "cos": 0.9999527650021488,
+      "finite": true,
+      "artifact_bytes": 5229256,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "swin_tiny_224",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 52.33799997949973,
+      "resolved_p50_ms": 52.33799997949973,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 112738676
+    },
+    {
+      "model": "swin_tiny_224",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 9.336057000837172,
+      "resolved_p50_ms": 5.502453999724821,
+      "speedup": 1.6967078691260427,
+      "sqnr_db": 53.55010165805274,
+      "cos": 0.9999977953623623,
+      "finite": true,
+      "artifact_bytes": 56573075
+    },
+    {
+      "model": "swin_tiny_224",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 25.163899990729988,
+      "resolved_p50_ms": 25.163899990729988,
+      "speedup": 1.0,
+      "sqnr_db": 114.14045670224489,
+      "cos": 0.999999999998081,
+      "finite": true,
+      "artifact_bytes": 112738676
+    },
+    {
+      "model": "swin_tiny_224",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.9034689996478846,
+      "resolved_p50_ms": 2.9034689996478846,
+      "speedup": 1.0,
+      "sqnr_db": 48.27323974302199,
+      "cos": 0.9999925639893541,
+      "finite": true,
+      "artifact_bytes": 112653309,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "swinv2_tiny_256",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 131.56439998419955,
+      "resolved_p50_ms": 131.56439998419955,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 118609115
+    },
+    {
+      "model": "swinv2_tiny_256",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 12.048032999700808,
+      "resolved_p50_ms": 8.328374000029726,
+      "speedup": 1.446624875354758,
+      "sqnr_db": 51.60281239720922,
+      "cos": 0.9999965463052011,
+      "finite": true,
+      "artifact_bytes": 63458439
+    },
+    {
+      "model": "swinv2_tiny_256",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 45.90629995800555,
+      "resolved_p50_ms": 45.90629995800555,
+      "speedup": 1.0,
+      "sqnr_db": 114.00656293812553,
+      "cos": 0.9999999999980306,
+      "finite": true,
+      "artifact_bytes": 118609115
+    },
+    {
+      "model": "swinv2_tiny_256",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.6905009997099114,
+      "resolved_p50_ms": 3.6905009997099114,
+      "speedup": 1.0,
+      "sqnr_db": 45.34191646106217,
+      "cos": 0.9999853863855073,
+      "finite": true,
+      "artifact_bytes": 118559126,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "tiny_vit_5m_224",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 51.84440000448376,
+      "resolved_p50_ms": 51.84440000448376,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 24854005
+    },
+    {
+      "model": "tiny_vit_5m_224",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.498002000626002,
+      "resolved_p50_ms": 5.0555890002215165,
+      "speedup": 1.2853105741667854,
+      "sqnr_db": 44.29050168581523,
+      "cos": 0.9999836880287828,
+      "finite": true,
+      "artifact_bytes": 15220348
+    },
+    {
+      "model": "tiny_vit_5m_224",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 12.670000025536865,
+      "resolved_p50_ms": 9.734699968248606,
+      "speedup": 1.3015295866192327,
+      "sqnr_db": 36.93064978871331,
+      "cos": 0.9999064714299589,
+      "finite": true,
+      "artifact_bytes": 24807356
+    },
+    {
+      "model": "tiny_vit_5m_224",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.420740999696136,
+      "resolved_p50_ms": 2.420740999696136,
+      "speedup": 1.0,
+      "sqnr_db": 39.52029373040033,
+      "cos": 0.9999449001323023,
+      "finite": true,
+      "artifact_bytes": 24842575,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "uniad_stage6",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 147.5998000241816,
+      "resolved_p50_ms": 107.92680003214628,
+      "speedup": 1.367591737920689,
+      "sqnr_db": 40.329741194954494,
+      "cos": 0.9999966042873317,
+      "finite": true,
+      "artifact_bytes": 7059867
+    },
+    {
+      "model": "uniad_stage6",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 39.85350399989329,
+      "resolved_p50_ms": 28.419490000032965,
+      "speedup": 1.4023300206952012,
+      "sqnr_db": 62.48350665333768,
+      "cos": 0.9999999731087238,
+      "finite": true,
+      "artifact_bytes": 7118177
+    },
+    {
+      "model": "uniad_stage6",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 128.05620004655793,
+      "resolved_p50_ms": 128.05620004655793,
+      "speedup": 1.0,
+      "sqnr_db": 127.04244119407866,
+      "cos": 0.9999999999999861,
+      "finite": true,
+      "artifact_bytes": 13556134
+    },
+    {
+      "model": "uniad_stage6",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 24.666291999892564,
+      "resolved_p50_ms": 24.666291999892564,
+      "speedup": 1.0,
+      "sqnr_db": 46.17033830452403,
+      "cos": 0.9999997620700204,
+      "finite": true,
+      "artifact_bytes": 13556134,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "upernet_convnext_tiny",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 521.4578000013717,
+      "resolved_p50_ms": 448.2101000030525,
+      "speedup": 1.1634226894883009,
+      "sqnr_db": 37.29512690821207,
+      "cos": 0.9999573670299241,
+      "finite": true,
+      "artifact_bytes": 268252228
+    },
+    {
+      "model": "upernet_convnext_tiny",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 131.59308700051042,
+      "resolved_p50_ms": 67.50637300046947,
+      "speedup": 1.9493431679346078,
+      "sqnr_db": 63.479603087053476,
+      "cos": 0.99999980364796,
+      "finite": true,
+      "artifact_bytes": 122012264
+    },
+    {
+      "model": "upernet_convnext_tiny",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 434.6566000021994,
+      "resolved_p50_ms": 434.6566000021994,
+      "speedup": 1.0,
+      "sqnr_db": 119.35541351328455,
+      "cos": 0.9999999999995614,
+      "finite": true,
+      "artifact_bytes": 242274576
+    },
+    {
+      "model": "upernet_convnext_tiny",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 60.30088300030911,
+      "resolved_p50_ms": 60.30088300030911,
+      "speedup": 1.0,
+      "sqnr_db": 54.892163916040325,
+      "cos": 0.9999983829474388,
+      "finite": true,
+      "artifact_bytes": 242253263,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "vit_base_patch16_224",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 93.4644999797456,
+      "resolved_p50_ms": 93.4644999797456,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 344326758
+    },
+    {
+      "model": "vit_base_patch16_224",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 17.459532999964722,
+      "resolved_p50_ms": 5.164466999985962,
+      "speedup": 3.3807037589769053,
+      "sqnr_db": 54.38055729915979,
+      "cos": 0.9999981790974912,
+      "finite": true,
+      "artifact_bytes": 173650511
+    },
+    {
+      "model": "vit_base_patch16_224",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 83.60869996249676,
+      "resolved_p50_ms": 83.60869996249676,
+      "speedup": 1.0,
+      "sqnr_db": 112.78979027840711,
+      "cos": 0.9999999999973717,
+      "finite": true,
+      "artifact_bytes": 344327782
+    },
+    {
+      "model": "vit_base_patch16_224",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.342958999994153,
+      "resolved_p50_ms": 6.342958999994153,
+      "speedup": 1.0,
+      "sqnr_db": 47.82745976056823,
+      "cos": 0.9999917552770637,
+      "finite": true,
+      "artifact_bytes": 344301053,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "vitpose_base_simple",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 109.82399998465553,
+      "resolved_p50_ms": 109.82399998465553,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 345481539
+    },
+    {
+      "model": "vitpose_base_simple",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 14.208376000169665,
+      "resolved_p50_ms": 4.510835999099072,
+      "speedup": 3.1498320938751565,
+      "sqnr_db": 51.624357537456234,
+      "cos": 0.9999972762668249,
+      "finite": true,
+      "artifact_bytes": 174048150
+    },
+    {
+      "model": "vitpose_base_simple",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 152.12710003834218,
+      "resolved_p50_ms": 152.12710003834218,
+      "speedup": 1.0,
+      "sqnr_db": 112.688228120188,
+      "cos": 0.9999999999977993,
+      "finite": true,
+      "artifact_bytes": 345482535
+    },
+    {
+      "model": "vitpose_base_simple",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 4.775106999659329,
+      "resolved_p50_ms": 4.775106999659329,
+      "speedup": 1.0,
+      "sqnr_db": 42.223543811252846,
+      "cos": 0.9999703177540092,
+      "finite": true,
+      "artifact_bytes": 345463360,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "vitpose_plus_small",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 79.8503999831155,
+      "resolved_p50_ms": 51.950399996712804,
+      "speedup": 1.537050725079462,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 134515163
+    },
+    {
+      "model": "vitpose_plus_small",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 11.894134000613121,
+      "resolved_p50_ms": 5.533333000130369,
+      "speedup": 2.149542418707294,
+      "sqnr_db": 54.16060271841693,
+      "cos": 0.9999980861557515,
+      "finite": true,
+      "artifact_bytes": 68595894
+    },
+    {
+      "model": "vitpose_plus_small",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 34.8119999980554,
+      "resolved_p50_ms": 34.8119999980554,
+      "speedup": 1.0,
+      "sqnr_db": 114.59226593565984,
+      "cos": 0.9999999999983057,
+      "finite": true,
+      "artifact_bytes": 137241094
+    },
+    {
+      "model": "vitpose_plus_small",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 3.2722769992687972,
+      "resolved_p50_ms": 3.2722769992687972,
+      "speedup": 1.0,
+      "sqnr_db": 49.92621249021341,
+      "cos": 0.9999949291261683,
+      "finite": true,
+      "artifact_bytes": 137183537,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "wav2vec2_base_960h",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 76.50130003457889,
+      "resolved_p50_ms": 76.50130003457889,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 379080724
+    },
+    {
+      "model": "wav2vec2_base_960h",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 12.037614000291796,
+      "resolved_p50_ms": 5.125556999701075,
+      "speedup": 2.3485474848867813,
+      "sqnr_db": 47.70315085782026,
+      "cos": 0.9999915637012864,
+      "finite": true,
+      "artifact_bytes": 198891116
+    },
+    {
+      "model": "wav2vec2_base_960h",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 48.43500000424683,
+      "resolved_p50_ms": 32.25190000375733,
+      "speedup": 1.501771988583748,
+      "sqnr_db": 35.92159763855469,
+      "cos": 0.9998789246420278,
+      "finite": true,
+      "artifact_bytes": 379463112
+    },
+    {
+      "model": "wav2vec2_base_960h",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 12.393580999741971,
+      "resolved_p50_ms": 12.393580999741971,
+      "speedup": 1.0,
+      "sqnr_db": 105.51186587563109,
+      "cos": 0.9999999999859496,
+      "finite": true,
+      "artifact_bytes": 379045553,
+      "trt_fp16_enable": false
+    },
+    {
+      "model": "wayformer_perceiver_b16",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 50.6784999743104,
+      "resolved_p50_ms": 50.6784999743104,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 6390567
+    },
+    {
+      "model": "wayformer_perceiver_b16",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 6.327185000145619,
+      "resolved_p50_ms": 3.530036000029213,
+      "speedup": 1.7923854034613975,
+      "sqnr_db": 65.98380593763528,
+      "cos": 0.9999998765510516,
+      "finite": true,
+      "artifact_bytes": 3236222
+    },
+    {
+      "model": "wayformer_perceiver_b16",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 24.95609998004511,
+      "resolved_p50_ms": 19.62959999218583,
+      "speedup": 1.271350409075053,
+      "sqnr_db": 41.31096997333968,
+      "cos": 0.9999630749533261,
+      "finite": true,
+      "artifact_bytes": 7199187
+    },
+    {
+      "model": "wayformer_perceiver_b16",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 2.9138589998183306,
+      "resolved_p50_ms": 2.9138589998183306,
+      "speedup": 1.0,
+      "sqnr_db": 57.247023172052714,
+      "cos": 0.9999990640177588,
+      "finite": true,
+      "artifact_bytes": 6389751,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "wayformer_perceiver_b64",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 162.36999997636303,
+      "resolved_p50_ms": 108.68730000220239,
+      "speedup": 1.4939187924722837,
+      "sqnr_db": 38.70033702696624,
+      "cos": 0.9999350506514536,
+      "finite": true,
+      "artifact_bytes": 7992869
+    },
+    {
+      "model": "wayformer_perceiver_b64",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 24.533257000030062,
+      "resolved_p50_ms": 13.276245000042763,
+      "speedup": 1.8479063168803407,
+      "sqnr_db": 66.16290359342153,
+      "cos": 0.999999881827632,
+      "finite": true,
+      "artifact_bytes": 3236222
+    },
+    {
+      "model": "wayformer_perceiver_b64",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 54.735800018534064,
+      "resolved_p50_ms": 33.431399962864816,
+      "speedup": 1.6372571917219714,
+      "sqnr_db": 37.448904839296134,
+      "cos": 0.9999142129183639,
+      "finite": true,
+      "artifact_bytes": 8007833
+    },
+    {
+      "model": "wayformer_perceiver_b64",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 8.289023000088491,
+      "resolved_p50_ms": 8.289023000088491,
+      "speedup": 1.0,
+      "sqnr_db": 57.340106576028845,
+      "cos": 0.9999990850961089,
+      "finite": true,
+      "artifact_bytes": 6389751,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "whisper_small_encoder",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 1064.7563000093214,
+      "resolved_p50_ms": 1064.7563000093214,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 1.0,
+      "finite": true,
+      "artifact_bytes": 353605239
+    },
+    {
+      "model": "whisper_small_encoder",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 130.53927700093482,
+      "resolved_p50_ms": 43.779323999842745,
+      "speedup": 2.981756342363891,
+      "sqnr_db": 51.12820084296307,
+      "cos": 0.9999961636881486,
+      "finite": true,
+      "artifact_bytes": 179634277
+    },
+    {
+      "model": "whisper_small_encoder",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 366.66240001795813,
+      "resolved_p50_ms": 366.66240001795813,
+      "speedup": 1.0,
+      "sqnr_db": 109.71502264475046,
+      "cos": 0.9999999999947095,
+      "finite": true,
+      "artifact_bytes": 353606203
+    },
+    {
+      "model": "whisper_small_encoder",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 25.15532899997197,
+      "resolved_p50_ms": 25.15532899997197,
+      "speedup": 1.0,
+      "sqnr_db": 43.62698982154984,
+      "cos": 0.9999783359476961,
+      "finite": true,
+      "artifact_bytes": 353606760,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "whisper_tiny_encoder",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 104.4240000192076,
+      "resolved_p50_ms": 104.4240000192076,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999998,
+      "finite": true,
+      "artifact_bytes": 33181353
+    },
+    {
+      "model": "whisper_tiny_encoder",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 19.14472200041928,
+      "resolved_p50_ms": 7.094466998751159,
+      "speedup": 2.698542681753165,
+      "sqnr_db": 57.09488346023576,
+      "cos": 0.9999990253606141,
+      "finite": true,
+      "artifact_bytes": 17756706
+    },
+    {
+      "model": "whisper_tiny_encoder",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 47.909900022204965,
+      "resolved_p50_ms": 47.909900022204965,
+      "speedup": 1.0,
+      "sqnr_db": 114.8694132411711,
+      "cos": 0.9999999999983823,
+      "finite": true,
+      "artifact_bytes": 33181353
+    },
+    {
+      "model": "whisper_tiny_encoder",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.050941999797942,
+      "resolved_p50_ms": 5.003603999284678,
+      "speedup": 1.009460780773225,
+      "sqnr_db": 47.596109844351844,
+      "cos": 0.9999913089889841,
+      "finite": true,
+      "artifact_bytes": 18993943,
+      "trt_fp16_enable": true
+    },
+    {
+      "model": "yolos_tiny",
+      "backend": "cpu",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 107.64399997424334,
+      "resolved_p50_ms": 107.64399997424334,
+      "speedup": 1.0,
+      "sqnr_db": 150.0,
+      "cos": 0.9999999999999999,
+      "finite": true,
+      "artifact_bytes": 27577713
+    },
+    {
+      "model": "yolos_tiny",
+      "backend": "cuda",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 15.282231000128377,
+      "resolved_p50_ms": 7.990447000338463,
+      "speedup": 1.9125627138858496,
+      "sqnr_db": 49.364985887038316,
+      "cos": 0.9999942141217386,
+      "finite": true,
+      "artifact_bytes": 15825971
+    },
+    {
+      "model": "yolos_tiny",
+      "backend": "openvino",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "OpenVINOExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 38.99750002892688,
+      "resolved_p50_ms": 38.99750002892688,
+      "speedup": 1.0,
+      "sqnr_db": 106.87118053850683,
+      "cos": 0.9999999999898463,
+      "finite": true,
+      "artifact_bytes": 27577713
+    },
+    {
+      "model": "yolos_tiny",
+      "backend": "trt",
+      "status": "ok",
+      "emulated": false,
+      "fallback_to_cpu": false,
+      "eps_active": [
+        "TensorrtExecutionProvider",
+        "CPUExecutionProvider"
+      ],
+      "baseline_p50_ms": 5.2793160002693185,
+      "resolved_p50_ms": 5.2793160002693185,
+      "speedup": 1.0,
+      "sqnr_db": 44.56131491326998,
+      "cos": 0.9999825711484609,
+      "finite": true,
+      "artifact_bytes": 27566343,
+      "trt_fp16_enable": true
+    }
+  ]
+}

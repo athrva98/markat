@@ -12,7 +12,7 @@ Every row in this registry comes from **real runtime measurements** on real hard
 - **Latency:** Unprofiled `p50` (`enable_profiling=False`), comparing `.ponnx` baseline candidate `0` against the `resolve_ponnx()` winning graph on the same device and execution provider.
 - **Numerical parity:** Measured on the executed resolved graph against the PyTorch FP32 reference output (or original ONNX FP32 reference for direct ONNX imports) on seeded inputs (`torch.manual_seed(42)`).
 - **`cand_last`:** Denotes pinning every `ChoiceSite` to its last candidate (uniform reduced precision: FP16 on GPU, BF16 on TPU).
-- **Historical vs. current baseline:** Sections 1–8 preserve historical `v0.5.0`–`v1.2-dev` measurements. Section 9 is the current `develop` (`#779`) zero-emulation, exact-EP re-benchmark baseline and controlled `.yaml` target-profile ablation suite.
+- **Historical vs. current baseline:** Sections 1–8 preserve historical `v0.5.0`–`v1.2-dev` measurements. Section 9 preserves the `develop` (`#779`) zero-emulation baseline and controlled `.yaml` target-profile ablation suite. Section 10 is the authoritative auto-rendered **`v1.2.0`** release-verified matrix (**74 models / 298 exact-EP pairs**).
 
 ---
 
@@ -588,6 +588,315 @@ Live measurement on Google TPU `v5e1` proved that the `~25 dB` parity on `mobile
 Rendered deterministically by `scripts/release_registry_gate.py --mode render-docs` from `benchmarks/release_registry_proof.json`:
 
 <!-- RELEASE_REGISTRY_START -->
+
+### Release-Verified Model Registry (`v1.2.0`, `cf47ea7405c4`)
+
+- **Schema:** `markat-release-registry-proof/v1`
+- **Manifest SHA-256:** `b3dcf5495d3605c52db211bf8c2452d0598b47d889b760d3a41ce3455996bb83`
+- **Timestamp (UTC):** `2026-12-31T02:09:32Z`
+- **Verified Rows:** 298
+
+| Model Key | Domain | Source | Backend | Active EPs | Base `p50` (ms) | Resolved `p50` (ms) | Speedup | SQNR (dB) | Cosine | Finite | Status |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `act_aloha_insertion` | `robotics_policy` | `lerobot/act_aloha_sim_insertion_human` | `cpu` | `CPUExecutionProvider` | 95.072 | 95.072 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `act_aloha_insertion` | `robotics_policy` | `lerobot/act_aloha_sim_insertion_human` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 13.422 | 7.841 | 1.71x | 50.43 | 0.999996 | `True` | `ok` |
+| `act_aloha_insertion` | `robotics_policy` | `lerobot/act_aloha_sim_insertion_human` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 72.309 | 72.309 | 1.00x | 122.54 | 1.000000 | `True` | `ok` |
+| `act_aloha_insertion` | `robotics_policy` | `lerobot/act_aloha_sim_insertion_human` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 4.860 | 4.860 | 1.00x | 42.86 | 0.999976 | `True` | `ok` |
+| `act_aloha_transfer_cube` | `robotics_policy` | `lerobot/act_aloha_sim_transfer_cube_human` | `cpu` | `CPUExecutionProvider` | 63.392 | 54.125 | 1.17x | 40.03 | 0.999960 | `True` | `ok` |
+| `act_aloha_transfer_cube` | `robotics_policy` | `lerobot/act_aloha_sim_transfer_cube_human` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 16.227 | 7.016 | 2.31x | 62.18 | 1.000000 | `True` | `ok` |
+| `act_aloha_transfer_cube` | `robotics_policy` | `lerobot/act_aloha_sim_transfer_cube_human` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 137.266 | 97.557 | 1.41x | 35.08 | 0.999856 | `True` | `ok` |
+| `act_aloha_transfer_cube` | `robotics_policy` | `lerobot/act_aloha_sim_transfer_cube_human` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 4.947 | 4.947 | 1.00x | 56.30 | 0.999999 | `True` | `ok` |
+| `ast_audioset` | `audio_speech` | `MIT/ast-finetuned-audioset-10-10-0.4593` | `cpu` | `CPUExecutionProvider` | 1188.562 | 1188.562 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `ast_audioset` | `audio_speech` | `MIT/ast-finetuned-audioset-10-10-0.4593` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 119.551 | 48.201 | 2.48x | 53.70 | 0.999998 | `True` | `ok` |
+| `ast_audioset` | `audio_speech` | `MIT/ast-finetuned-audioset-10-10-0.4593` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 366.709 | 366.709 | 1.00x | 114.76 | 1.000000 | `True` | `ok` |
+| `ast_audioset` | `audio_speech` | `MIT/ast-finetuned-audioset-10-10-0.4593` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 33.370 | 33.370 | 1.00x | 44.70 | 0.999983 | `True` | `ok` |
+| `chronos_t5_tiny_encoder` | `timeseries_slm` | `amazon/chronos-t5-tiny` | `cpu` | `CPUExecutionProvider` | 2.653 | 2.653 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `chronos_t5_tiny_encoder` | `timeseries_slm` | `amazon/chronos-t5-tiny` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 1.395 | 1.395 | 1.00x | 126.82 | 1.000000 | `True` | `ok` |
+| `chronos_t5_tiny_encoder` | `timeseries_slm` | `amazon/chronos-t5-tiny` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 6.521 | 1.159 | 5.63x | 36.20 | 0.999882 | `True` | `ok` |
+| `chronos_t5_tiny_encoder` | `timeseries_slm` | `amazon/chronos-t5-tiny` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 0.480 | 0.480 | 1.00x | 55.45 | 0.999999 | `True` | `ok` |
+| `clap_htsat_audio` | `audio_speech` | `laion/clap-htsat-unfused` | `cpu` | `CPUExecutionProvider` | 124.319 | 124.319 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `clap_htsat_audio` | `audio_speech` | `laion/clap-htsat-unfused` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 9.793 | 5.622 | 1.74x | 38.17 | 0.999924 | `True` | `ok` |
+| `clap_htsat_audio` | `audio_speech` | `laion/clap-htsat-unfused` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 84.704 | 51.972 | 1.63x | 36.39 | 0.999886 | `True` | `ok` |
+| `clap_htsat_audio` | `audio_speech` | `laion/clap-htsat-unfused` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.107 | 3.107 | 1.00x | 35.44 | 0.999857 | `True` | `ok` |
+| `clip_vit_base_patch16` | `edge_vlm` | `openai/clip-vit-base-patch16` | `cpu` | `CPUExecutionProvider` | 102.911 | 102.911 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `clip_vit_base_patch16` | `edge_vlm` | `openai/clip-vit-base-patch16` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 14.343 | 4.100 | 3.50x | 49.33 | 0.999994 | `True` | `ok` |
+| `clip_vit_base_patch16` | `edge_vlm` | `openai/clip-vit-base-patch16` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 108.982 | 108.982 | 1.00x | 104.56 | 1.000000 | `True` | `ok` |
+| `clip_vit_base_patch16` | `edge_vlm` | `openai/clip-vit-base-patch16` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 5.794 | 5.794 | 1.00x | 36.06 | 0.999877 | `True` | `ok` |
+| `coatnet_nano` | `vision_backbone` | `timm/coatnet_nano_rw_224.sw_in1k` | `cpu` | `CPUExecutionProvider` | 26.787 | 26.787 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `coatnet_nano` | `vision_backbone` | `timm/coatnet_nano_rw_224.sw_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 7.719 | 5.520 | 1.40x | 50.83 | 0.999996 | `True` | `ok` |
+| `coatnet_nano` | `vision_backbone` | `timm/coatnet_nano_rw_224.sw_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 62.096 | 35.232 | 1.76x | 35.94 | 0.999875 | `True` | `ok` |
+| `coatnet_nano` | `vision_backbone` | `timm/coatnet_nano_rw_224.sw_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.146 | 3.146 | 1.00x | 47.79 | 0.999992 | `True` | `ok` |
+| `convnext_small_384` | `vision_backbone` | `timm/convnext_small.fb_in22k_ft_in1k_384` | `cpu` | `CPUExecutionProvider` | 371.800 | 371.800 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `convnext_small_384` | `vision_backbone` | `timm/convnext_small.fb_in22k_ft_in1k_384` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 30.315 | 12.714 | 2.38x | 39.96 | 0.999961 | `True` | `ok` |
+| `convnext_small_384` | `vision_backbone` | `timm/convnext_small.fb_in22k_ft_in1k_384` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 75.122 | 75.122 | 1.00x | 90.67 | 1.000000 | `True` | `ok` |
+| `convnext_small_384` | `vision_backbone` | `timm/convnext_small.fb_in22k_ft_in1k_384` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 9.831 | 9.831 | 1.00x | 39.61 | 0.999955 | `True` | `ok` |
+| `convnext_tiny_224` | `vision_backbone` | `facebook/convnext-tiny-224` | `cpu` | `CPUExecutionProvider` | 74.784 | 74.784 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `convnext_tiny_224` | `vision_backbone` | `facebook/convnext-tiny-224` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.994 | 4.109 | 1.70x | 50.67 | 0.999996 | `True` | `ok` |
+| `convnext_tiny_224` | `vision_backbone` | `facebook/convnext-tiny-224` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 21.760 | 12.747 | 1.71x | 36.80 | 0.999896 | `True` | `ok` |
+| `convnext_tiny_224` | `vision_backbone` | `facebook/convnext-tiny-224` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.278 | 3.239 | 1.01x | 47.88 | 0.999994 | `True` | `ok` |
+| `convnext_tiny_timm` | `vision_backbone` | `timm/convnext_tiny.in12k_ft_in1k` | `cpu` | `CPUExecutionProvider` | 67.113 | 67.113 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `convnext_tiny_timm` | `vision_backbone` | `timm/convnext_tiny.in12k_ft_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.220 | 3.943 | 1.58x | 49.03 | 0.999994 | `True` | `ok` |
+| `convnext_tiny_timm` | `vision_backbone` | `timm/convnext_tiny.in12k_ft_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 24.890 | 17.518 | 1.42x | 40.95 | 0.999960 | `True` | `ok` |
+| `convnext_tiny_timm` | `vision_backbone` | `timm/convnext_tiny.in12k_ft_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.347 | 3.347 | 1.00x | 47.46 | 0.999991 | `True` | `ok` |
+| `convnextv2_pico` | `vision_backbone` | `timm/convnextv2_pico.fcmae_ft_in1k` | `cpu` | `CPUExecutionProvider` | 32.361 | 32.361 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `convnextv2_pico` | `vision_backbone` | `timm/convnextv2_pico.fcmae_ft_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.796 | 5.708 | 1.19x | 36.31 | 0.999893 | `True` | `ok` |
+| `convnextv2_pico` | `vision_backbone` | `timm/convnextv2_pico.fcmae_ft_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 9.448 | 9.448 | 1.00x | 89.68 | 1.000000 | `True` | `ok` |
+| `convnextv2_pico` | `vision_backbone` | `timm/convnextv2_pico.fcmae_ft_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.964 | 2.964 | 1.00x | 36.44 | 0.999900 | `True` | `ok` |
+| `cvt_13` | `vision_backbone` | `microsoft/cvt-13` | `cpu` | `CPUExecutionProvider` | 106.944 | 79.478 | 1.35x | 35.11 | 0.999846 | `True` | `ok` |
+| `cvt_13` | `vision_backbone` | `microsoft/cvt-13` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 8.772 | 8.772 | 1.00x | 120.03 | 1.000000 | `True` | `ok` |
+| `cvt_13` | `vision_backbone` | `microsoft/cvt-13` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 44.989 | 44.989 | 1.00x | 115.78 | 1.000000 | `True` | `ok` |
+| `cvt_13` | `vision_backbone` | `microsoft/cvt-13` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.662 | 3.662 | 1.00x | 47.51 | 0.999991 | `True` | `ok` |
+| `deit_small_patch16_224` | `vision_backbone` | `facebook/deit-small-patch16-224` | `cpu` | `CPUExecutionProvider` | 72.391 | 72.391 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `deit_small_patch16_224` | `vision_backbone` | `facebook/deit-small-patch16-224` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 8.270 | 4.992 | 1.66x | 48.70 | 0.999993 | `True` | `ok` |
+| `deit_small_patch16_224` | `vision_backbone` | `facebook/deit-small-patch16-224` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 94.689 | 94.689 | 1.00x | 107.16 | 1.000000 | `True` | `ok` |
+| `deit_small_patch16_224` | `vision_backbone` | `facebook/deit-small-patch16-224` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.319 | 3.319 | 1.00x | 41.87 | 0.999968 | `True` | `ok` |
+| `deit_tiny_patch16_224` | `vision_backbone` | `facebook/deit-tiny-patch16-224` | `cpu` | `CPUExecutionProvider` | 37.071 | 37.071 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `deit_tiny_patch16_224` | `vision_backbone` | `facebook/deit-tiny-patch16-224` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.250 | 3.922 | 1.59x | 50.57 | 0.999996 | `True` | `ok` |
+| `deit_tiny_patch16_224` | `vision_backbone` | `facebook/deit-tiny-patch16-224` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 57.129 | 57.129 | 1.00x | 112.30 | 1.000000 | `True` | `ok` |
+| `deit_tiny_patch16_224` | `vision_backbone` | `facebook/deit-tiny-patch16-224` | `tpu` | `TPU:0` | 0.443 | 0.431 | 1.03x | 35.02 | 0.999843 | `True` | `ok` |
+| `deit_tiny_patch16_224` | `vision_backbone` | `facebook/deit-tiny-patch16-224` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 1.993 | 1.993 | 1.00x | 44.88 | 0.999984 | `True` | `ok` |
+| `densenet121` | `vision_backbone` | `timm/densenet121.ra_in1k` | `cpu` | `CPUExecutionProvider` | 45.906 | 45.906 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `densenet121` | `vision_backbone` | `timm/densenet121.ra_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 9.932 | 7.684 | 1.29x | 52.61 | 0.999997 | `True` | `ok` |
+| `densenet121` | `vision_backbone` | `timm/densenet121.ra_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 19.146 | 12.524 | 1.53x | 46.02 | 0.999989 | `True` | `ok` |
+| `densenet121` | `vision_backbone` | `timm/densenet121.ra_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 7.194 | 7.194 | 1.00x | 49.50 | 0.999995 | `True` | `ok` |
+| `depth_anything_v2_metric_indoor_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf` | `cpu` | `CPUExecutionProvider` | 711.626 | 588.545 | 1.21x | 38.77 | 0.999983 | `True` | `ok` |
+| `depth_anything_v2_metric_indoor_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 62.934 | 32.340 | 1.95x | 58.90 | 1.000000 | `True` | `ok` |
+| `depth_anything_v2_metric_indoor_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 276.450 | 276.450 | 1.00x | 120.80 | 1.000000 | `True` | `ok` |
+| `depth_anything_v2_metric_indoor_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 19.051 | 19.051 | 1.00x | 55.29 | 0.999999 | `True` | `ok` |
+| `depth_anything_v2_metric_outdoor_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf` | `cpu` | `CPUExecutionProvider` | 718.990 | 654.163 | 1.10x | 35.52 | 0.999993 | `True` | `ok` |
+| `depth_anything_v2_metric_outdoor_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 65.387 | 33.431 | 1.96x | 59.15 | 1.000000 | `True` | `ok` |
+| `depth_anything_v2_metric_outdoor_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 240.299 | 240.299 | 1.00x | 123.82 | 1.000000 | `True` | `ok` |
+| `depth_anything_v2_metric_outdoor_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 20.488 | 20.488 | 1.00x | 54.04 | 0.999999 | `True` | `ok` |
+| `depth_anything_v2_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Small-hf` | `cpu` | `CPUExecutionProvider` | 1132.500 | 1132.500 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `depth_anything_v2_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Small-hf` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 65.341 | 33.353 | 1.96x | 65.59 | 1.000000 | `True` | `ok` |
+| `depth_anything_v2_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Small-hf` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 249.623 | 249.623 | 1.00x | 128.81 | 1.000000 | `True` | `ok` |
+| `depth_anything_v2_small` | `dense_depth` | `depth-anything/Depth-Anything-V2-Small-hf` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 20.417 | 20.417 | 1.00x | 57.41 | 1.000000 | `True` | `ok` |
+| `detr_resnet_50` | `object_detection` | `facebook/detr-resnet-50` | `cpu` | `CPUExecutionProvider` | 369.393 | 369.393 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `detr_resnet_50` | `object_detection` | `facebook/detr-resnet-50` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 47.963 | 38.789 | 1.24x | 47.75 | 0.999992 | `True` | `ok` |
+| `detr_resnet_50` | `object_detection` | `facebook/detr-resnet-50` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 207.110 | 207.110 | 1.00x | 113.82 | 1.000000 | `True` | `ok` |
+| `detr_resnet_50` | `object_detection` | `facebook/detr-resnet-50` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 15.720 | 15.720 | 1.00x | 45.99 | 0.999988 | `True` | `ok` |
+| `diffusion_pusht_unet` | `robotics_policy` | `lerobot/diffusion_pusht` | `cpu` | `CPUExecutionProvider` | 41.064 | 41.064 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `diffusion_pusht_unet` | `robotics_policy` | `lerobot/diffusion_pusht` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 80.920 | 80.920 | 1.00x | 127.34 | 1.000000 | `True` | `ok` |
+| `diffusion_pusht_unet` | `robotics_policy` | `lerobot/diffusion_pusht` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 22.707 | 20.273 | 1.12x | 49.01 | 0.999994 | `True` | `ok` |
+| `diffusion_pusht_unet` | `robotics_policy` | `lerobot/diffusion_pusht` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 5.202 | 5.202 | 1.00x | 68.22 | 1.000000 | `True` | `ok` |
+| `dinov2_base` | `vision_backbone` | `facebook/dinov2-base` | `cpu` | `CPUExecutionProvider` | 127.053 | 127.053 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `dinov2_base` | `vision_backbone` | `facebook/dinov2-base` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 20.807 | 6.219 | 3.35x | 41.78 | 0.999967 | `True` | `ok` |
+| `dinov2_base` | `vision_backbone` | `facebook/dinov2-base` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 122.921 | 122.921 | 1.00x | 108.72 | 1.000000 | `True` | `ok` |
+| `dinov2_base` | `vision_backbone` | `facebook/dinov2-base` | `tpu` | `TPU:0` | 1.513 | 1.513 | 1.00x | 76.15 | 1.000000 | `True` | `ok` |
+| `dinov2_base` | `vision_backbone` | `facebook/dinov2-base` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 7.391 | 7.391 | 1.00x | 38.19 | 0.999925 | `True` | `ok` |
+| `dinov2_small` | `vision_backbone` | `facebook/dinov2-small` | `cpu` | `CPUExecutionProvider` | 192.662 | 192.662 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `dinov2_small` | `vision_backbone` | `facebook/dinov2-small` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 9.434 | 5.435 | 1.74x | 47.82 | 0.999992 | `True` | `ok` |
+| `dinov2_small` | `vision_backbone` | `facebook/dinov2-small` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 197.607 | 38.805 | 5.09x | 35.33 | 0.999854 | `True` | `ok` |
+| `dinov2_small` | `vision_backbone` | `facebook/dinov2-small` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.519 | 3.502 | 1.00x | 42.69 | 0.999973 | `True` | `ok` |
+| `dpt_hybrid_midas` | `dense_depth` | `Intel/dpt-hybrid-midas` | `cpu` | `CPUExecutionProvider` | 491.871 | 491.871 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `dpt_hybrid_midas` | `dense_depth` | `Intel/dpt-hybrid-midas` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 80.714 | 36.323 | 2.22x | 59.71 | 1.000000 | `True` | `ok` |
+| `dpt_hybrid_midas` | `dense_depth` | `Intel/dpt-hybrid-midas` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 482.367 | 482.367 | 1.00x | 120.19 | 1.000000 | `True` | `ok` |
+| `dpt_hybrid_midas` | `dense_depth` | `Intel/dpt-hybrid-midas` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 25.610 | 25.610 | 1.00x | 52.17 | 0.999999 | `True` | `ok` |
+| `edgenext_small` | `vision_backbone` | `timm/edgenext_small.usi_in1k` | `cpu` | `CPUExecutionProvider` | 27.914 | 27.914 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `edgenext_small` | `vision_backbone` | `timm/edgenext_small.usi_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.092 | 4.728 | 1.29x | 53.69 | 0.999998 | `True` | `ok` |
+| `edgenext_small` | `vision_backbone` | `timm/edgenext_small.usi_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 13.697 | 8.471 | 1.62x | 35.50 | 0.999860 | `True` | `ok` |
+| `edgenext_small` | `vision_backbone` | `timm/edgenext_small.usi_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.190 | 2.190 | 1.00x | 52.31 | 0.999997 | `True` | `ok` |
+| `efficientnet_b3` | `vision_backbone` | `google/efficientnet-b3` | `cpu` | `CPUExecutionProvider` | 97.808 | 97.808 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `efficientnet_b3` | `vision_backbone` | `google/efficientnet-b3` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 8.201 | 8.201 | 1.00x | 124.48 | 1.000000 | `True` | `ok` |
+| `efficientnet_b3` | `vision_backbone` | `google/efficientnet-b3` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 18.050 | 13.563 | 1.33x | 35.40 | 0.999865 | `True` | `ok` |
+| `efficientnet_b3` | `vision_backbone` | `google/efficientnet-b3` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 5.064 | 5.064 | 1.00x | 52.83 | 0.999998 | `True` | `ok` |
+| `eva02_base_patch14_448` | `vision_backbone` | `timm/eva02_base_patch14_448.mim_in22k_ft_in22k_in1k` | `cpu` | `CPUExecutionProvider` | 421.810 | 360.270 | 1.17x | 36.79 | 0.999897 | `True` | `ok` |
+| `eva02_base_patch14_448` | `vision_backbone` | `timm/eva02_base_patch14_448.mim_in22k_ft_in22k_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 86.628 | 33.059 | 2.62x | 51.77 | 0.999997 | `True` | `ok` |
+| `eva02_base_patch14_448` | `vision_backbone` | `timm/eva02_base_patch14_448.mim_in22k_ft_in22k_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 334.014 | 334.014 | 1.00x | 109.36 | 1.000000 | `True` | `ok` |
+| `eva02_base_patch14_448` | `vision_backbone` | `timm/eva02_base_patch14_448.mim_in22k_ft_in22k_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 21.433 | 21.433 | 1.00x | 45.72 | 0.999987 | `True` | `ok` |
+| `eva02_tiny_patch14_336` | `vision_backbone` | `timm/eva02_tiny_patch14_336.mim_in22k_ft_in1k` | `cpu` | `CPUExecutionProvider` | 55.659 | 55.659 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `eva02_tiny_patch14_336` | `vision_backbone` | `timm/eva02_tiny_patch14_336.mim_in22k_ft_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 9.177 | 6.075 | 1.51x | 49.27 | 0.999994 | `True` | `ok` |
+| `eva02_tiny_patch14_336` | `vision_backbone` | `timm/eva02_tiny_patch14_336.mim_in22k_ft_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 172.146 | 41.674 | 4.13x | 35.96 | 0.999873 | `True` | `ok` |
+| `eva02_tiny_patch14_336` | `vision_backbone` | `timm/eva02_tiny_patch14_336.mim_in22k_ft_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.034 | 3.034 | 1.00x | 44.36 | 0.999982 | `True` | `ok` |
+| `fastvit_t8` | `vision_backbone` | `timm/fastvit_t8.apple_in1k` | `cpu` | `CPUExecutionProvider` | 20.202 | 20.202 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `fastvit_t8` | `vision_backbone` | `timm/fastvit_t8.apple_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 4.576 | 3.899 | 1.17x | 48.57 | 0.999996 | `True` | `ok` |
+| `fastvit_t8` | `vision_backbone` | `timm/fastvit_t8.apple_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 7.079 | 4.742 | 1.49x | 36.46 | 0.999913 | `True` | `ok` |
+| `fastvit_t8` | `vision_backbone` | `timm/fastvit_t8.apple_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 10.043 | 10.043 | 1.00x | 106.35 | 1.000000 | `True` | `ok` |
+| `ghostnet_100` | `vision_backbone` | `timm/ghostnet_100.in1k` | `cpu` | `CPUExecutionProvider` | 15.904 | 15.904 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `ghostnet_100` | `vision_backbone` | `timm/ghostnet_100.in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 2.946 | 2.740 | 1.08x | 47.91 | 0.999992 | `True` | `ok` |
+| `ghostnet_100` | `vision_backbone` | `timm/ghostnet_100.in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 4.481 | 3.400 | 1.32x | 35.23 | 0.999850 | `True` | `ok` |
+| `ghostnet_100` | `vision_backbone` | `timm/ghostnet_100.in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.044 | 2.044 | 1.00x | 50.19 | 0.999995 | `True` | `ok` |
+| `hivt_mlp_decoder_n128` | `av_prediction` | `ZikangZhou/HiVT` | `cpu` | `CPUExecutionProvider` | 2.729 | 2.729 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `hivt_mlp_decoder_n128` | `av_prediction` | `ZikangZhou/HiVT` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 0.550 | 0.550 | 1.00x | 131.84 | 1.000000 | `True` | `ok` |
+| `hivt_mlp_decoder_n128` | `av_prediction` | `ZikangZhou/HiVT` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 2.738 | 1.998 | 1.37x | 37.57 | 0.999913 | `True` | `ok` |
+| `hivt_mlp_decoder_n128` | `av_prediction` | `ZikangZhou/HiVT` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 0.402 | 0.402 | 1.00x | 60.38 | 1.000000 | `True` | `ok` |
+| `hivt_mlp_decoder_n512` | `av_prediction` | `ZikangZhou/HiVT` | `cpu` | `CPUExecutionProvider` | 8.526 | 8.526 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `hivt_mlp_decoder_n512` | `av_prediction` | `ZikangZhou/HiVT` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 1.216 | 1.048 | 1.16x | 67.53 | 1.000000 | `True` | `ok` |
+| `hivt_mlp_decoder_n512` | `av_prediction` | `ZikangZhou/HiVT` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 10.615 | 8.995 | 1.18x | 38.53 | 0.999930 | `True` | `ok` |
+| `hivt_mlp_decoder_n512` | `av_prediction` | `ZikangZhou/HiVT` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 0.947 | 0.947 | 1.00x | 62.74 | 1.000000 | `True` | `ok` |
+| `hivt_temporal_encoder` | `av_prediction` | `ZikangZhou/HiVT` | `cpu` | `CPUExecutionProvider` | 91.535 | 63.771 | 1.44x | 35.45 | 0.999857 | `True` | `ok` |
+| `hivt_temporal_encoder` | `av_prediction` | `ZikangZhou/HiVT` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.061 | 3.468 | 1.75x | 62.10 | 1.000000 | `True` | `ok` |
+| `hivt_temporal_encoder` | `av_prediction` | `ZikangZhou/HiVT` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 23.385 | 19.442 | 1.20x | 35.96 | 0.999873 | `True` | `ok` |
+| `hivt_temporal_encoder` | `av_prediction` | `ZikangZhou/HiVT` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.471 | 2.471 | 1.00x | 58.74 | 0.999999 | `True` | `ok` |
+| `hubert_base_ls960` | `audio_speech` | `facebook/hubert-base-ls960` | `cpu` | `CPUExecutionProvider` | 100.680 | 100.680 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `hubert_base_ls960` | `audio_speech` | `facebook/hubert-base-ls960` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 11.693 | 4.688 | 2.49x | 40.38 | 0.999955 | `True` | `ok` |
+| `hubert_base_ls960` | `audio_speech` | `facebook/hubert-base-ls960` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 41.641 | 41.641 | 1.00x | 95.16 | 1.000000 | `True` | `ok` |
+| `hubert_base_ls960` | `audio_speech` | `facebook/hubert-base-ls960` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 4.179 | 4.179 | 1.00x | 35.71 | 0.999866 | `True` | `ok` |
+| `mask2former_swin_tiny` | `dense_segmentation` | `facebook/mask2former-swin-tiny-coco-panoptic` | `cpu` | `CPUExecutionProvider` | 775.221 | 775.221 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `mask2former_swin_tiny` | `dense_segmentation` | `facebook/mask2former-swin-tiny-coco-panoptic` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 67.644 | 67.644 | 1.00x | 118.36 | 1.000000 | `True` | `ok` |
+| `mask2former_swin_tiny` | `dense_segmentation` | `facebook/mask2former-swin-tiny-coco-panoptic` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 151.754 | 151.754 | 1.00x | 117.23 | 1.000000 | `True` | `ok` |
+| `mask2former_swin_tiny` | `dense_segmentation` | `facebook/mask2former-swin-tiny-coco-panoptic` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 27.331 | 27.331 | 1.00x | 40.12 | 0.999955 | `True` | `ok` |
+| `mit_b2` | `dense_segmentation` | `nvidia/mit-b2` | `cpu` | `CPUExecutionProvider` | 288.425 | 286.960 | 1.01x | 35.08 | 0.999845 | `True` | `ok` |
+| `mit_b2` | `dense_segmentation` | `nvidia/mit-b2` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 32.166 | 16.539 | 1.94x | 47.53 | 0.999992 | `True` | `ok` |
+| `mit_b2` | `dense_segmentation` | `nvidia/mit-b2` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 57.093 | 57.093 | 1.00x | 110.79 | 1.000000 | `True` | `ok` |
+| `mit_b2` | `dense_segmentation` | `nvidia/mit-b2` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 10.459 | 10.459 | 1.00x | 41.41 | 0.999964 | `True` | `ok` |
+| `mobilenet_v2_1_0_224` | `vision_backbone` | `google/mobilenet_v2_1.0_224` | `cpu` | `CPUExecutionProvider` | 7.222 | 7.222 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `mobilenet_v2_1_0_224` | `vision_backbone` | `google/mobilenet_v2_1.0_224` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 2.402 | 2.033 | 1.18x | 36.17 | 0.999880 | `True` | `ok` |
+| `mobilenet_v2_1_0_224` | `vision_backbone` | `google/mobilenet_v2_1.0_224` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 7.927 | 7.927 | 1.00x | 107.74 | 1.000000 | `True` | `ok` |
+| `mobilenet_v2_1_0_224` | `vision_backbone` | `google/mobilenet_v2_1.0_224` | `tpu` | `TPU:0` | 0.371 | 0.371 | 1.00x | 70.08 | 1.000000 | `True` | `ok` |
+| `mobilenet_v2_1_0_224` | `vision_backbone` | `google/mobilenet_v2_1.0_224` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 0.750 | 0.750 | 1.00x | 36.63 | 0.999892 | `True` | `ok` |
+| `mobilenetv3_large_100` | `vision_backbone` | `timm/mobilenetv3_large_100.ra_in1k` | `cpu` | `CPUExecutionProvider` | 6.280 | 6.280 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `mobilenetv3_large_100` | `vision_backbone` | `timm/mobilenetv3_large_100.ra_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 2.502 | 2.335 | 1.07x | 47.05 | 0.999990 | `True` | `ok` |
+| `mobilenetv3_large_100` | `vision_backbone` | `timm/mobilenetv3_large_100.ra_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 4.574 | 3.666 | 1.25x | 36.48 | 0.999894 | `True` | `ok` |
+| `mobilenetv3_large_100` | `vision_backbone` | `timm/mobilenetv3_large_100.ra_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 1.561 | 1.561 | 1.00x | 49.20 | 0.999995 | `True` | `ok` |
+| `mobilenetv4_conv_medium` | `vision_backbone` | `timm/mobilenetv4_conv_medium.e500_r256_in1k` | `cpu` | `CPUExecutionProvider` | 16.025 | 16.025 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `mobilenetv4_conv_medium` | `vision_backbone` | `timm/mobilenetv4_conv_medium.e500_r256_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 3.640 | 2.986 | 1.22x | 64.75 | 1.000000 | `True` | `ok` |
+| `mobilenetv4_conv_medium` | `vision_backbone` | `timm/mobilenetv4_conv_medium.e500_r256_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 9.000 | 2.488 | 3.62x | 37.80 | 0.999961 | `True` | `ok` |
+| `mobilenetv4_conv_medium` | `vision_backbone` | `timm/mobilenetv4_conv_medium.e500_r256_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 1.749 | 1.749 | 1.00x | 56.44 | 1.000000 | `True` | `ok` |
+| `mobilenetv4_hybrid_medium` | `vision_backbone` | `timm/mobilenetv4_hybrid_medium.e500_r224_in1k` | `cpu` | `CPUExecutionProvider` | 15.918 | 15.918 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `mobilenetv4_hybrid_medium` | `vision_backbone` | `timm/mobilenetv4_hybrid_medium.e500_r224_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 5.319 | 5.319 | 1.00x | 119.46 | 1.000000 | `True` | `ok` |
+| `mobilenetv4_hybrid_medium` | `vision_backbone` | `timm/mobilenetv4_hybrid_medium.e500_r224_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 9.473 | 7.147 | 1.33x | 38.66 | 0.999998 | `True` | `ok` |
+| `mobilenetv4_hybrid_medium` | `vision_backbone` | `timm/mobilenetv4_hybrid_medium.e500_r224_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.670 | 2.670 | 1.00x | 43.03 | 1.000000 | `True` | `ok` |
+| `mobilevit_small` | `vision_backbone` | `apple/mobilevit-small` | `cpu` | `CPUExecutionProvider` | 44.908 | 34.544 | 1.30x | 71.01 | 1.000000 | `True` | `ok` |
+| `mobilevit_small` | `vision_backbone` | `apple/mobilevit-small` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 7.957 | 5.470 | 1.45x | 45.10 | 0.999986 | `True` | `ok` |
+| `mobilevit_small` | `vision_backbone` | `apple/mobilevit-small` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 14.328 | 13.060 | 1.10x | 70.14 | 1.000000 | `True` | `ok` |
+| `mobilevit_small` | `vision_backbone` | `apple/mobilevit-small` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.691 | 2.691 | 1.00x | 45.15 | 0.999985 | `True` | `ok` |
+| `moonshine_tiny_encoder` | `audio_speech` | `moonshine-ai/moonshine-tiny` | `cpu` | `CPUExecutionProvider` | 10.206 | 10.206 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `moonshine_tiny_encoder` | `audio_speech` | `moonshine-ai/moonshine-tiny` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 3.682 | 2.910 | 1.27x | 55.97 | 0.999999 | `True` | `ok` |
+| `moonshine_tiny_encoder` | `audio_speech` | `moonshine-ai/moonshine-tiny` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 7.676 | 4.973 | 1.54x | 36.46 | 0.999887 | `True` | `ok` |
+| `moonshine_tiny_encoder` | `audio_speech` | `moonshine-ai/moonshine-tiny` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 1.200 | 1.200 | 1.00x | 48.68 | 0.999993 | `True` | `ok` |
+| `owlvit_base_patch16` | `edge_vlm` | `google/owlvit-base-patch16` | `cpu` | `CPUExecutionProvider` | 755.451 | 724.567 | 1.04x | 35.33 | 0.999854 | `True` | `ok` |
+| `owlvit_base_patch16` | `edge_vlm` | `google/owlvit-base-patch16` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 233.646 | 100.014 | 2.34x | 53.62 | 0.999998 | `True` | `ok` |
+| `owlvit_base_patch16` | `edge_vlm` | `google/owlvit-base-patch16` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 594.350 | 594.350 | 1.00x | 110.54 | 1.000000 | `True` | `ok` |
+| `owlvit_base_patch16` | `edge_vlm` | `google/owlvit-base-patch16` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 36.645 | 36.645 | 1.00x | 39.22 | 0.999940 | `True` | `ok` |
+| `poolformerv2_s12` | `vision_backbone` | `timm/poolformerv2_s12.sail_in1k` | `cpu` | `CPUExecutionProvider` | 33.344 | 33.344 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `poolformerv2_s12` | `vision_backbone` | `timm/poolformerv2_s12.sail_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.418 | 4.703 | 1.36x | 53.71 | 0.999998 | `True` | `ok` |
+| `poolformerv2_s12` | `vision_backbone` | `timm/poolformerv2_s12.sail_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 16.320 | 13.935 | 1.17x | 37.57 | 0.999916 | `True` | `ok` |
+| `poolformerv2_s12` | `vision_backbone` | `timm/poolformerv2_s12.sail_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.541 | 2.541 | 1.00x | 47.91 | 0.999993 | `True` | `ok` |
+| `qwen2_5_0_5b_instruct` | `timeseries_slm` | `Qwen/Qwen2.5-0.5B-Instruct` | `cpu` | `CPUExecutionProvider` | 155.250 | 155.250 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `qwen2_5_0_5b_instruct` | `timeseries_slm` | `Qwen/Qwen2.5-0.5B-Instruct` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 11.425 | 10.213 | 1.12x | 50.81 | 0.999996 | `True` | `ok` |
+| `qwen2_5_0_5b_instruct` | `timeseries_slm` | `Qwen/Qwen2.5-0.5B-Instruct` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 157.511 | 157.511 | 1.00x | 110.01 | 1.000000 | `True` | `ok` |
+| `qwen2_5_0_5b_instruct` | `timeseries_slm` | `Qwen/Qwen2.5-0.5B-Instruct` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 5.953 | 5.953 | 1.00x | 51.08 | 0.999996 | `True` | `ok` |
+| `regnety_032` | `vision_backbone` | `timm/regnety_032.ra_in1k` | `cpu` | `CPUExecutionProvider` | 23.178 | 23.178 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `regnety_032` | `vision_backbone` | `timm/regnety_032.ra_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 10.307 | 6.330 | 1.63x | 58.35 | 0.999999 | `True` | `ok` |
+| `regnety_032` | `vision_backbone` | `timm/regnety_032.ra_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 14.915 | 12.056 | 1.24x | 35.20 | 0.999852 | `True` | `ok` |
+| `regnety_032` | `vision_backbone` | `timm/regnety_032.ra_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.710 | 3.710 | 1.00x | 56.00 | 0.999999 | `True` | `ok` |
+| `repvit_m1` | `vision_backbone` | `timm/repvit_m1.dist_in1k` | `cpu` | `CPUExecutionProvider` | 22.155 | 22.155 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `repvit_m1` | `vision_backbone` | `timm/repvit_m1.dist_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 5.382 | 4.439 | 1.21x | 42.32 | 0.999972 | `True` | `ok` |
+| `repvit_m1` | `vision_backbone` | `timm/repvit_m1.dist_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 8.320 | 5.799 | 1.43x | 35.90 | 0.999877 | `True` | `ok` |
+| `repvit_m1` | `vision_backbone` | `timm/repvit_m1.dist_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.791 | 2.791 | 1.00x | 43.79 | 0.999979 | `True` | `ok` |
+| `repvit_m2_3` | `vision_backbone` | `timm/repvit_m2_3.dist_450e_in1k` | `cpu` | `CPUExecutionProvider` | 93.325 | 93.325 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `repvit_m2_3` | `vision_backbone` | `timm/repvit_m2_3.dist_450e_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 11.578 | 11.578 | 1.00x | 114.71 | 1.000000 | `True` | `ok` |
+| `repvit_m2_3` | `vision_backbone` | `timm/repvit_m2_3.dist_450e_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 26.497 | 26.497 | 1.00x | 113.91 | 1.000000 | `True` | `ok` |
+| `repvit_m2_3` | `vision_backbone` | `timm/repvit_m2_3.dist_450e_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 7.068 | 7.068 | 1.00x | 38.86 | 0.999937 | `True` | `ok` |
+| `resnet_50` | `vision_backbone` | `microsoft/resnet-50` | `cpu` | `CPUExecutionProvider` | 18.172 | 18.172 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `resnet_50` | `vision_backbone` | `microsoft/resnet-50` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 8.083 | 4.864 | 1.66x | 37.35 | 0.999908 | `True` | `ok` |
+| `resnet_50` | `vision_backbone` | `microsoft/resnet-50` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 15.597 | 15.597 | 1.00x | 111.98 | 1.000000 | `True` | `ok` |
+| `resnet_50` | `vision_backbone` | `microsoft/resnet-50` | `tpu` | `TPU:0` | 0.807 | 0.807 | 1.00x | 69.28 | 1.000000 | `True` | `ok` |
+| `resnet_50` | `vision_backbone` | `microsoft/resnet-50` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.516 | 2.516 | 1.00x | 35.05 | 0.999850 | `True` | `ok` |
+| `rtdetr_v2_r18vd` | `object_detection` | `PekingU/rtdetr_v2_r18vd` | `cpu` | `CPUExecutionProvider` | 439.686 | 439.686 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `rtdetr_v2_r18vd` | `object_detection` | `PekingU/rtdetr_v2_r18vd` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 25.269 | 25.269 | 1.00x | 120.03 | 1.000000 | `True` | `ok` |
+| `rtdetr_v2_r18vd` | `object_detection` | `PekingU/rtdetr_v2_r18vd` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 18.974 | 18.974 | 1.00x | 119.78 | 1.000000 | `True` | `ok` |
+| `sam2_1_hiera_small` | `dense_segmentation` | `facebook/sam2.1-hiera-small` | `cpu` | `CPUExecutionProvider` | 1514.668 | 1514.668 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `sam2_1_hiera_small` | `dense_segmentation` | `facebook/sam2.1-hiera-small` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 196.052 | 101.626 | 1.93x | 48.14 | 0.999992 | `True` | `ok` |
+| `sam2_1_hiera_small` | `dense_segmentation` | `facebook/sam2.1-hiera-small` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 459.774 | 459.774 | 1.00x | 107.54 | 1.000000 | `True` | `ok` |
+| `sam2_1_hiera_small` | `dense_segmentation` | `facebook/sam2.1-hiera-small` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 39.502 | 39.502 | 1.00x | 42.25 | 0.999970 | `True` | `ok` |
+| `sam2_1_hiera_tiny` | `dense_segmentation` | `facebook/sam2.1-hiera-tiny` | `cpu` | `CPUExecutionProvider` | 1201.248 | 1201.248 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `sam2_1_hiera_tiny` | `dense_segmentation` | `facebook/sam2.1-hiera-tiny` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 169.142 | 78.459 | 2.16x | 46.87 | 0.999990 | `True` | `ok` |
+| `sam2_1_hiera_tiny` | `dense_segmentation` | `facebook/sam2.1-hiera-tiny` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 373.778 | 373.778 | 1.00x | 103.06 | 1.000000 | `True` | `ok` |
+| `sam2_1_hiera_tiny` | `dense_segmentation` | `facebook/sam2.1-hiera-tiny` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 36.718 | 36.718 | 1.00x | 41.04 | 0.999961 | `True` | `ok` |
+| `segformer_b0` | `dense_segmentation` | `nvidia/segformer-b0-finetuned-ade-512-512` | `cpu` | `CPUExecutionProvider` | 87.803 | 83.419 | 1.05x | 38.51 | 0.999930 | `True` | `ok` |
+| `segformer_b0` | `dense_segmentation` | `nvidia/segformer-b0-finetuned-ade-512-512` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 16.652 | 9.523 | 1.75x | 59.12 | 1.000000 | `True` | `ok` |
+| `segformer_b0` | `dense_segmentation` | `nvidia/segformer-b0-finetuned-ade-512-512` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 40.028 | 24.231 | 1.65x | 36.30 | 0.999884 | `True` | `ok` |
+| `segformer_b0` | `dense_segmentation` | `nvidia/segformer-b0-finetuned-ade-512-512` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 7.328 | 7.328 | 1.00x | 59.27 | 1.000000 | `True` | `ok` |
+| `segformer_b2` | `dense_segmentation` | `nvidia/segformer-b2-finetuned-ade-512-512` | `cpu` | `CPUExecutionProvider` | 380.469 | 312.321 | 1.22x | 38.51 | 0.999956 | `True` | `ok` |
+| `segformer_b2` | `dense_segmentation` | `nvidia/segformer-b2-finetuned-ade-512-512` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 69.740 | 28.234 | 2.47x | 66.03 | 1.000000 | `True` | `ok` |
+| `segformer_b2` | `dense_segmentation` | `nvidia/segformer-b2-finetuned-ade-512-512` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 200.212 | 200.212 | 1.00x | 125.63 | 1.000000 | `True` | `ok` |
+| `segformer_b2` | `dense_segmentation` | `nvidia/segformer-b2-finetuned-ade-512-512` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 15.545 | 15.545 | 1.00x | 55.97 | 0.999999 | `True` | `ok` |
+| `siglip2_base_patch16_224` | `edge_vlm` | `google/siglip2-base-patch16-224` | `cpu` | `CPUExecutionProvider` | 114.407 | 106.389 | 1.08x | 44.12 | 0.999981 | `True` | `ok` |
+| `siglip2_base_patch16_224` | `edge_vlm` | `google/siglip2-base-patch16-224` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 17.220 | 4.497 | 3.83x | 39.00 | 0.999937 | `True` | `ok` |
+| `siglip2_base_patch16_224` | `edge_vlm` | `google/siglip2-base-patch16-224` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 315.988 | 315.988 | 1.00x | 103.39 | 1.000000 | `True` | `ok` |
+| `siglip2_base_patch16_224` | `edge_vlm` | `google/siglip2-base-patch16-224` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 5.757 | 5.757 | 1.00x | 36.62 | 0.999891 | `True` | `ok` |
+| `smollm2_135m_instruct` | `timeseries_slm` | `HuggingFaceTB/SmolLM2-135M-Instruct` | `cpu` | `CPUExecutionProvider` | 86.831 | 86.831 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `smollm2_135m_instruct` | `timeseries_slm` | `HuggingFaceTB/SmolLM2-135M-Instruct` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 13.357 | 12.437 | 1.07x | 66.39 | 1.000000 | `True` | `ok` |
+| `smollm2_135m_instruct` | `timeseries_slm` | `HuggingFaceTB/SmolLM2-135M-Instruct` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 168.217 | 168.217 | 1.00x | 121.69 | 1.000000 | `True` | `ok` |
+| `smolvla_base_vision` | `robotics_vla` | `lerobot/smolvla_base` | `cpu` | `CPUExecutionProvider` | 907.422 | 907.422 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `smolvla_base_vision` | `robotics_vla` | `lerobot/smolvla_base` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 84.363 | 30.129 | 2.80x | 45.29 | 0.999985 | `True` | `ok` |
+| `smolvla_base_vision` | `robotics_vla` | `lerobot/smolvla_base` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 314.530 | 314.530 | 1.00x | 108.48 | 1.000000 | `True` | `ok` |
+| `smolvla_base_vision` | `robotics_vla` | `lerobot/smolvla_base` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 22.363 | 22.363 | 1.00x | 42.40 | 0.999971 | `True` | `ok` |
+| `smolvlm2_500m_video_vision` | `edge_vlm` | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` | `cpu` | `CPUExecutionProvider` | 940.724 | 940.724 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `smolvlm2_500m_video_vision` | `edge_vlm` | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 88.553 | 31.298 | 2.83x | 44.62 | 0.999983 | `True` | `ok` |
+| `smolvlm2_500m_video_vision` | `edge_vlm` | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 363.248 | 363.248 | 1.00x | 108.73 | 1.000000 | `True` | `ok` |
+| `smolvlm2_500m_video_vision` | `edge_vlm` | `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 22.722 | 22.722 | 1.00x | 42.59 | 0.999972 | `True` | `ok` |
+| `smolvlm_256m_vision` | `edge_vlm` | `HuggingFaceTB/SmolVLM-256M-Instruct` | `cpu` | `CPUExecutionProvider` | 1614.235 | 1614.235 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `smolvlm_256m_vision` | `edge_vlm` | `HuggingFaceTB/SmolVLM-256M-Instruct` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 85.582 | 30.492 | 2.81x | 39.92 | 0.999949 | `True` | `ok` |
+| `smolvlm_256m_vision` | `edge_vlm` | `HuggingFaceTB/SmolVLM-256M-Instruct` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 322.600 | 322.600 | 1.00x | 103.87 | 1.000000 | `True` | `ok` |
+| `smolvlm_256m_vision` | `edge_vlm` | `HuggingFaceTB/SmolVLM-256M-Instruct` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 22.795 | 22.795 | 1.00x | 38.67 | 0.999933 | `True` | `ok` |
+| `sparsedrive_backbone` | `av_backbone` | `hous-lab/sparsedrive-trt-edge` | `cpu` | `CPUExecutionProvider` | 430.370 | 430.370 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `sparsedrive_backbone` | `av_backbone` | `hous-lab/sparsedrive-trt-edge` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 167.687 | 86.406 | 1.94x | 57.72 | 0.999999 | `True` | `ok` |
+| `sparsedrive_backbone` | `av_backbone` | `hous-lab/sparsedrive-trt-edge` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 392.453 | 392.453 | 1.00x | 118.95 | 1.000000 | `True` | `ok` |
+| `sparsedrive_backbone` | `av_backbone` | `hous-lab/sparsedrive-trt-edge` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 50.353 | 50.353 | 1.00x | 47.85 | 0.999992 | `True` | `ok` |
+| `superpoint_dense` | `slam_keypoint` | `magic-leap-community/superpoint` | `cpu` | `CPUExecutionProvider` | 44.666 | 44.666 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `superpoint_dense` | `slam_keypoint` | `magic-leap-community/superpoint` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 15.775 | 8.203 | 1.92x | 48.22 | 0.999992 | `True` | `ok` |
+| `superpoint_dense` | `slam_keypoint` | `magic-leap-community/superpoint` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 57.934 | 57.934 | 1.00x | 112.44 | 1.000000 | `True` | `ok` |
+| `superpoint_dense` | `slam_keypoint` | `magic-leap-community/superpoint` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 5.608 | 5.608 | 1.00x | 40.25 | 0.999953 | `True` | `ok` |
+| `swin_tiny_224` | `vision_backbone` | `microsoft/swin-tiny-patch4-window7-224` | `cpu` | `CPUExecutionProvider` | 52.338 | 52.338 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `swin_tiny_224` | `vision_backbone` | `microsoft/swin-tiny-patch4-window7-224` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 9.336 | 5.502 | 1.70x | 53.55 | 0.999998 | `True` | `ok` |
+| `swin_tiny_224` | `vision_backbone` | `microsoft/swin-tiny-patch4-window7-224` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 25.164 | 25.164 | 1.00x | 114.14 | 1.000000 | `True` | `ok` |
+| `swin_tiny_224` | `vision_backbone` | `microsoft/swin-tiny-patch4-window7-224` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.903 | 2.903 | 1.00x | 48.27 | 0.999993 | `True` | `ok` |
+| `swinv2_tiny_256` | `vision_backbone` | `microsoft/swinv2-tiny-patch4-window16-256` | `cpu` | `CPUExecutionProvider` | 131.564 | 131.564 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `swinv2_tiny_256` | `vision_backbone` | `microsoft/swinv2-tiny-patch4-window16-256` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 12.048 | 8.328 | 1.45x | 51.60 | 0.999997 | `True` | `ok` |
+| `swinv2_tiny_256` | `vision_backbone` | `microsoft/swinv2-tiny-patch4-window16-256` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 45.906 | 45.906 | 1.00x | 114.01 | 1.000000 | `True` | `ok` |
+| `swinv2_tiny_256` | `vision_backbone` | `microsoft/swinv2-tiny-patch4-window16-256` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.691 | 3.691 | 1.00x | 45.34 | 0.999985 | `True` | `ok` |
+| `tiny_vit_5m_224` | `vision_backbone` | `timm/tiny_vit_5m_224.dist_in22k_ft_in1k` | `cpu` | `CPUExecutionProvider` | 51.844 | 51.844 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `tiny_vit_5m_224` | `vision_backbone` | `timm/tiny_vit_5m_224.dist_in22k_ft_in1k` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.498 | 5.056 | 1.29x | 44.29 | 0.999984 | `True` | `ok` |
+| `tiny_vit_5m_224` | `vision_backbone` | `timm/tiny_vit_5m_224.dist_in22k_ft_in1k` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 12.670 | 9.735 | 1.30x | 36.93 | 0.999906 | `True` | `ok` |
+| `tiny_vit_5m_224` | `vision_backbone` | `timm/tiny_vit_5m_224.dist_in22k_ft_in1k` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.421 | 2.421 | 1.00x | 39.52 | 0.999945 | `True` | `ok` |
+| `uniad_stage6` | `av_planning` | `PeterBaker/uniad-trt-model` | `cpu` | `CPUExecutionProvider` | 147.600 | 107.927 | 1.37x | 40.33 | 0.999997 | `True` | `ok` |
+| `uniad_stage6` | `av_planning` | `PeterBaker/uniad-trt-model` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 39.854 | 28.419 | 1.40x | 62.48 | 1.000000 | `True` | `ok` |
+| `uniad_stage6` | `av_planning` | `PeterBaker/uniad-trt-model` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 128.056 | 128.056 | 1.00x | 127.04 | 1.000000 | `True` | `ok` |
+| `uniad_stage6` | `av_planning` | `PeterBaker/uniad-trt-model` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 24.666 | 24.666 | 1.00x | 46.17 | 1.000000 | `True` | `ok` |
+| `upernet_convnext_tiny` | `dense_segmentation` | `openmmlab/upernet-convnext-tiny` | `cpu` | `CPUExecutionProvider` | 521.458 | 448.210 | 1.16x | 37.30 | 0.999957 | `True` | `ok` |
+| `upernet_convnext_tiny` | `dense_segmentation` | `openmmlab/upernet-convnext-tiny` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 131.593 | 67.506 | 1.95x | 63.48 | 1.000000 | `True` | `ok` |
+| `upernet_convnext_tiny` | `dense_segmentation` | `openmmlab/upernet-convnext-tiny` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 434.657 | 434.657 | 1.00x | 119.36 | 1.000000 | `True` | `ok` |
+| `upernet_convnext_tiny` | `dense_segmentation` | `openmmlab/upernet-convnext-tiny` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 60.301 | 60.301 | 1.00x | 54.89 | 0.999998 | `True` | `ok` |
+| `vit_base_patch16_224` | `vision_backbone` | `google/vit-base-patch16-224` | `cpu` | `CPUExecutionProvider` | 93.464 | 93.464 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `vit_base_patch16_224` | `vision_backbone` | `google/vit-base-patch16-224` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 17.460 | 5.164 | 3.38x | 54.38 | 0.999998 | `True` | `ok` |
+| `vit_base_patch16_224` | `vision_backbone` | `google/vit-base-patch16-224` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 83.609 | 83.609 | 1.00x | 112.79 | 1.000000 | `True` | `ok` |
+| `vit_base_patch16_224` | `vision_backbone` | `google/vit-base-patch16-224` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 6.343 | 6.343 | 1.00x | 47.83 | 0.999992 | `True` | `ok` |
+| `vitpose_base_simple` | `human_pose` | `usyd-community/vitpose-base-simple` | `cpu` | `CPUExecutionProvider` | 109.824 | 109.824 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `vitpose_base_simple` | `human_pose` | `usyd-community/vitpose-base-simple` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 14.208 | 4.511 | 3.15x | 51.62 | 0.999997 | `True` | `ok` |
+| `vitpose_base_simple` | `human_pose` | `usyd-community/vitpose-base-simple` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 152.127 | 152.127 | 1.00x | 112.69 | 1.000000 | `True` | `ok` |
+| `vitpose_base_simple` | `human_pose` | `usyd-community/vitpose-base-simple` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 4.775 | 4.775 | 1.00x | 42.22 | 0.999970 | `True` | `ok` |
+| `vitpose_plus_small` | `human_pose` | `usyd-community/vitpose-plus-small` | `cpu` | `CPUExecutionProvider` | 79.850 | 51.950 | 1.54x | 150.00 | 1.000000 | `True` | `ok` |
+| `vitpose_plus_small` | `human_pose` | `usyd-community/vitpose-plus-small` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 11.894 | 5.533 | 2.15x | 54.16 | 0.999998 | `True` | `ok` |
+| `vitpose_plus_small` | `human_pose` | `usyd-community/vitpose-plus-small` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 34.812 | 34.812 | 1.00x | 114.59 | 1.000000 | `True` | `ok` |
+| `vitpose_plus_small` | `human_pose` | `usyd-community/vitpose-plus-small` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 3.272 | 3.272 | 1.00x | 49.93 | 0.999995 | `True` | `ok` |
+| `wav2vec2_base_960h` | `audio_speech` | `facebook/wav2vec2-base-960h` | `cpu` | `CPUExecutionProvider` | 76.501 | 76.501 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `wav2vec2_base_960h` | `audio_speech` | `facebook/wav2vec2-base-960h` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 12.038 | 5.126 | 2.35x | 47.70 | 0.999992 | `True` | `ok` |
+| `wav2vec2_base_960h` | `audio_speech` | `facebook/wav2vec2-base-960h` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 48.435 | 32.252 | 1.50x | 35.92 | 0.999879 | `True` | `ok` |
+| `wav2vec2_base_960h` | `audio_speech` | `facebook/wav2vec2-base-960h` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 12.394 | 12.394 | 1.00x | 105.51 | 1.000000 | `True` | `ok` |
+| `wayformer_perceiver_b16` | `av_prediction` | `GALLERVICH/WayFormer-head` | `cpu` | `CPUExecutionProvider` | 50.678 | 50.678 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `wayformer_perceiver_b16` | `av_prediction` | `GALLERVICH/WayFormer-head` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 6.327 | 3.530 | 1.79x | 65.98 | 1.000000 | `True` | `ok` |
+| `wayformer_perceiver_b16` | `av_prediction` | `GALLERVICH/WayFormer-head` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 24.956 | 19.630 | 1.27x | 41.31 | 0.999963 | `True` | `ok` |
+| `wayformer_perceiver_b16` | `av_prediction` | `GALLERVICH/WayFormer-head` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 2.914 | 2.914 | 1.00x | 57.25 | 0.999999 | `True` | `ok` |
+| `wayformer_perceiver_b64` | `av_prediction` | `GALLERVICH/WayFormer-head` | `cpu` | `CPUExecutionProvider` | 162.370 | 108.687 | 1.49x | 38.70 | 0.999935 | `True` | `ok` |
+| `wayformer_perceiver_b64` | `av_prediction` | `GALLERVICH/WayFormer-head` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 24.533 | 13.276 | 1.85x | 66.16 | 1.000000 | `True` | `ok` |
+| `wayformer_perceiver_b64` | `av_prediction` | `GALLERVICH/WayFormer-head` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 54.736 | 33.431 | 1.64x | 37.45 | 0.999914 | `True` | `ok` |
+| `wayformer_perceiver_b64` | `av_prediction` | `GALLERVICH/WayFormer-head` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 8.289 | 8.289 | 1.00x | 57.34 | 0.999999 | `True` | `ok` |
+| `whisper_small_encoder` | `audio_speech` | `openai/whisper-small` | `cpu` | `CPUExecutionProvider` | 1064.756 | 1064.756 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `whisper_small_encoder` | `audio_speech` | `openai/whisper-small` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 130.539 | 43.779 | 2.98x | 51.13 | 0.999996 | `True` | `ok` |
+| `whisper_small_encoder` | `audio_speech` | `openai/whisper-small` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 366.662 | 366.662 | 1.00x | 109.72 | 1.000000 | `True` | `ok` |
+| `whisper_small_encoder` | `audio_speech` | `openai/whisper-small` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 25.155 | 25.155 | 1.00x | 43.63 | 0.999978 | `True` | `ok` |
+| `whisper_tiny_encoder` | `audio_speech` | `openai/whisper-tiny` | `cpu` | `CPUExecutionProvider` | 104.424 | 104.424 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `whisper_tiny_encoder` | `audio_speech` | `openai/whisper-tiny` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 19.145 | 7.094 | 2.70x | 57.09 | 0.999999 | `True` | `ok` |
+| `whisper_tiny_encoder` | `audio_speech` | `openai/whisper-tiny` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 47.910 | 47.910 | 1.00x | 114.87 | 1.000000 | `True` | `ok` |
+| `whisper_tiny_encoder` | `audio_speech` | `openai/whisper-tiny` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 5.051 | 5.004 | 1.01x | 47.60 | 0.999991 | `True` | `ok` |
+| `yolos_tiny` | `object_detection` | `hustvl/yolos-tiny` | `cpu` | `CPUExecutionProvider` | 107.644 | 107.644 | 1.00x | 150.00 | 1.000000 | `True` | `ok` |
+| `yolos_tiny` | `object_detection` | `hustvl/yolos-tiny` | `cuda` | `CUDAExecutionProvider`, `CPUExecutionProvider` | 15.282 | 7.990 | 1.91x | 49.36 | 0.999994 | `True` | `ok` |
+| `yolos_tiny` | `object_detection` | `hustvl/yolos-tiny` | `openvino` | `OpenVINOExecutionProvider`, `CPUExecutionProvider` | 38.998 | 38.998 | 1.00x | 106.87 | 1.000000 | `True` | `ok` |
+| `yolos_tiny` | `object_detection` | `hustvl/yolos-tiny` | `trt` | `TensorrtExecutionProvider`, `CPUExecutionProvider` | 5.279 | 5.279 | 1.00x | 44.56 | 0.999983 | `True` | `ok` |
+
 <!-- RELEASE_REGISTRY_END -->
 
 ---

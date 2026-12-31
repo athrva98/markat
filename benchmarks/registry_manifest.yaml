@@ -71,17 +71,6 @@ models:
     colab_gpu: T4
     notes: "HiVT TemporalEncoder stack, T=20, N=256, C=128, L=4"
 
-  - key: bevformer_tiny
-    repo: AXERA-TECH/bevformer
-    domain: av_perception
-    loader: av_onnx
-    input_shape: [1, 6, 3, 480, 800]
-    min_sqnr_db: 35.0
-    min_cosine: 0.999
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: T4
-    notes: "bevformer_tiny_fixed.onnx (1,450 nodes), multi-stage max_chunk_nodes=64"
-
   - key: uniad_stage6
     repo: PeterBaker/uniad-trt-model
     domain: av_planning
@@ -103,17 +92,6 @@ models:
     required_backends: [cuda, trt, openvino, cpu]
     colab_gpu: T4
     notes: "HiVT MLPDecoder, N=128, C=128, K=6, T=30"
-
-  - key: openpilot_supercombo
-    repo: commaai/openpilot_driving_models
-    domain: av_e2e_driving
-    loader: av_onnx
-    input_shape: [1, 12, 128, 256]
-    min_sqnr_db: 35.0
-    min_cosine: 0.999
-    required_backends: [cuda, trt, openvino, cpu]
-    colab_gpu: L4
-    notes: "big_driving_supercombo.onnx; exceeds T4 12 GB CPU RAM, runs on L4/A100"
 
   # --- Section 2: Vision Backbones, Foundation & Dense Prediction ---
   - key: dinov2_base
@@ -942,3 +920,15 @@ excluded_known_blockers:
     domain: object_detection
     blocker_type: export_fail
     reason: "Tracked #765, #779: symbolic tracing fails (TypeError: cond must be a bool, got Proxy), torch.export emits 2852 nodes in 2.8s, and export_ponnx stalls >120s in onnxscript translation / torch.jit._trace IndexError on multi-scale deformable attention"
+
+  - key: bevformer_tiny
+    repo: AXERA-TECH/bevformer
+    domain: av_perception
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (immutable upstream ONNX): native TensorRT 10.16 FP32 baseline on T4 sm_75 (trt_fp16_enable=False, speedup=1.0, 126.814 ms, finite=true) scores 26.208 dB / cos=0.998803 vs CPU FP32 across 13 GridSample + 61 Div ops on synthetic N(0,1) lidar2img inputs (below strict 35.0 dB / 0.999 floor; passed CUDA 1.313x / 69.04 dB, OpenVINO 122.4 dB, CPU 150.0 dB)"
+
+  - key: openpilot_supercombo
+    repo: commaai/openpilot_driving_models
+    domain: av_e2e_driving
+    blocker_type: runtime_bug
+    reason: "Tracked #779 (immutable upstream ONNX): TensorRT 10.16 ModelImporter.cpp:576 rejects upstream UINT8 inputs/outputs (new_img, state_img_q, next_state_img_q) on GPU ('TensorRT does not support UINT8 types for intermediate tensors', DLA >= 3.16 only), causing ORT disable_cpu_ep_fallback=1 failure on TRT GPU (passed CUDA 59.3 dB, OpenVINO 68.7 dB, CPU 150.0 dB)"
