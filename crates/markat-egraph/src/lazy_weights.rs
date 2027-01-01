@@ -2331,4 +2331,281 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn propagate_trt_structural_weight_ops_exhaustive_guards() {
+        let m = |dims: &[i64]| ClassMeta {
+            shape: Some(dims.iter().copied().map(Dim::Int).collect()),
+            dtype: Some("torch.float32".into()),
+            is_const: true,
+            ..Default::default()
+        };
+        let w4 = m(&[8, 1, 3, 3]);
+        let w1d = m(&[8]);
+        let w2d = m(&[8, 8]);
+        let w_sym0 = ClassMeta {
+            shape: Some(vec![
+                Dim::Other("C".into()),
+                Dim::Int(1),
+                Dim::Int(3),
+                Dim::Int(3),
+            ]),
+            dtype: Some("torch.float32".into()),
+            is_const: true,
+            ..Default::default()
+        };
+        let w_zero0 = m(&[0, 1, 3, 3]);
+        let w_odd0 = m(&[7, 1, 3, 3]);
+        let w_no_shape = ClassMeta {
+            shape: None,
+            dtype: Some("torch.float32".into()),
+            is_const: true,
+            ..Default::default()
+        };
+
+        // --- w_dw_slice ---
+        assert!(
+            propagate_weight_meta(&ENode::new("w_dw_slice", vec![], vec![]), &[], None)
+                .conflict
+                .as_deref()
+                .is_some_and(|s| s.contains("requires 1 operand"))
+        );
+        assert!(propagate_weight_meta(
+            &ENode::new("w_dw_slice", vec![0], vec![Attr::Int(0)]),
+            &[Some(&w4)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("(m_idx, mult) attrs")));
+        assert!(propagate_weight_meta(
+            &ENode::new("w_dw_slice", vec![0], vec![Attr::Bool(true), Attr::Int(2)]),
+            &[Some(&w4)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("must be integers")));
+        for (mi, mult) in [(0, 1), (-1, 2), (2, 2)] {
+            assert!(propagate_weight_meta(
+                &ENode::new("w_dw_slice", vec![0], vec![Attr::Int(mi), Attr::Int(mult)]),
+                &[Some(&w4)],
+                None
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|s| s.contains("invalid (m_idx, mult)")));
+        }
+        assert!(propagate_weight_meta(
+            &ENode::new("w_dw_slice", vec![0], vec![Attr::Int(0), Attr::Int(2)]),
+            &[Some(&w2d)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("1D or 4D")));
+        assert!(propagate_weight_meta(
+            &ENode::new("w_dw_slice", vec![0], vec![Attr::Int(0), Attr::Int(2)]),
+            &[Some(&w_sym0)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("concrete dim 0")));
+        for bad in [&w_zero0, &w_odd0] {
+            assert!(propagate_weight_meta(
+                &ENode::new("w_dw_slice", vec![0], vec![Attr::Int(0), Attr::Int(2)]),
+                &[Some(bad)],
+                None
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|s| s.contains("positive multiple")));
+        }
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_dw_slice", vec![0], vec![Attr::Int(0), Attr::Int(2)]),
+                &[Some(&w1d)],
+                None
+            )
+            .shape,
+            Some(vec![Dim::Int(4)])
+        );
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_dw_slice", vec![0], vec![Attr::Int(1), Attr::Int(2)]),
+                &[Some(&w4)],
+                None
+            )
+            .shape,
+            Some(vec![Dim::Int(4), Dim::Int(1), Dim::Int(3), Dim::Int(3)])
+        );
+
+        // --- w_conv_pad_sum ---
+        let p3 = m(&[8, 4, 3, 3]);
+        let p1 = m(&[8, 4, 1, 1]);
+        let p_oc_bad = m(&[16, 4, 1, 1]);
+        let p_ic_bad = m(&[8, 2, 1, 1]);
+        let p_even = m(&[8, 4, 2, 3]);
+        let p_zero = m(&[8, 4, 0, 3]);
+        let p_symk = ClassMeta {
+            shape: Some(vec![
+                Dim::Int(8),
+                Dim::Int(4),
+                Dim::Other("K".into()),
+                Dim::Int(3),
+            ]),
+            dtype: Some("torch.float32".into()),
+            is_const: true,
+            ..Default::default()
+        };
+        assert!(propagate_weight_meta(
+            &ENode::new("w_conv_pad_sum", vec![0], vec![]),
+            &[Some(&p3)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("requires 2 operands")));
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_conv_pad_sum", vec![0, 1], vec![]),
+                &[None, Some(&p3)],
+                None
+            )
+            .shape,
+            None
+        );
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_conv_pad_sum", vec![0, 1], vec![]),
+                &[Some(&w_no_shape), Some(&p3)],
+                None
+            )
+            .shape,
+            None
+        );
+        assert!(propagate_weight_meta(
+            &ENode::new("w_conv_pad_sum", vec![0, 1], vec![]),
+            &[Some(&w2d), Some(&p3)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("4D weights")));
+        for bad in [&p_oc_bad, &p_ic_bad] {
+            assert!(propagate_weight_meta(
+                &ENode::new("w_conv_pad_sum", vec![0, 1], vec![]),
+                &[Some(&p3), Some(bad)],
+                None
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|s| s.contains("channel dimensions")));
+        }
+        assert!(propagate_weight_meta(
+            &ENode::new("w_conv_pad_sum", vec![0, 1], vec![]),
+            &[Some(&p3), Some(&p_symk)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("concrete kernel sizes")));
+        for bad in [&p_even, &p_zero] {
+            assert!(propagate_weight_meta(
+                &ENode::new("w_conv_pad_sum", vec![0, 1], vec![]),
+                &[Some(&p3), Some(bad)],
+                None
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|s| s.contains("positive odd kernel")));
+        }
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_conv_pad_sum", vec![0, 1], vec![]),
+                &[Some(&p3), Some(&p1)],
+                None
+            )
+            .shape,
+            Some(vec![Dim::Int(8), Dim::Int(4), Dim::Int(3), Dim::Int(3)])
+        );
+
+        // --- w_conv_add_identity ---
+        let id_ok = m(&[8, 4, 3, 3]);
+        let id_sym = ClassMeta {
+            shape: Some(vec![
+                Dim::Other("C".into()),
+                Dim::Int(4),
+                Dim::Int(3),
+                Dim::Int(3),
+            ]),
+            dtype: Some("torch.float32".into()),
+            is_const: true,
+            ..Default::default()
+        };
+        let id_even = m(&[4, 4, 2, 2]);
+        let id_zero = m(&[4, 4, 0, 3]);
+        assert!(propagate_weight_meta(
+            &ENode::new("w_conv_add_identity", vec![], vec![]),
+            &[],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("requires 1 operand")));
+        for bad_attr in [Attr::Int(0), Attr::Bool(true)] {
+            assert!(propagate_weight_meta(
+                &ENode::new("w_conv_add_identity", vec![0], vec![bad_attr]),
+                &[Some(&id_ok)],
+                None
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|s| s.contains("groups must be integer >= 1")));
+        }
+        assert!(propagate_weight_meta(
+            &ENode::new("w_conv_add_identity", vec![0], vec![]),
+            &[Some(&id_ok)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("out_c == in_c_per_g * groups")));
+        assert!(propagate_weight_meta(
+            &ENode::new("w_conv_add_identity", vec![0], vec![Attr::Int(1)]),
+            &[Some(&w2d)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("4D weight")));
+        assert!(propagate_weight_meta(
+            &ENode::new("w_conv_add_identity", vec![0], vec![Attr::Int(1)]),
+            &[Some(&id_sym)],
+            None
+        )
+        .conflict
+        .as_deref()
+        .is_some_and(|s| s.contains("concrete shape")));
+        for bad in [&id_even, &id_zero] {
+            assert!(propagate_weight_meta(
+                &ENode::new("w_conv_add_identity", vec![0], vec![Attr::Int(1)]),
+                &[Some(bad)],
+                None
+            )
+            .conflict
+            .as_deref()
+            .is_some_and(|s| s.contains("positive odd kernel")));
+        }
+        assert_eq!(
+            propagate_weight_meta(
+                &ENode::new("w_conv_add_identity", vec![0], vec![Attr::Int(2)]),
+                &[Some(&id_ok)],
+                None
+            )
+            .shape,
+            Some(vec![Dim::Int(8), Dim::Int(4), Dim::Int(3), Dim::Int(3)])
+        );
+    }
 }

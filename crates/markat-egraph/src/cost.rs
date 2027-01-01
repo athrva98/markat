@@ -2610,4 +2610,64 @@ mod tests {
         // True output shape is [1, 32, 4, 4] = 512 fp32 elements = 2048.0 bytes (input is 1024.0 bytes).
         assert!((vec.peak_live_bytes - 2048.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn gelu_tanh_and_grouped_depthwise_multiplier_cost() {
+        let context = CostContext::new(vec![], 1.0, 1e-6, 0.5);
+        let mk = |dims: &[i64]| CostClass {
+            shape: Some(dims.iter().copied().map(CostDim::Int).collect()),
+            dtype_tag: Some("torch.float32".into()),
+            dtype_known: true,
+            is_const: false,
+            candidate_ops: vec![],
+            consumer_owners: 0,
+        };
+        let classes = vec![
+            mk(&[1, 4, 8, 8]),
+            mk(&[1, 16, 8, 8]),
+            mk(&[32, 1, 3, 3]),
+            mk(&[1, 16]),
+        ];
+
+        let (v_gelu, _) =
+            price_one_inner(&node("gelu", &[0], vec![]), &classes, &context).expect("gelu priced");
+        let (v_gelu_t, _) = price_one_inner(&node("gelu_tanh", &[0], vec![]), &classes, &context)
+            .expect("gelu_tanh priced");
+        assert!((v_gelu.layout_copies - 1.0).abs() < 1e-12);
+        assert!((v_gelu_t.layout_copies - 0.0).abs() < 1e-12);
+        assert!((v_gelu_t.peak_live_bytes - 1024.0).abs() < 1e-6);
+
+        let dw_mult = node(
+            "conv2d",
+            &[1, 2],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(16),
+            ],
+        );
+        let (v_dw, _) = price_one_inner(&dw_mult, &classes, &context).expect("dw_mult priced");
+        assert!((v_dw.op_launches - 16.0).abs() < 1e-12);
+        assert!((v_dw.layout_copies - 1.0).abs() < 1e-12);
+
+        let non_4d = node(
+            "conv2d",
+            &[3, 2],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let (v_fb, _) = price_one_inner(&non_4d, &classes, &context).expect("non_4d priced");
+        assert!((v_fb.peak_live_bytes - 64.0).abs() < 1e-6);
+    }
 }
