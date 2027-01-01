@@ -9257,27 +9257,12 @@ fn apply_parallel_conv2d_reparam(
             if (ph1 - kh1 / 2) != (ph2 - kh2 / 2) || (pw1 - kw1 / 2) != (pw2 - kw2 / 2) {
                 continue;
             }
-            let w1_root = eg.find(la[1]);
-            let w2_root = eg.find(ra[1]);
-            let mut w_sum_meta = wm1.clone();
-            w_sum_meta.shape = Some(vec![
-                Dim::Int(oc1),
-                Dim::Int(ic1),
-                Dim::Int(kh1.max(kh2)),
-                Dim::Int(kw1.max(kw2)),
-            ]);
-            let w_sum = add_node_attrs(
-                eg,
-                "w_conv_pad_sum",
-                vec![w1_root, w2_root],
-                Vec::new(),
-                w_sum_meta,
-            );
-            let exp_dt = if !dtype_tag_of(&wm1.dtype).is_empty() {
-                dtype_tag_of(&wm1.dtype)
-            } else {
-                dtype_tag_of(&wm2.dtype)
-            };
+            let exp_dt = dtype_tag_of(&wm1.dtype);
+            if let Some(xm) = eg.class(x1).map(|c| &c.meta) {
+                if !dtypes_compatible(dtype_tag_of(&xm.dtype), exp_dt) {
+                    continue;
+                }
+            }
             let b1 = if let Some(&b) = la.get(2) {
                 let Some(bi) = conv2d_bias_meta(eg, b, oc1, exp_dt) else {
                     continue;
@@ -9294,12 +9279,30 @@ fn apply_parallel_conv2d_reparam(
             } else {
                 None
             };
+            if let (Some((_, ref bm1)), Some((_, ref bm2))) = (&b1, &b2) {
+                if !dtypes_compatible(dtype_tag_of(&bm1.dtype), dtype_tag_of(&bm2.dtype)) {
+                    continue;
+                }
+            }
+            let w1_root = eg.find(la[1]);
+            let w2_root = eg.find(ra[1]);
+            let mut w_sum_meta = wm1.clone();
+            w_sum_meta.shape = Some(vec![
+                Dim::Int(oc1),
+                Dim::Int(ic1),
+                Dim::Int(kh1.max(kh2)),
+                Dim::Int(kw1.max(kw2)),
+            ]);
+            let w_sum = add_node_attrs(
+                eg,
+                "w_conv_pad_sum",
+                vec![w1_root, w2_root],
+                Vec::new(),
+                w_sum_meta,
+            );
             let mut fused_args = vec![x1, w_sum];
             match (b1, b2) {
-                (Some((bb1, bm1)), Some((bb2, bm2))) => {
-                    if !dtypes_compatible(dtype_tag_of(&bm1.dtype), dtype_tag_of(&bm2.dtype)) {
-                        continue;
-                    }
+                (Some((bb1, bm1)), Some((bb2, _))) => {
                     let b_sum = add_node(eg, "w_add", vec![bb1, bb2], bm1);
                     fused_args.push(b_sum);
                 }
@@ -13379,12 +13382,222 @@ mod tests {
             ENode::new("add", vec![c3b, c1b], vec![]),
             f32_m(&[1, 8, 4, 4], false),
         );
+        let nodes_before_2b = eg2b.num_nodes();
         saturate(&mut eg2b, &rules, 2, 100);
         assert!(!class_has_conv_with_weight_op(
             &mut eg2b,
             add_badb,
             "w_conv_pad_sum"
         ));
+        assert!(
+            !eg2b
+                .classes
+                .iter()
+                .flatten()
+                .any(|c| c.nodes.iter().any(|n| n.op == "w_conv_pad_sum")),
+            "orphan w_conv_pad_sum leaked on non-const bias"
+        );
+        assert_eq!(eg2b.num_nodes(), nodes_before_2b);
+
+        // 3b. parallel_conv2d_reparam declines on mismatched bias dtypes with valid f32 weights (no orphan).
+        let mut eg2c = EGraph::new();
+        let untyped_m = |shape: &[i64], is_const: bool| Some(tensor_meta(shape, "", is_const));
+        let xc = eg2c.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xc".into())]),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let w3c = eg2c.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w3c".into())]),
+            f32_m(&[8, 8, 3, 3], true),
+        );
+        let w1c = eg2c.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w1c".into())]),
+            f32_m(&[8, 8, 1, 1], true),
+        );
+        let b1c = eg2c.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("b1c".into())]),
+            f32_m(&[8], true),
+        );
+        let b2c = eg2c.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("b2c".into())]),
+            f16_m(&[8], true),
+        );
+        let c3c = eg2c.add(
+            ENode::new(
+                "conv2d",
+                vec![xc, w3c, b1c],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let c1c = eg2c.add(
+            ENode::new(
+                "conv2d",
+                vec![xc, w1c, b2c],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let _add_2c = eg2c.add(
+            ENode::new("add", vec![c3c, c1c], vec![]),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let nodes_before_2c = eg2c.num_nodes();
+        saturate(&mut eg2c, &rules, 2, 100);
+        assert!(
+            !eg2c
+                .classes
+                .iter()
+                .flatten()
+                .any(|c| c.nodes.iter().any(|n| n.op == "w_conv_pad_sum")),
+            "orphan w_conv_pad_sum leaked on mismatched bias dtypes"
+        );
+        assert_eq!(eg2c.num_nodes(), nodes_before_2c);
+
+        // 3c. parallel_conv2d_reparam declines on mismatched x1 vs weight dtype (no orphan).
+        let mut eg2d = EGraph::new();
+        let xd = eg2d.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xd".into())]),
+            f16_m(&[1, 8, 4, 4], false),
+        );
+        let w3d = eg2d.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w3d".into())]),
+            f32_m(&[8, 8, 3, 3], true),
+        );
+        let w1d = eg2d.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w1d".into())]),
+            f32_m(&[8, 8, 1, 1], true),
+        );
+        let c3d = eg2d.add(
+            ENode::new(
+                "conv2d",
+                vec![xd, w3d],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let c1d = eg2d.add(
+            ENode::new(
+                "conv2d",
+                vec![xd, w1d],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let _add_2d = eg2d.add(
+            ENode::new("add", vec![c3d, c1d], vec![]),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let nodes_before_2d = eg2d.num_nodes();
+        saturate(&mut eg2d, &rules, 2, 100);
+        assert!(
+            !eg2d
+                .classes
+                .iter()
+                .flatten()
+                .any(|c| c.nodes.iter().any(|n| n.op == "w_conv_pad_sum")),
+            "orphan w_conv_pad_sum leaked on mismatched x1/weight dtype"
+        );
+        assert_eq!(eg2d.num_nodes(), nodes_before_2d);
+
+        // 3d. Asymmetric empty wm1.dtype + populated wm2.dtype is safely rejected by conv2d_concrete_4d_weight (no orphan).
+        let mut eg2e = EGraph::new();
+        let xe = eg2e.add(
+            ENode::new("leaf", vec![], vec![Attr::Str("xe".into())]),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let w3e = eg2e.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w3e".into())]),
+            untyped_m(&[8, 8, 3, 3], true),
+        );
+        let w1e = eg2e.add(
+            ENode::new("w_ref", vec![], vec![Attr::Str("w1e".into())]),
+            f32_m(&[8, 8, 1, 1], true),
+        );
+        let c3e = eg2e.add(
+            ENode::new(
+                "conv2d",
+                vec![xe, w3e],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let c1e = eg2e.add(
+            ENode::new(
+                "conv2d",
+                vec![xe, w1e],
+                vec![
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(0),
+                    Attr::Int(0),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                    Attr::Int(1),
+                ],
+            ),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let add_2e = eg2e.add(
+            ENode::new("add", vec![c3e, c1e], vec![]),
+            f32_m(&[1, 8, 4, 4], false),
+        );
+        let nodes_before_2e = eg2e.num_nodes();
+        saturate(&mut eg2e, &rules, 2, 100);
+        assert!(!class_has_conv_with_weight_op(
+            &mut eg2e,
+            add_2e,
+            "w_conv_pad_sum"
+        ));
+        assert!(
+            !eg2e
+                .classes
+                .iter()
+                .flatten()
+                .any(|c| c.nodes.iter().any(|n| n.op == "w_conv_pad_sum")),
+            "orphan w_conv_pad_sum leaked on untyped wm1.dtype"
+        );
+        assert_eq!(eg2e.num_nodes(), nodes_before_2e);
 
         // 4. conv2d_identity_skip_reparam declines on mismatched x/w dtype and wrong bias shape.
         let mut eg3 = EGraph::new();
