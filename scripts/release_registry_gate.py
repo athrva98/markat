@@ -2052,16 +2052,41 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 max_chunk_nodes=64,
             )
         else:
+            import torch
             import torch.nn as nn
 
             if isinstance(model, nn.Module):
                 model = model.cpu().eval()
+            calib_samples: list[tuple[Any, ...]] = []
+            if inputs:
+                base_tuple = tuple(inputs)
+                calib_samples.append(base_tuple)
+                for s_idx in range(1, 8):
+                    gen = torch.Generator(device="cpu").manual_seed(1000 + s_idx)
+                    synth: list[Any] = []
+                    for item in base_tuple:
+                        if isinstance(item, torch.Tensor) and item.is_floating_point():
+                            if item.numel() > 0:
+                                f_item = item.detach().float()
+                                lo = float(f_item.min().item())
+                                hi = float(f_item.max().item())
+                                mean = float(f_item.mean().item())
+                                std = float(f_item.std().item()) if item.numel() > 1 else 1.0
+                                std = std if std > 1e-6 else 1.0
+                                val = (torch.randn(item.shape, generator=gen, dtype=torch.float32) * std + mean).clamp(lo, hi)
+                                synth.append(val.to(item.dtype))
+                            else:
+                                synth.append(item)
+                        else:
+                            synth.append(item)
+                    calib_samples.append(tuple(synth))
             ponnx_model, _ = export_ponnx(
                 model,
                 inputs,
                 portable=True,
                 max_k=6,
                 num_workers=4,
+                calibration_data=calib_samples or None,
             )
         report = validate_ponnx(ponnx_model)
         if not report.valid:
@@ -2312,6 +2337,7 @@ def _cmd_local(args: argparse.Namespace) -> int:
                             trt_dir = trt_cache_root if trt_fp16 else (trt_cache_root / "fp32")
                             oracle_kwargs["trt_cache_dir"] = trt_dir
                             oracle_kwargs["trt_fp16_enable"] = trt_fp16
+                            oracle_kwargs["trt_int8_enable"] = trt_fp16
                         oracle = create_oracle(preset_name, **oracle_kwargs)
                         win_out_path = tmp_path / f"{key}_{backend}{'_fp32' if backend == 'trt' and not trt_fp16 else ''}_resolved.onnx"
                         resolve_kwargs: dict[str, Any] = {
@@ -2330,6 +2356,7 @@ def _cmd_local(args: argparse.Namespace) -> int:
                         }
                         if backend == "trt":
                             resolve_kwargs["trt_fp16_enable"] = trt_fp16
+                            resolve_kwargs["trt_int8_enable"] = trt_fp16
                         if time_budget_s is not None:
                             resolve_kwargs["time_budget_s"] = time_budget_s
                         result = resolve_ponnx(ponnx_path, **resolve_kwargs)
@@ -2367,6 +2394,12 @@ def _cmd_local(args: argparse.Namespace) -> int:
                             else:
                                 primary_provider = oracle.providers[0]
                                 expected_ep = EXACT_NATIVE_EPS[backend]
+                                if backend == "trt":
+                                    from markat.resolve.trt import adjust_trt_providers_for_model
+
+                                    primary_provider = adjust_trt_providers_for_model(
+                                        [primary_provider], result.winning_model
+                                    )[0]
                                 if expected_ep == "OpenVINOExecutionProvider":
                                     from markat.backends.probe import maybe_add_openvino_win_libs
                                     from markat.benchmark.oracle import _inline_external_data_for_openvino

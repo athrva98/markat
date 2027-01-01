@@ -417,7 +417,7 @@ def test_int8_static_qdq_symmetry_dialects() -> None:
 
 
 def test_int8_static_qdq_shared_transposed_weight_unique_ssa() -> None:
-    """Shared weight feeding two Transpose(w, [1, 0]) -> MatMul nodes must reuse one DQ+Transpose with unique SSA outputs."""
+    """Shared weight feeding two Transpose(w, [1, 0]) -> MatMul nodes must pre-transpose before DQ and reuse one DQ with unique SSA outputs."""
     from onnx import TensorProto, checker, helper
 
     g_shared = helper.make_graph(
@@ -448,21 +448,29 @@ def test_int8_static_qdq_shared_transposed_weight_unique_ssa() -> None:
     assert cand is not None
     all_outputs = [o for n in cand.node for o in n.output if o]
     assert len(all_outputs) == len(set(all_outputs))
+    # Zero Transpose nodes between DequantizeLinear and MatMul (TRT/Myelin QDQ fusion invariant).
     t_nodes = [n for n in cand.node if n.op_type == "Transpose" and n.name.endswith("_sqdq_transpose")]
-    assert len(t_nodes) == 1
+    assert len(t_nodes) == 0
+    w_dq_nodes = [n for n in cand.node if n.op_type == "DequantizeLinear" and n.name.endswith("_sqdq_dq")]
+    assert len(w_dq_nodes) == 1
+    assert all(n.input[1] == w_dq_nodes[0].output[0] for n in cand.node if n.op_type == "MatMul")
     assert len({n.name for n in cand.node if n.name}) == len([n.name for n in cand.node if n.name])
 
-    # Materialize recipes and validate full ONNX graph + ORT execution.
+    # Materialize recipes (including w_transpose -> w_quant_int8 chain) and validate ORT execution.
+    from markat.ponnx.materializer import _evaluate_recipe_entry
+    from markat.ponnx.schema import WeightRecipeTable
+
     ev = WeightRecipeEvaluator({"w": w})
+    rtable = WeightRecipeTable(recipes=dict(site_recipes))
+    memo: dict[str, torch.Tensor] = {}
+    ids: dict[str, int] = {}
     from onnx import numpy_helper
 
     cand.initializer.append(numpy_helper.from_array(w.numpy(), name="w"))
-    for r_name, recipe in site_recipes.items():
-        val = ev.evaluate_node(
-            ENode(recipe.op, tuple(range(len(recipe.inputs))), (int(recipe.params.get("axis", 0)), bool(recipe.params.get("qdq_safe", True)))),
-            lambda i, _r=recipe: w if _r.inputs[i] == "w" else None,
-        )
-        cand.initializer.append(numpy_helper.from_array(val.numpy(), name=r_name))
+    for r_name in site_recipes:
+        val = _evaluate_recipe_entry(r_name, rtable, ev, memo, ids)
+        if r_name.endswith(("_q_0", "_s_0", "_t_0")):
+            cand.initializer.append(numpy_helper.from_array(val.numpy(), name=r_name))
     model = helper.make_model(cand, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
     checker.check_model(model)
     x_np = np.random.default_rng(0).standard_normal((2, 3, 4), dtype=np.float32)

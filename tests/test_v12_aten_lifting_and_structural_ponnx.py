@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import onnxruntime as ort
 import pytest
@@ -84,8 +86,9 @@ def test_export_ponnx_lifts_aten_ops_and_normalizes_slices() -> None:
     """torch.export aten.* graph lifts core ops and clamps negative/INT64_MAX slice bounds cleanly."""
 
     class _AtenBlock(nn.Module):
-        def __init__(self) -> None:
+        def __init__(self, gelu_approx: str = "none") -> None:
             super().__init__()
+            self.gelu_approx = gelu_approx
             self.w_q = nn.Parameter(torch.randn(16, 16) * 0.1)
             self.b_q = nn.Parameter(torch.zeros(16))
             self.w_k = nn.Parameter(torch.randn(16, 16) * 0.1)
@@ -105,7 +108,7 @@ def test_export_ponnx_lifts_aten_ops_and_normalizes_slices() -> None:
             q_hi = q[..., 8:]  # lowers to INT64_MAX end in aten.slice
             q_lo = q[..., -8:]  # negative start in aten.slice
             qk = torch.cat([q_hi, q_lo], dim=-1)
-            y = F.gelu(qk) + F.silu(k) + F.hardswish(h) + F.hardsigmoid(h)
+            y = F.gelu(qk, approximate=self.gelu_approx) + F.silu(k) + F.hardswish(h) + F.hardsigmoid(h)
             y = F.rms_norm(y, (16,), self.norm_w, 1e-6)
             y = self.c1(y.transpose(1, 2)).transpose(1, 2)
             # Also exercise Conv2d + flatten/squeeze/unsqueeze
@@ -139,14 +142,17 @@ def test_export_ponnx_lifts_aten_ops_and_normalizes_slices() -> None:
         max_k=4,
     )
     assert validate_ponnx(pm).valid
-    # Check baseline vs all-alt structural candidates match numerically in ORT.
+    # Check baseline vs alt structural candidates match numerically in ORT at strict atol=1e-5.
     groups = {}
+    group_metas: dict[str, list[dict[str, object]]] = {}
     for nd in pm.graph.node:
         if nd.op_type == CHOICE_SITE_OP:
             gid = next(a.s.decode() for a in nd.attribute if a.name == "choice_group_id")
             cands = next(a.graphs for a in nd.attribute if a.name == "candidates")
+            ma = next(a for a in nd.attribute if a.name == "candidate_meta_json")
             if len(cands) >= 2:
                 groups[gid] = len(cands)
+                group_metas[gid] = [json.loads(s.decode()) for s in ma.strings]
     assert rep.choice_site_count >= 1
     m0, _ = materialize_onnx(pm, {g: 0 for g in groups}, check_model=True)
     m1, _ = materialize_onnx(pm, {g: 1 for g in groups}, check_model=True)
@@ -154,8 +160,36 @@ def test_export_ponnx_lifts_aten_ops_and_normalizes_slices() -> None:
     s1 = ort.InferenceSession(m1.SerializeToString(), providers=["CPUExecutionProvider"])
     f0 = {vi.name: t.numpy() for vi, t in zip(s0.get_inputs(), (x, img))}
     f1 = {vi.name: t.numpy() for vi, t in zip(s1.get_inputs(), (x, img))}
-    for o0, o1 in zip(s0.run(None, f0), s1.run(None, f1)):
-        assert np.allclose(o0, o1, atol=1e-5)
+    base_outs = s0.run(None, f0)
+    exact_choices: dict[str, int] = {}
+    uses_gelu_tanh = False
+    for gid, metas in group_metas.items():
+        m_c1 = metas[1]
+        if m_c1.get("exact") is False and "gelu_erf_to_tanh" in str(m_c1.get("trt_structural") or ""):
+            uses_gelu_tanh = True
+            exact_alt = next(
+                (i for i, mt in enumerate(metas[1:], start=1) if mt.get("exact") is True),
+                0,
+            )
+            exact_choices[gid] = exact_alt
+        else:
+            exact_choices[gid] = 1
+    if uses_gelu_tanh:
+        tanh_mod = _AtenBlock(gelu_approx="tanh").eval()
+        tanh_mod.load_state_dict(mod.state_dict())
+        with torch.no_grad():
+            ref_tanh = tuple(t.numpy() for t in tanh_mod(x, img))
+        for o_ref, o1 in zip(ref_tanh, s1.run(None, f1)):
+            assert np.allclose(o_ref, o1, atol=1e-5)
+        if any(exact_choices[g] != 0 for g in groups):
+            m_ex, _ = materialize_onnx(pm, exact_choices, check_model=True)
+            s_ex = ort.InferenceSession(m_ex.SerializeToString(), providers=["CPUExecutionProvider"])
+            f_ex = {vi.name: t.numpy() for vi, t in zip(s_ex.get_inputs(), (x, img))}
+            for o0, o_ex in zip(base_outs, s_ex.run(None, f_ex)):
+                assert np.allclose(o0, o_ex, atol=1e-5)
+    else:
+        for o0, o1 in zip(base_outs, s1.run(None, f1)):
+            assert np.allclose(o0, o1, atol=1e-5)
 
 
 def test_batch_norm_act2d_and_conv_bn_fold_structural_ponnx() -> None:

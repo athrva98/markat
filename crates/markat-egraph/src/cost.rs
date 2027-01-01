@@ -797,6 +797,7 @@ fn price_one_inner(
 
     let mut flops = 0.0f64;
     let mut mem_bytes = 0.0f64;
+    let mut conv2d_out_bytes: Option<f64> = None;
 
     match node.op.as_str() {
         "matmul" => {
@@ -1095,8 +1096,10 @@ fn price_one_inner(
                     i64::try_from(out_h).map_err(|_| "conv output overflow".to_string())?,
                     i64::try_from(out_w).map_err(|_| "conv output overflow".to_string())?,
                 ];
+                let out_n = numel(&out_s)?;
+                conv2d_out_bytes = Some(out_n as f64 * dt);
                 let total = sum_numel(&arg_shapes)?
-                    .checked_add(numel(&out_s)?)
+                    .checked_add(out_n)
                     .ok_or_else(|| "conv traffic overflow".to_string())?;
                 mem_bytes = total as f64 * dt;
             }
@@ -1205,7 +1208,7 @@ fn price_one_inner(
                 Some((ctx.const_op_cost + penalty).max(0.0)),
             ));
         }
-        "relu" | "gelu" | "silu" | "sigmoid" => {
+        "relu" | "gelu" | "gelu_tanh" | "silu" | "sigmoid" => {
             let out_n = numel(shape_at(0)?)?;
             flops = out_n as f64;
             mem_bytes = 2.0 * out_n as f64 * dt;
@@ -1342,6 +1345,40 @@ fn price_one_inner(
         "contiguous" | "clone" => {
             let out_bytes = numel(shape_at(0)?)? as f64 * dt;
             (1.0, 1.0, out_bytes)
+        }
+        "gelu" => {
+            let out_bytes = numel(shape_at(0)?)? as f64 * dt;
+            (1.0, 1.0, out_bytes)
+        }
+        "gelu_tanh" => {
+            let out_bytes = numel(shape_at(0)?)? as f64 * dt;
+            (1.0, 0.0, out_bytes)
+        }
+        "conv2d" => {
+            let out_bytes = conv2d_out_bytes.unwrap_or_else(|| {
+                arg_shapes
+                    .first()
+                    .and_then(|s| numel(s).ok())
+                    .map_or(0.0, |n| n as f64 * dt)
+            });
+            let mut launches = 1.0;
+            let mut copies = 0.0;
+            if let (Some(weight_s), Ok(vals)) = (arg_shapes.get(1), first_ints(&node.attrs, 7)) {
+                let groups = i128::from(vals[6]);
+                if weight_s.len() == 4 && groups >= 16 {
+                    let out_c = i128::from(weight_s[0]);
+                    let in_c_per_g = i128::from(weight_s[1]);
+                    if in_c_per_g == 1
+                        && out_c > groups
+                        && out_c % groups == 0
+                        && (out_c / groups) <= 8
+                    {
+                        launches = groups as f64;
+                        copies = 1.0;
+                    }
+                }
+            }
+            (launches, copies, out_bytes)
         }
         _ => {
             let out_bytes = arg_shapes
@@ -2542,5 +2579,95 @@ mod tests {
         assert_eq!(v_out, CostVec::zero());
         assert!((s_in.unwrap() - 2.0).abs() < 1e-12);
         assert!((s_out.unwrap() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn conv2d_peak_live_bytes_uses_output_shape() {
+        let context = CostContext::new(vec![], 1.0, 1e-6, 0.5);
+        let mk = |dims: &[i64]| CostClass {
+            shape: Some(dims.iter().copied().map(CostDim::Int).collect()),
+            dtype_tag: Some("torch.float32".into()),
+            dtype_known: true,
+            is_const: false,
+            candidate_ops: vec![],
+            consumer_owners: 0,
+        };
+        let classes = vec![mk(&[1, 4, 8, 8]), mk(&[32, 4, 3, 3])];
+        let conv = node(
+            "conv2d",
+            &[0, 1],
+            vec![
+                Attr::Int(2),
+                Attr::Int(2),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let (vec, _) = price_one_inner(&conv, &classes, &context).expect("conv2d priced");
+        // True output shape is [1, 32, 4, 4] = 512 fp32 elements = 2048.0 bytes (input is 1024.0 bytes).
+        assert!((vec.peak_live_bytes - 2048.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gelu_tanh_and_grouped_depthwise_multiplier_cost() {
+        let context = CostContext::new(vec![], 1.0, 1e-6, 0.5);
+        let mk = |dims: &[i64]| CostClass {
+            shape: Some(dims.iter().copied().map(CostDim::Int).collect()),
+            dtype_tag: Some("torch.float32".into()),
+            dtype_known: true,
+            is_const: false,
+            candidate_ops: vec![],
+            consumer_owners: 0,
+        };
+        let classes = vec![
+            mk(&[1, 4, 8, 8]),
+            mk(&[1, 16, 8, 8]),
+            mk(&[32, 1, 3, 3]),
+            mk(&[1, 16]),
+        ];
+
+        let (v_gelu, _) =
+            price_one_inner(&node("gelu", &[0], vec![]), &classes, &context).expect("gelu priced");
+        let (v_gelu_t, _) = price_one_inner(&node("gelu_tanh", &[0], vec![]), &classes, &context)
+            .expect("gelu_tanh priced");
+        assert!((v_gelu.layout_copies - 1.0).abs() < 1e-12);
+        assert!((v_gelu_t.layout_copies - 0.0).abs() < 1e-12);
+        assert!((v_gelu_t.peak_live_bytes - 1024.0).abs() < 1e-6);
+
+        let dw_mult = node(
+            "conv2d",
+            &[1, 2],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(16),
+            ],
+        );
+        let (v_dw, _) = price_one_inner(&dw_mult, &classes, &context).expect("dw_mult priced");
+        assert!((v_dw.op_launches - 16.0).abs() < 1e-12);
+        assert!((v_dw.layout_copies - 1.0).abs() < 1e-12);
+
+        let non_4d = node(
+            "conv2d",
+            &[3, 2],
+            vec![
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+                Attr::Int(1),
+            ],
+        );
+        let (v_fb, _) = price_one_inner(&non_4d, &classes, &context).expect("non_4d priced");
+        assert!((v_fb.peak_live_bytes - 64.0).abs() < 1e-6);
     }
 }

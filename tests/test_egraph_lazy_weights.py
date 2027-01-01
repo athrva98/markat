@@ -56,6 +56,9 @@ def test_symbolic_weight_ops_vocabulary() -> None:
         "w_cast_bf16",
         "w_quant_int8",
         "w_quant_int8_scale",
+        "w_dw_slice",
+        "w_conv_pad_sum",
+        "w_conv_add_identity",
     }
     assert SYMBOLIC_WEIGHT_OPS == expected
     for op in expected:
@@ -501,7 +504,7 @@ def test_lazy_weights_branch_coverage_and_evaluator_cache() -> None:
     assert torch.equal(no_tok_1, w_1d)
 
 
-def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
+def test_propagate_weight_meta_all_23_ops_and_parity() -> None:
     w_a = _w_meta((8, 4), "torch.float32", 0.0)
     w_b = _w_meta((4, 6), "torch.float32", 0.0)
     w_bcast = _w_meta((1, 4), "torch.float32", 0.0)
@@ -548,7 +551,7 @@ def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
     assert qs.shape == (4,) and qs.dtype == "torch.float32"
     assert "shape conflict:" in (propagate_weight_meta(ENode("w_quant_int8_scale", (0,), (5,)), [w_a]).conflict or "")
 
-    # Cross-language parity with Rust e-graph engine across all 20 ops
+    # Cross-language parity with Rust e-graph engine across all 23 ops
     if not rust_extension_available():
         return
     eg = make_egraph()
@@ -561,6 +564,10 @@ def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
     cid_a2 = eg.add(ENode("w_ref", (), ("a2",)), w_a)
     cid_bias = eg.add(ENode("w_ref", (), ("bias",)), _w_meta((8,), "torch.float32", 0.0))
     cid_delta = eg.add(ENode("w_ref", (), ("delta",)), _w_meta((8,), "torch.float32", 0.0))
+    w_c3 = _w_meta((8, 8, 3, 3), "torch.float32", 0.0)
+    w_c1 = _w_meta((8, 8, 1, 1), "torch.float32", 0.0)
+    cid_c3 = eg.add(ENode("w_ref", (), ("c3",)), w_c3)
+    cid_c1 = eg.add(ENode("w_ref", (), ("c1",)), w_c1)
 
     cases: list[tuple[ENode, list[ClassMeta]]] = [
         (ENode("w_cat", (cid_a, cid_a2), (0,)), [w_a, w_a]),
@@ -582,6 +589,9 @@ def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
         (ENode("w_cast_bf16", (cid_a,), ()), [w_a]),
         (ENode("w_quant_int8", (cid_a,), (0,)), [w_a]),
         (ENode("w_quant_int8_scale", (cid_a,), (-1,)), [w_a]),
+        (ENode("w_dw_slice", (cid_c3,), (0, 2)), [w_c3]),
+        (ENode("w_conv_pad_sum", (cid_c3, cid_c1), ()), [w_c3, w_c1]),
+        (ENode("w_conv_add_identity", (cid_c3,), (1,)), [w_c3]),
     ]
     seen_ops = {"w_ref"}
     expected_entries: list[tuple[ENode, int, ClassMeta]] = []
@@ -747,4 +757,89 @@ def test_evaluate_node_w_quant_int8_rejects_0d_and_oob_axis() -> None:
             ev.evaluate_node(ENode(op, (1,), (1,)), eval_id)
         with pytest.raises(ValueError, match="out of range"):
             ev.evaluate_node(ENode(op, (1,), (-2,)), eval_id)
+
+
+def test_lazy_weights_broadcast_meta_canonicalize_and_egraph_cache_hits() -> None:
+    """Cover _broadcast_shape None dims, 1D/0D meta conflicts, attr canonicalization, and cache hits."""
+    from markat.egraph.lazy_weights import _broadcast_shape
+
+    # _broadcast_shape with None dims on either side
+    assert _broadcast_shape((None, 4), (2, 4)) == (2, 4)
+    assert _broadcast_shape((2, 4), (None, 4)) == (2, 4)
+
+    # w_matmul with unknown shape, w_quant_int8 with unknown shape
+    assert propagate_weight_meta(ENode("w_matmul", (0, 1), ()), [None, _w_meta((4,))]).conflict is None
+    assert propagate_weight_meta(ENode("w_quant_int8", (0,), (0,)), [None]).conflict is None
+
+    # w_matmul 1D/1D inner-dim mismatch and w_quant_int8 0D weight conflict
+    mm_bad = propagate_weight_meta(ENode("w_matmul", (0, 1), ()), [_w_meta((3,)), _w_meta((4,))])
+    assert mm_bad.conflict is not None
+    q_0d = propagate_weight_meta(ENode("w_quant_int8", (0,), (0,)), [_w_meta(())])
+    assert q_0d.conflict is not None
+
+    # Non-integer / out-of-range axis attrs raise ValueError in evaluate_node; default axis=0 path
+    ev = WeightRecipeEvaluator({"w": torch.ones((4, 4)), "g": torch.ones((4,)), "v": torch.ones((4,))})
+    ref_map = {0: ENode("w_ref", (), ("w",)), 1: ENode("w_ref", (), ("g",)), 2: ENode("w_ref", (), ("v",))}
+
+    def eval_id(cid: int) -> torch.Tensor:
+        return ev.evaluate_node(ref_map[cid], eval_id)
+
+    with pytest.raises(ValueError, match="channel_axis must be an integer"):
+        ev.evaluate_node(ENode("w_fold_bn", (0, 1, 2), (1e-5, "bad")), eval_id)
+    with pytest.raises(ValueError, match="out of range"):
+        ev.evaluate_node(ENode("w_fold_bn", (0, 1, 2), (1e-5, 5)), eval_id)
+    with pytest.raises(ValueError, match="axis must be an integer"):
+        ev.evaluate_node(ENode("w_quant_int8", (0,), ("bad",)), eval_id)
+    q_default = ev.evaluate_node(ENode("w_quant_int8", (0,), ()), eval_id)
+    assert q_default.dtype == torch.int8 and q_default.shape == (4, 4)
+
+    # _canonicalize_attr_value handles dict, set, frozenset, and unhashable custom objects
+    class _Unhashable:
+        __hash__ = None  # type: ignore[assignment]
+
+        def __repr__(self) -> str:
+            return "Unhashable()"
+
+    c_dict = WeightRecipeEvaluator._canonicalize_attr_value({"b": 1, "a": 2})
+    c_set = WeightRecipeEvaluator._canonicalize_attr_value({1, 2})
+    c_fset = WeightRecipeEvaluator._canonicalize_attr_value(frozenset({3, 4}))
+    c_unhash = WeightRecipeEvaluator._canonicalize_attr_value(_Unhashable())
+    obj_hash = object()
+    c_hash = WeightRecipeEvaluator._canonicalize_attr_value(obj_hash)
+    assert c_dict[0] == "dict"
+    assert c_set[0] == "set"
+    assert c_fset[0] == "frozenset"
+    assert c_unhash == (_Unhashable.__qualname__, "Unhashable()")
+    assert c_hash == ("object", obj_hash)
+
+    # evaluate_egraph top-level cache hit AND child-class c_key cache hit
+    class _StubClass:
+        def __init__(self, nodes: list[ENode]) -> None:
+            self.nodes = nodes
+
+    class _StubEGraph:
+        def __init__(self) -> None:
+            self.classes: dict[int, _StubClass] = {}
+
+        def find(self, cid: int) -> int:
+            return cid
+
+    eg = _StubEGraph()
+    leaf = ENode("w_ref", (), ("w",))
+    neg_node = ENode("w_neg", (0,), ())
+    eg.classes[0] = _StubClass([leaf])
+    eg.classes[1] = _StubClass([neg_node])
+    sel = {0: leaf, 1: neg_node}
+
+    first_leaf = ev.evaluate_egraph(eg, 0, selection=sel, cache_token="tok")
+    second_leaf = ev.evaluate_egraph(eg, 0, selection=sel, cache_token="tok")
+    assert first_leaf is second_leaf
+    neg_out = ev.evaluate_egraph(eg, 1, selection=sel, cache_token="tok")
+    assert torch.equal(neg_out, -first_leaf)
+
+    # DAG reuse within a single non-cached call hits local_memo.
+    dup_add = ENode("w_add", (0, 0), ())
+    eg.classes[2] = _StubClass([dup_add])
+    add_out = ev.evaluate_egraph(eg, 2, selection={0: leaf, 2: dup_add})
+    assert torch.equal(add_out, first_leaf + first_leaf)
 

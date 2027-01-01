@@ -743,6 +743,12 @@ class OrtEpOracle:
                 if self.require_provider and is_non_cpu
                 else self.providers
             )
+            if primary_ep == "TensorrtExecutionProvider":
+                from markat.resolve.trt import adjust_trt_providers_for_model
+
+                session_providers = adjust_trt_providers_for_model(
+                    session_providers, model_path_or_proto
+                )
             session = ort.InferenceSession(
                 session_source,
                 sess_options=sess_opts,
@@ -2370,6 +2376,7 @@ def create_oracle(
     provider_options: dict[str, Any] | None = None,
     trt_cache_dir: Path | str | None = None,
     trt_fp16_enable: bool = True,
+    trt_int8_enable: bool | None = None,
 ) -> RuntimeOracle:
     """Create a :class:`RuntimeOracle` from a matrix preset or backend name.
 
@@ -2400,6 +2407,7 @@ def create_oracle(
             opts = build_trt_provider_options(
                 trt_cache_dir,
                 fp16_enable=trt_fp16_enable,
+                int8_enable=bool(trt_int8_enable) if trt_int8_enable is not None else False,
                 extra_options=provider_options,
             )
         elif provider_options is not None:

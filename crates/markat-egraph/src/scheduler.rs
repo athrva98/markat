@@ -165,7 +165,9 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "squeeze_unsqueeze_cancel"
         | "log_exp_cancel"
         | "double_affine_branch_merge"
-        | "neg_mul_left" => RuleClass::Shrinking,
+        | "neg_mul_left"
+        | "parallel_conv2d_reparam"
+        | "conv2d_identity_skip_reparam" => RuleClass::Shrinking,
         "matmul_assoc_right"
         | "matmul_assoc_left"
         | "affine_matmul_collapse"
@@ -228,7 +230,10 @@ pub fn classify_rule(name: &str) -> RuleClass {
         | "geglu_horizontal_fuse"
         | "layernorm_affine_absorption_linear"
         | "layernorm_affine_absorption_linear_no_bias"
-        | "rmsnorm_affine_absorption_linear" => RuleClass::Bridge,
+        | "rmsnorm_affine_absorption_linear"
+        | "gelu_exact_to_gelu_tanh"
+        | "grouped_depthwise_multiplier_split"
+        | "grouped_depthwise_multiplier_split_bias" => RuleClass::Bridge,
         _ => match name.strip_prefix("layout_canonical_") {
             Some(op) if LAYOUT_CANONICAL_OPS.contains(&op) => RuleClass::Shrinking,
             _ => RuleClass::Bridge,

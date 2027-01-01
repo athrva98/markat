@@ -50,6 +50,9 @@ WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
         "w_cast_bf16",
         "w_quant_int8",
         "w_quant_int8_scale",
+        "w_dw_slice",
+        "w_conv_pad_sum",
+        "w_conv_add_identity",
     }
 )
 
@@ -74,6 +77,9 @@ _MIN_RECIPE_INPUTS: dict[str, int] = {
     "w_cast_bf16": 1,
     "w_quant_int8": 1,
     "w_quant_int8_scale": 1,
+    "w_dw_slice": 1,
+    "w_conv_pad_sum": 2,
+    "w_conv_add_identity": 1,
 }
 
 _EXACT_RECIPE_INPUTS: dict[str, int] = {
@@ -88,6 +94,9 @@ _EXACT_RECIPE_INPUTS: dict[str, int] = {
     "w_cast_bf16": 1,
     "w_quant_int8": 1,
     "w_quant_int8_scale": 1,
+    "w_dw_slice": 1,
+    "w_conv_pad_sum": 2,
+    "w_conv_add_identity": 1,
 }
 
 

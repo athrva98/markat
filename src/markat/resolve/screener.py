@@ -141,6 +141,13 @@ def _recipe_to_enode_and_inputs(
             int(recipe.params.get("axis", 0)),
             bool(recipe.params.get("qdq_safe", True)),
         )
+    elif op == "w_dw_slice":
+        attrs = (
+            int(recipe.params["m_idx"]),
+            int(recipe.params["mult"]),
+        )
+    elif op == "w_conv_add_identity":
+        attrs = (int(recipe.params["groups"]),)
     elif op == "w_scale" and "axis" in recipe.params and len(tensors) == 2:
         w, s = tensors
         axis = int(recipe.params["axis"])
@@ -800,6 +807,13 @@ def screen_choice_groups(
             else:
                 active = list(range(num_cands))
                 evaluated_pool = list(active)
+            if len(active) <= 1:
+                rankings[group_id] = list(active)
+                winner_choices[group_id] = active[0] if active else 0
+                candidate_stats[group_id] = {}
+                early_stopped[group_id] = {}
+                rounds_run[group_id] = 0
+                continue
             if warm_start_priors is not None:
                 prior_order = getattr(warm_start_priors, "rankings", {}).get(group_id)
                 if prior_order:

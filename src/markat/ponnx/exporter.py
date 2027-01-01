@@ -37,6 +37,7 @@ from markat.egraph._rs_bridge import (
     multistream_zipper_rule_names,
     sdpa_head_rule_names,
     standard_rule_names,
+    trt_structural_rule_names,
     unified_ported_rule_names,
 )
 from markat.egraph.core import ClassMeta, ENode
@@ -104,7 +105,14 @@ _SYMBOLIC_WEIGHT_RECIPE_OPS: frozenset[str] = frozenset(
         "w_reshape",
         "w_transpose",
         "w_matmul",
+        "w_add",
+        "w_sub",
+        "w_mul",
+        "w_div",
         "w_neg",
+        "w_dw_slice",
+        "w_conv_pad_sum",
+        "w_conv_add_identity",
     }
 )
 
@@ -1104,22 +1112,49 @@ def _compute_island_node_costs(
                 costs.append((0.0, 0.0, 0.0, 0.0, 0.0))
             else:
                 costs.append((0.0, act_bytes * 2.0, 1.0, 1.0, act_bytes))
+        elif op in ("flatten", "unsqueeze", "squeeze", "unflatten"):
+            costs.append((0.0, act_bytes * 0.15, 0.0, 0.0, 0.0))
+        elif op == "cat":
+            costs.append((0.0, act_bytes * 2.0, 1.0, 0.0, act_bytes))
+        elif op == "gelu":
+            # Exact Erf GELU frequently induces an FP32 cast barrier on TensorRT 10.
+            costs.append((float(numel), act_bytes * 2.0, 1.0, 1.0, act_bytes))
+        elif op == "gelu_tanh":
+            # Pure FP16-safe Tanh GELU has slightly higher FLOPs but zero cast barrier.
+            costs.append((float(numel * 2), act_bytes * 2.0, 1.0, 0.0, act_bytes))
         elif op in ("matmul", "conv2d"):
             child_shapes = [
                 eg.classes[island.class_ids[c]].meta.shape or ()
                 for c in node.refs
             ]
+            op_launches = 1.0
+            layout_copies = 0.0
             if op == "matmul" and len(child_shapes) >= 2:
                 flops = float(cost_model.matmul_flops(child_shapes[0], child_shapes[1]))
             elif op == "conv2d" and len(child_shapes) >= 2 and len(child_shapes[1]) == 4:
-                _, w_cin, kh, kw = child_shapes[1]
+                w_out, w_cin, kh, kw = child_shapes[1]
                 if all(isinstance(d, int) and d > 0 for d in (w_cin, kh, kw)):
                     flops = float(2 * numel * int(w_cin) * int(kh) * int(kw))
                 else:
                     flops = float(numel * 16)
+                if len(node.enode.attrs) >= 7:
+                    groups = int(node.enode.attrs[6])
+                    if (
+                        groups >= 16
+                        and isinstance(w_out, int)
+                        and isinstance(w_cin, int)
+                        and w_cin == 1
+                        and w_out > groups
+                        and w_out % groups == 0
+                        and (w_out // groups) <= 8
+                    ):
+                        # Mirror cost.rs: TRT 10 decomposes M>1 grouped depthwise convs
+                        # into G separate FP32 NCHW g1 kernel launches.
+                        op_launches = float(groups)
+                        layout_copies = 1.0
             else:
                 flops = float(numel * 16)
-            costs.append((flops, act_bytes * 2.0, 1.0, 0.0, act_bytes))
+            costs.append((flops, act_bytes * 2.0, op_launches, layout_copies, act_bytes))
         else:
             costs.append((float(numel), act_bytes * 2.0, 1.0, 0.0, act_bytes))
     return costs
@@ -1895,6 +1930,11 @@ def _materialize_candidate_fx(
             params["eps"] = float(enode.attrs[0])
             if len(enode.attrs) > 1 and isinstance(enode.attrs[1], int) and not isinstance(enode.attrs[1], bool):
                 params["channel_axis"] = int(enode.attrs[1])
+        elif op_name == "w_dw_slice" and len(enode.attrs) >= 2:
+            params["m_idx"] = int(enode.attrs[0])
+            params["mult"] = int(enode.attrs[1])
+        elif op_name == "w_conv_add_identity" and enode.attrs:
+            params["groups"] = int(enode.attrs[0])
 
         recipe = WeightRecipe(op=op_name, inputs=child_names, params=params)
         target_name = f"__ponnx_w_{group_key}_c{cand_idx}_{derived_counter}"
@@ -1952,6 +1992,10 @@ def _materialize_candidate_fx(
             res = sub_graph.call_function(F.relu, (_emit(refs[0]),))
         elif op == "gelu":
             res = sub_graph.call_function(F.gelu, (_emit(refs[0]),))
+        elif op == "gelu_tanh":
+            from markat.egraph.pass_runner import emit_gelu_tanh_fx
+
+            res = emit_gelu_tanh_fx(sub_graph, _emit(refs[0]))
         elif op == "silu":
             res = sub_graph.call_function(F.silu, (_emit(refs[0]),))
         elif op == "hardswish":
@@ -2037,7 +2081,7 @@ def _materialize_candidate_fx(
             is_causal = bool(enode.attrs[0]) if enode.attrs else False
             scale_val = enode.attrs[1] if len(enode.attrs) >= 2 else None
             kw: dict[str, Any] = {"is_causal": is_causal}
-            if scale_val is not None:
+            if scale_val not in (None, ""):
                 kw["scale"] = float(scale_val)
             if m_v is None:
                 res = sub_graph.call_function(F.scaled_dot_product_attention, (q_v, k_v, v_v), kw)
@@ -2053,7 +2097,7 @@ def _materialize_candidate_fx(
             q_shape = q_meta.shape
             kt_v = sub_graph.call_function(torch.transpose, (k_v, -2, -1))
             scores_v = sub_graph.call_function(torch.matmul, (q_v, kt_v))
-            if scale_val is not None:
+            if scale_val not in (None, ""):
                 eff_scale = float(scale_val)
             else:
                 if q_shape is None or not isinstance(q_shape[-1], int) or q_shape[-1] <= 0:
@@ -2095,6 +2139,10 @@ def _materialize_candidate_fx(
         elif op == "reshape":
             shape_tuple = tuple(int(d) for d in enode.attrs[0])
             res = sub_graph.call_function(torch.reshape, (_emit(refs[0]), shape_tuple))
+        elif op == "flatten":
+            start_d = int(enode.attrs[0]) if len(enode.attrs) >= 1 else 0
+            end_d = int(enode.attrs[1]) if len(enode.attrs) >= 2 else -1
+            res = sub_graph.call_function(torch.flatten, (_emit(refs[0]), start_d, end_d))
         elif op == "squeeze":
             res = sub_graph.call_function(torch.squeeze, (_emit(refs[0]), int(enode.attrs[0])))
         elif op == "unsqueeze":
@@ -2860,6 +2908,7 @@ def _ponnx_rule_names() -> list[str]:
         *idiom_structured_rule_names(),
         *multistream_zipper_rule_names(),
         *sdpa_head_rule_names(),
+        *trt_structural_rule_names(),
     ):
         if name not in seen and name not in _UNMATERIALIZABLE_PONNX_RULES:
             seen.add(name)
@@ -3408,8 +3457,7 @@ def _build_whole_site_int8_static_qdq_candidate(
         for inp, outer_name in zip(src_graph.input, act_input_names)
     }
 
-    dq_cache: dict[tuple[str, int], str] = {}
-    t_cache: dict[tuple[str, tuple[int, ...]], str] = {}
+    dq_cache: dict[tuple[str, int, tuple[int, ...] | None], str] = {}
     act_qdq_cache: dict[str, str] = {}
     dq_nodes: list[NodeProto] = []
     body_nodes: list[NodeProto] = []
@@ -3417,6 +3465,36 @@ def _build_whole_site_int8_static_qdq_candidate(
     w_counter = 0
     a_counter = 0
     asymmetric = qdq_symmetry in ("asymmetric_static", "symmetric_weight_asymmetric_act")
+
+    def _compute_act_scale_zp(
+        lo: float,
+        hi: float,
+        samples: Sequence[np.ndarray] | None = None,
+    ) -> tuple[float, np.ndarray]:
+        eff_lo, eff_hi = lo, hi
+        if samples is not None and len(samples) >= 4:
+            # Outlier-resistant 99.995% percentile activation range across multi-sample calibration.
+            chunks = [
+                np.abs(np.asarray(s, dtype=np.float32).ravel())
+                for s in samples
+                if np.asarray(s).size > 0 and np.isfinite(np.asarray(s, dtype=np.float32)).all()
+            ]
+            if chunks:
+                flat_abs = np.concatenate(chunks)
+                if flat_abs.size > 0:
+                    p_abs = float(np.percentile(flat_abs, 99.995))
+                    if math.isfinite(p_abs) and p_abs > 0.0:
+                        eff_lo = max(eff_lo, -p_abs)
+                        eff_hi = min(eff_hi, p_abs)
+        if asymmetric:
+            lo_a = min(eff_lo, 0.0)
+            hi_a = max(eff_hi, 0.0)
+            scale_val = max((hi_a - lo_a) / 255.0, 1e-8)
+            zp_arr = np.array(int(np.clip(round(-lo_a / scale_val), 0, 255)), dtype=np.uint8)
+        else:
+            scale_val = max(max(abs(eff_lo), abs(eff_hi)) / 127.0, 1e-8)
+            zp_arr = np.array(0, dtype=np.int8)
+        return scale_val, zp_arr
 
     for n_idx, orig in enumerate(src_graph.node):
         cloned = NodeProto()
@@ -3479,16 +3557,15 @@ def _build_whole_site_int8_static_qdq_candidate(
                                 hi_s = max(hi_s, float(sm.max()))
                         if not (math.isfinite(lo_s) and math.isfinite(hi_s)):
                             lo_s, hi_s = (act_ranges or {}).get(outer_a_name, (-1.0, 1.0))
-                        if asymmetric:
-                            lo_a = min(lo_s, 0.0)
-                            hi_a = max(hi_s, 0.0)
-                            a_scale_val = max((hi_a - lo_a) / 255.0, 1e-8)
-                            a_zp_arr = np.array(
-                                int(np.clip(round(-lo_a / a_scale_val), 0, 255)), dtype=np.uint8
-                            )
-                        else:
-                            a_scale_val = max(max(abs(lo_s), abs(hi_s)) / 127.0, 1e-8)
-                            a_zp_arr = np.array(0, dtype=np.int8)
+                        smoothed_list: list[np.ndarray] | None = None
+                        if len(sq_samples) >= 4:
+                            smoothed_list = [
+                                np.asarray(sample, dtype=np.float32) * inv_s_bcast
+                                for sample in sq_samples
+                                if np.asarray(sample).size > 0
+                                and np.isfinite(np.asarray(sample, dtype=np.float32)).all()
+                            ]
+                        a_scale_val, a_zp_arr = _compute_act_scale_zp(lo_s, hi_s, smoothed_list)
 
                         a_idx = a_counter
                         a_counter += 1
@@ -3555,18 +3632,35 @@ def _build_whole_site_int8_static_qdq_candidate(
                         )
                         recipe_table[sm_name] = sm_recipe
                         site_recipes[sm_name] = sm_recipe
+                        # Pre-transpose MatMul weights before quantization so DequantizeLinear
+                        # feeds MatMul directly without a fusion-breaking Transpose in between.
+                        if trans_entry is not None:
+                            t_perm = list(trans_entry[1])
+                            q_src_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_t_{idx}"
+                            t_recipe = WeightRecipe(
+                                op="w_transpose",
+                                inputs=(sm_name,),
+                                params={"perm": t_perm},
+                            )
+                            recipe_table[q_src_name] = t_recipe
+                            site_recipes[q_src_name] = t_recipe
+                            q_axis = 1
+                            num_channels = int(t.shape[t_perm[1]]) if len(t_perm) > 1 else int(t.shape[axis])
+                        else:
+                            q_src_name = sm_name
+                            q_axis = axis
+                            num_channels = int(t.shape[axis])
                         w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_q_{idx}"
                         w_scale_name = f"__ponnx_w_{site_id}_c{cand_idx}_sq_s_{idx}"
-                        q_params = {"axis": axis, "qdq_safe": True}
-                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(sm_name,), params=q_params)
-                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(sm_name,), params=q_params)
+                        q_params = {"axis": q_axis, "qdq_safe": True}
+                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(q_src_name,), params=q_params)
+                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(q_src_name,), params=q_params)
                         recipe_table[w_q_name] = q_recipe
                         site_recipes[w_q_name] = q_recipe
                         recipe_table[w_scale_name] = s_recipe
                         site_recipes[w_scale_name] = s_recipe
                         zp_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_zp"
                         dq_out_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_out"
-                        num_channels = int(t.shape[axis])
                         dq_nodes.extend(
                             [
                                 helper.make_node(
@@ -3583,26 +3677,11 @@ def _build_whole_site_int8_static_qdq_candidate(
                                     inputs=[w_q_name, w_scale_name, zp_name],
                                     outputs=[dq_out_name],
                                     name=f"{site_id}_c{cand_idx}_w{idx}_sqdq_dq",
-                                    axis=axis,
+                                    axis=q_axis,
                                 ),
                             ]
                         )
-                        if trans_entry is not None:
-                            t_idx = len(t_cache)
-                            t_out_name = f"{site_id}_c{cand_idx}_w{t_idx}_sq_t"
-                            dq_nodes.append(
-                                helper.make_node(
-                                    "Transpose",
-                                    inputs=[dq_out_name],
-                                    outputs=[t_out_name],
-                                    name=f"{site_id}_c{cand_idx}_w{t_idx}_sq_transpose",
-                                    perm=trans_entry[1],
-                                )
-                            )
-                            t_cache[(dq_out_name, tuple(trans_entry[1]))] = t_out_name
-                            cloned.input[1] = t_out_name
-                        else:
-                            cloned.input[1] = dq_out_name
+                        cloned.input[1] = dq_out_name
                         body_nodes.append(cloned)
                         continue
 
@@ -3612,15 +3691,12 @@ def _build_whole_site_int8_static_qdq_candidate(
                         a_idx = a_counter
                         a_counter += 1
                         lo, hi = (act_ranges or {}).get(outer_a_name, (-1.0, 1.0))
-                        if asymmetric:
-                            # Anchor 0.0 inside [lo, hi] so uint8 zp stays in-range and never clips hi.
-                            lo_a = min(lo, 0.0)
-                            hi_a = max(hi, 0.0)
-                            a_scale_val = max((hi_a - lo_a) / 255.0, 1e-8)
-                            a_zp_arr = np.array(int(np.clip(round(-lo_a / a_scale_val), 0, 255)), dtype=np.uint8)
-                        else:
-                            a_scale_val = max(max(abs(lo), abs(hi)) / 127.0, 1e-8)
-                            a_zp_arr = np.array(0, dtype=np.int8)
+                        raw_a_samples = (
+                            (act_samples.get(outer_a_name) or act_samples.get(a_name))
+                            if act_samples
+                            else None
+                        )
+                        a_scale_val, a_zp_arr = _compute_act_scale_zp(lo, hi, raw_a_samples)
                         a_s_name = f"{site_id}_c{cand_idx}_a{a_idx}_s"
                         a_zp_name = f"{site_id}_c{cand_idx}_a{a_idx}_zp"
                         a_q_name = f"{site_id}_c{cand_idx}_a{a_idx}_q"
@@ -3660,24 +3736,39 @@ def _build_whole_site_int8_static_qdq_candidate(
                         act_qdq_cache[a_name] = a_dq
                     cloned.input[0] = a_dq
 
-                    key = (w_name, axis)
+                    t_perm_key = tuple(trans_entry[1]) if trans_entry is not None else None
+                    q_axis = 1 if trans_entry is not None else axis
+                    key = (w_name, q_axis, t_perm_key)
                     dq_out_name = dq_cache.get(key)
                     if dq_out_name is None:
                         idx = w_counter
                         w_counter += 1
+                        if trans_entry is not None:
+                            t_perm = list(trans_entry[1])
+                            q_src_name = f"__ponnx_w_{site_id}_c{cand_idx}_sqdq_t_{idx}"
+                            t_recipe = WeightRecipe(
+                                op="w_transpose",
+                                inputs=(w_name,),
+                                params={"perm": t_perm},
+                            )
+                            recipe_table[q_src_name] = t_recipe
+                            site_recipes[q_src_name] = t_recipe
+                            num_channels = int(t.shape[t_perm[1]]) if len(t_perm) > 1 else int(t.shape[axis])
+                        else:
+                            q_src_name = w_name
+                            num_channels = int(t.shape[axis])
                         w_q_name = f"__ponnx_w_{site_id}_c{cand_idx}_sqdq_q_{idx}"
                         w_scale_name = f"__ponnx_w_{site_id}_c{cand_idx}_sqdq_s_{idx}"
                         zp_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_zp"
                         dq_out_name = f"{site_id}_c{cand_idx}_w{idx}_sqdq_out"
-                        params = {"axis": axis, "qdq_safe": True}
-                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(w_name,), params=params)
-                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(w_name,), params=params)
+                        params = {"axis": q_axis, "qdq_safe": True}
+                        q_recipe = WeightRecipe(op="w_quant_int8", inputs=(q_src_name,), params=params)
+                        s_recipe = WeightRecipe(op="w_quant_int8_scale", inputs=(q_src_name,), params=params)
                         recipe_table[w_q_name] = q_recipe
                         site_recipes[w_q_name] = q_recipe
                         recipe_table[w_scale_name] = s_recipe
                         site_recipes[w_scale_name] = s_recipe
 
-                        num_channels = int(t.shape[axis])
                         dq_nodes.extend(
                             [
                                 helper.make_node(
@@ -3692,31 +3783,12 @@ def _build_whole_site_int8_static_qdq_candidate(
                                     inputs=[w_q_name, w_scale_name, zp_name],
                                     outputs=[dq_out_name],
                                     name=f"{site_id}_c{cand_idx}_w{idx}_sqdq_dq",
-                                    axis=axis,
+                                    axis=q_axis,
                                 ),
                             ]
                         )
                         dq_cache[key] = dq_out_name
-                    if trans_entry is not None:
-                        t_perm = tuple(trans_entry[1])
-                        t_key = (dq_out_name, t_perm)
-                        t_out_name = t_cache.get(t_key)
-                        if t_out_name is None:
-                            t_idx = len(t_cache)
-                            t_out_name = f"{site_id}_c{cand_idx}_w{t_idx}_sqdq_t"
-                            dq_nodes.append(
-                                helper.make_node(
-                                    "Transpose",
-                                    inputs=[dq_out_name],
-                                    outputs=[t_out_name],
-                                    name=f"{site_id}_c{cand_idx}_w{t_idx}_sqdq_transpose",
-                                    perm=trans_entry[1],
-                                )
-                            )
-                            t_cache[t_key] = t_out_name
-                        cloned.input[1] = t_out_name
-                    else:
-                        cloned.input[1] = dq_out_name
+                    cloned.input[1] = dq_out_name
         body_nodes.append(cloned)
 
     if not dq_nodes:
@@ -5350,7 +5422,7 @@ def export_ponnx(
         candidates_graphs: list[GraphProto]
         candidate_meta: list[dict[str, Any]]
         site_recipes: dict[str, WeightRecipe] = {}
-        struct_graphs: list[tuple[GraphProto, list[float], set[str]]] = []
+        struct_graphs: list[tuple[GraphProto, dict[str, Any], list[float], set[str]]] = []
         used_struct_template = False
 
         if use_calib_stats and cache_key in struct_template_cache:
@@ -5387,8 +5459,9 @@ def export_ponnx(
                     )
                     remapped_s_weights = {weight_remap.get(w, w) for w in s_tmpl_weights}
                     candidates_graphs.append(remapped_s_graph)
-                    candidate_meta.append(dict(s_tmpl_meta))
-                    struct_graphs.append((remapped_s_graph, list(s_tmpl_cv), remapped_s_weights))
+                    s_meta_copy = dict(s_tmpl_meta)
+                    candidate_meta.append(s_meta_copy)
+                    struct_graphs.append((remapped_s_graph, s_meta_copy, list(s_tmpl_cv), remapped_s_weights))
                 used_struct_template = True
 
         if not used_struct_template:
@@ -5436,23 +5509,47 @@ def export_ponnx(
                     if pareto:
                         candidate_meta[0]["cost_vec"] = [float(x) for x in pareto[0].cost_vec]
                     alt_candidates = list(pareto[1:])
-                    if use_surrogate and len(alt_candidates) > 1:
+                    trt_struct_insert_idx = 0
+                    if use_surrogate:
                         from markat.benchmark.profiler_attribution import CostVec as SurrogateCostVec
 
-                        alt_candidates = [
-                            cand
-                            for _, cand in sorted(
-                                enumerate(alt_candidates),
-                                key=lambda item: (
-                                    float(
-                                        cost_surrogate.predict_delta(
-                                            SurrogateCostVec(*item[1].cost_vec)
-                                        )
-                                    ),
-                                    item[0],
-                                ),
-                            )
-                        ]
+                    def _cand_trt_tags(c_obj: ParetoCandidate) -> tuple[str, ...]:
+                        tags: list[str] = []
+                        ops_used: set[str] = set()
+                        for n_i in c_obj.selection:
+                            if n_i is not None:
+                                ops_used.add(island.nodes[n_i].enode.op)
+                        if "w_dw_slice" in ops_used:
+                            tags.append("grouped_depthwise_split")
+                        if "w_conv_pad_sum" in ops_used or "w_conv_add_identity" in ops_used:
+                            tags.append("parallel_conv_reparam")
+                        if "gelu_tanh" in ops_used:
+                            tags.append("gelu_erf_to_tanh")
+                        return tuple(tags)
+
+                    # Prioritize Rust e-graph candidates that eliminate TRT kernel-launch /
+                    # reformat barriers (e.g. w_dw_slice, parallel conv reparam, gelu_tanh)
+                    # before struct_cap truncation so even max_k=6 keeps the combined winner.
+                    alt_candidates = [
+                        cand
+                        for _, cand in sorted(
+                            enumerate(alt_candidates),
+                            key=lambda item: (
+                                0 if _cand_trt_tags(item[1]) else 1,
+                                float(item[1].cost_vec[2]),  # op_launches
+                                float(item[1].cost_vec[3]),  # layout_copies
+                                -len(_cand_trt_tags(item[1])),
+                                float(
+                                    cost_surrogate.predict_delta(
+                                        SurrogateCostVec(*item[1].cost_vec)
+                                    )
+                                )
+                                if use_surrogate
+                                else 0.0,
+                                item[0],
+                            ),
+                        )
+                    ]
                     for c_idx, cand in enumerate(alt_candidates, start=1):
                         if len(struct_graphs) >= struct_cap:
                             break
@@ -5493,13 +5590,15 @@ def export_ponnx(
                             recipe_table.update(cand_recipes)
                             candidates_graphs.append(cand_graph)
                             cv_list = [float(x) for x in cand.cost_vec]
-                            struct_graphs.append((cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())))
+                            trt_tags = _cand_trt_tags(cand)
                             meta_entry: dict[str, Any] = {
                                 "is_baseline": False,
                                 "cost_vec": cv_list,
-                                "exact": bool(cand.exact),
+                                "exact": bool(cand.exact) and ("gelu_erf_to_tanh" not in trt_tags),
                                 "expansions": int(cand.expansions),
                             }
+                            if trt_tags:
+                                meta_entry["trt_structural"] = "+".join(trt_tags)
                             if portable:
                                 meta_entry["dialect"] = "fp32_struct"
                             if use_surrogate:
@@ -5509,6 +5608,16 @@ def export_ponnx(
                                     cost_surrogate.predict_delta(
                                         SurrogateCostVec(*cand.cost_vec)
                                     )
+                                )
+                            if trt_tags:
+                                struct_graphs.insert(
+                                    trt_struct_insert_idx,
+                                    (cand_graph, meta_entry, cv_list, set(base_w_names) | set(site_recipes.keys())),
+                                )
+                                trt_struct_insert_idx += 1
+                            else:
+                                struct_graphs.append(
+                                    (cand_graph, meta_entry, cv_list, set(base_w_names) | set(site_recipes.keys()))
                                 )
                             candidate_meta.append(meta_entry)
                         except (ValueError, RuntimeError):
@@ -5521,7 +5630,7 @@ def export_ponnx(
             if use_calib_stats and (not struct_graphs or base_w_names == lifted.weight_names):
                 tmpl_struct_list = [
                     (s_g, dict(s_m), list(s_cv), set(s_w))
-                    for (s_g, s_cv, s_w), s_m in zip(struct_graphs, candidate_meta[1:])
+                    for s_g, s_m, s_cv, s_w in struct_graphs
                 ]
                 struct_template_cache[cache_key] = (
                     base_graph,
@@ -5535,14 +5644,14 @@ def export_ponnx(
             # Always emit precision candidates on base_graph first so structural
             # alternatives can never starve FP16/BF16/INT8; if slots remain and
             # a structural candidate exists, also emit precision on that variant.
-            prec_sources: list[tuple[str, GraphProto, list[float], set[str]]] = [
-                ("baseline", base_graph, list(candidate_meta[0]["cost_vec"]), set(base_w_names)),
+            prec_sources: list[tuple[str, GraphProto, dict[str, Any], list[float], set[str]]] = [
+                ("baseline", base_graph, candidate_meta[0], list(candidate_meta[0]["cost_vec"]), set(base_w_names)),
             ]
             if struct_graphs:
-                s_graph, s_cv, s_weights = struct_graphs[0]
-                prec_sources.append(("structural", s_graph, list(s_cv), s_weights))
+                s_graph, s_meta, s_cv, s_weights = struct_graphs[0]
+                prec_sources.append(("structural", s_graph, s_meta, list(s_cv), s_weights))
 
-            for src_label, src_graph, src_cv, src_weights in prec_sources:
+            for src_label, src_graph, src_meta, src_cv, src_weights in prec_sources:
                 if len(candidates_graphs) >= effective_max_k:
                     break
                 site_act_ranges = act_ranges
@@ -5557,7 +5666,7 @@ def export_ponnx(
                         src_graph,
                         act_input_names,
                         captured_site_inputs,
-                        base_weights,
+                        {**base_weights, **extra_outer_weights},
                         profile.opset_version,
                         recipe_table=recipe_table,
                         capture_internal_samples=internal_samples,
@@ -5573,7 +5682,7 @@ def export_ponnx(
                     prec_graph = _build_whole_site_precision_candidate(
                         src_graph,
                         precision=prec,
-                        base_weights=base_weights,
+                        base_weights={**base_weights, **extra_outer_weights} if src_label == "structural" else base_weights,
                         recipe_table=recipe_table,
                         site_recipes=site_recipes,
                         site_id=site.site_id,
@@ -5581,7 +5690,7 @@ def export_ponnx(
                         act_input_names=act_input_names,
                         weight_names_set=src_weights,
                         act_ranges=site_act_ranges,
-                        qdq_symmetry=profile.qdq_symmetry,
+                        qdq_symmetry="symmetric_per_channel" if portable else profile.qdq_symmetry,
                         act_samples=site_act_samples if prec in ("int8_dynamic", "int8_static_qdq") else None,
                         extra_outer_weights=extra_outer_weights,
                     )
@@ -5598,9 +5707,11 @@ def export_ponnx(
                             "precision": prec,
                             "precision_source": src_label,
                             "cost_vec": prec_cv,
-                            "exact": True,
+                            "exact": bool(src_meta.get("exact", True)),
                             "expansions": 0,
                         }
+                        if src_label == "structural" and src_meta.get("trt_structural"):
+                            prec_meta["trt_structural"] = src_meta["trt_structural"]
                         if portable:
                             prec_meta["dialect"] = (
                                 _struct_precision_dialects.get(prec, f"{prec}_struct")

@@ -59,8 +59,10 @@ from markat.resolve.screener import (
 from markat.resolve.stage2 import Stage2ResolutionResult, resolve_whole_graph
 from markat.resolve.trt import (
     DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
+    build_analytical_trt_stage1,
     extract_trt_boundary_seeds,
     is_trt_backend,
+    ponnx_has_int8_qdq_candidates,
     prune_trt_candidates,
     resolve_trt_cache_dir,
 )
@@ -263,7 +265,7 @@ def _apply_legality_and_trt_filters(
     trt_prune_candidates: bool,
     trt_max_candidates_per_group: int | None,
     priors: WarmStartPriors,
-) -> tuple[dict[str, list[int]] | None, list[dict[str, int]], int, int, int, int]:
+) -> tuple[dict[str, list[int]] | None, list[dict[str, int]], int, int, int, int, dict[str, dict[int, float]] | None]:
     """Filter candidates against target YAML legality FIRST, then prune legal candidates for TRT."""
     allowed_candidates_by_group: dict[str, list[int]] | None = None
     legality_filtered = 0
@@ -372,7 +374,8 @@ def _apply_legality_and_trt_filters(
     extra_seeds: list[dict[str, int]] = []
     seen_seeds: set[tuple[tuple[str, int], ...]] = set()
     ordered_groups = list(candidates_by_group.keys())
-    for seed_dict in (*backend_seeds, *trt_seeds):
+    seed_order = (*trt_seeds, *backend_seeds) if use_trt else (*backend_seeds, *trt_seeds)
+    for seed_dict in seed_order:
         key = tuple((gid, seed_dict.get(gid, 0)) for gid in ordered_groups)
         if key not in seen_seeds:
             seen_seeds.add(key)
@@ -385,6 +388,7 @@ def _apply_legality_and_trt_filters(
         len(backend_seeds),
         pruned_count,
         len(trt_seeds),
+        trt_scores,
     )
 
 
@@ -416,8 +420,10 @@ def resolve_ponnx(
     min_cosine: float | None = None,
     trt_cache_dir: Path | str | None = None,
     trt_fp16_enable: bool = True,
+    trt_int8_enable: bool | None = None,
     trt_max_candidates_per_group: int | None = DEFAULT_TRT_MAX_CANDIDATES_PER_GROUP,
     trt_prune_candidates: bool = True,
+    trt_screen_stage1: bool = False,
     fallback_to_cpu: bool = False,
     disk_backed_threshold_bytes: int = DISK_BACKED_WEIGHT_THRESHOLD_BYTES,
     target_profile: TargetBackendProfile | None = None,
@@ -502,6 +508,11 @@ def resolve_ponnx(
             _validate_caller_oracle_ep(oracle, canonical_ep)
             raw_oracle: RuntimeOracle = oracle
         elif use_trt:
+            resolved_trt_int8 = (
+                ponnx_has_int8_qdq_candidates(model)
+                if trt_int8_enable is None
+                else bool(trt_int8_enable)
+            )
             raw_oracle = create_oracle(
                 backend,
                 fallback_to_cpu=fallback_to_cpu,
@@ -509,6 +520,7 @@ def resolve_ponnx(
                 alpha=alpha,
                 trt_cache_dir=resolved_trt_dir,
                 trt_fp16_enable=trt_fp16_enable,
+                trt_int8_enable=resolved_trt_int8,
             )
         else:
             raw_oracle = create_oracle(backend, warmup_cv_threshold=0.1, alpha=alpha)
@@ -558,6 +570,7 @@ def resolve_ponnx(
                     backend_seed_count,
                     pruned_count,
                     trt_seed_count,
+                    trt_scores,
                 ) = _apply_legality_and_trt_filters(
                     working_model,
                     candidates_by_group,
@@ -570,6 +583,7 @@ def resolve_ponnx(
                     trt_max_candidates_per_group=trt_max_candidates_per_group,
                     priors=priors,
                 )
+                trt_group_ids = list(candidates_by_group.keys())
                 # Drop extracted candidate graphs once filtering/priors finish so
                 # Stage-1 streams one group at a time in low-RAM disk-backed mode.
                 del candidates_by_group
@@ -578,6 +592,12 @@ def resolve_ponnx(
                 )
                 if skip_stage1_with_priors and all_groups_matched:
                     stage1_result = allowed_priors.to_stage1_result()
+                elif use_trt and not trt_screen_stage1:
+                    stage1_result = build_analytical_trt_stage1(
+                        trt_group_ids,
+                        allowed_candidates_by_group,
+                        trt_scores,
+                    )
                 else:
                     outer_input_names = {vi.name for vi in working_model.graph.input}
                     stage1_feed = (
@@ -654,6 +674,7 @@ def resolve_ponnx(
                 backend_seed_count,
                 pruned_count,
                 trt_seed_count,
+                trt_scores,
             ) = _apply_legality_and_trt_filters(
                 model,
                 candidates_by_group,
@@ -672,6 +693,13 @@ def resolve_ponnx(
             )
             if skip_stage1_with_priors and all_groups_matched:
                 stage1_result = allowed_priors.to_stage1_result()
+            elif use_trt and not trt_screen_stage1:
+                stage1_result = build_analytical_trt_stage1(
+                    list(candidates_by_group.keys()),
+                    allowed_candidates_by_group,
+                    trt_scores,
+                    candidates_by_group=candidates_by_group,
+                )
             else:
                 outer_input_names = {vi.name for vi in model.graph.input}
                 stage1_feed = (

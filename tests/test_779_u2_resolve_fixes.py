@@ -888,7 +888,7 @@ def test_u2r2_trt_prior_remap_and_skip_stage1_filter(tmp_path: Path) -> None:
         total_matched=4,
     )
     trt_profile = TargetBackendProfile.for_backend("TensorrtExecutionProvider")
-    allowed, _seeds, leg_filt, _bseed, pruned, _tseed = _apply_legality_and_trt_filters(
+    allowed, _seeds, leg_filt, _bseed, pruned, _tseed, _tscores = _apply_legality_and_trt_filters(
         ponnx,
         cands_by_grp,
         canonical_ep="TensorrtExecutionProvider",

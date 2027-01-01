@@ -356,21 +356,37 @@ def _group_conv_norm_act(
     unclaimed_set: set[fx.Node],
     op_map: Mapping[fx.Node, str | None],
 ) -> None:
-    """Union Conv -> Norm -> Act chains into single coarse sites."""
+    """Union Conv -> Norm -> Act and parallel-branch Conv+Conv/Conv+skip Add chains."""
     for node in unclaimed_set:
-        if op_map.get(node) not in _CONV_OPS:
-            continue
-        for user in node.users:
-            if user not in unclaimed_set:
-                continue
-            user_op = op_map.get(user)
-            if user_op in _NORM_OPS:
-                uf.union(node, user)
-                for act_user in user.users:
-                    if act_user in unclaimed_set and op_map.get(act_user) in _ACT_OPS:
-                        uf.union(user, act_user)
-            elif user_op in _ACT_OPS:
-                uf.union(node, user)
+        op = op_map.get(node)
+        if op in _CONV_OPS:
+            for user in node.users:
+                if user not in unclaimed_set:
+                    continue
+                user_op = op_map.get(user)
+                if user_op in _NORM_OPS:
+                    uf.union(node, user)
+                    for act_user in user.users:
+                        if act_user in unclaimed_set and op_map.get(act_user) in _ACT_OPS:
+                            uf.union(user, act_user)
+                elif user_op in _ACT_OPS:
+                    uf.union(node, user)
+        elif op == "add":
+            # Keep parallel-branch Conv/BN reparameterization adds in one ChoiceSite.
+            args = [a for a in node.args[:2] if isinstance(a, fx.Node)]
+            if len(args) == 2:
+                conv_producers = [
+                    a
+                    for a in args
+                    if a in unclaimed_set and op_map.get(a) in (_CONV_OPS | _NORM_OPS)
+                ]
+                if len(conv_producers) == 2:
+                    uf.union(conv_producers[0], node)
+                    uf.union(conv_producers[1], node)
+                elif len(conv_producers) == 1:
+                    other = args[0] if args[1] is conv_producers[0] else args[1]
+                    if other in conv_producers[0].all_input_nodes:
+                        uf.union(conv_producers[0], node)
 
 
 def _group_attention(
