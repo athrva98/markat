@@ -957,6 +957,205 @@ def test_profiler_int8_auto_detect_and_gelu_fp32_conv_classifiers(tmp_path: Path
     assert "ort note" in qdq_rep.notes
 
 
+def test_profile_onnx_trt_auto_detects_qdq_when_int8_enable_none(tmp_path: Path) -> None:
+    """Calling profile_onnx_trt with int8_enable=None auto-enables INT8 for QDQ models."""
+    import contextlib
+    from onnx import TensorProto, helper, numpy_helper
+    from markat.benchmark.trt_profiler import profile_onnx_trt
+
+    qdq_path = tmp_path / "auto_qdq.onnx"
+    qdq_path.write_bytes(
+        helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("QuantizeLinear", ["x", "s", "z"], ["q"]),
+                    helper.make_node("DequantizeLinear", ["q", "s", "z"], ["y"]),
+                ],
+                "auto_qdq",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+                initializer=[
+                    numpy_helper.from_array(np.array(0.1, dtype=np.float32), name="s"),
+                    numpy_helper.from_array(np.array(0, dtype=np.int8), name="z"),
+                ],
+            ),
+            ir_version=10,
+            opset_imports=[helper.make_opsetid("", 18)],
+        ).SerializeToString()
+    )
+    captured_flags: list[int] = []
+
+    class _MockBuilderFlag:
+        FP16 = 0
+        INT8 = 2
+
+    class _MockConfig:
+        def __init__(self) -> None:
+            self.profiling_verbosity = None
+
+        def set_flag(self, flag: int) -> None:
+            captured_flags.append(flag)
+
+        def add_optimization_profile(self, _prof: Any) -> None:
+            pass
+
+    class _MockNetwork:
+        num_inputs = 1
+
+        def get_input(self, _idx: int) -> Any:
+            return types.SimpleNamespace(name="x")
+
+    class _MockParser:
+        num_errors = 0
+
+        def __init__(self, _net: Any, _log: Any) -> None:
+            pass
+
+        def parse_from_file(self, _path: str) -> bool:
+            return True
+
+        def get_error(self, _i: int) -> str:
+            return ""
+
+    class _MockBuilder:
+        platform_has_fast_fp16 = True
+        platform_has_fast_int8 = True
+
+        def __init__(self, _log: Any) -> None:
+            pass
+
+        def create_network(self, _flags: int) -> _MockNetwork:
+            return _MockNetwork()
+
+        def create_builder_config(self) -> _MockConfig:
+            return _MockConfig()
+
+        def create_optimization_profile(self) -> Any:
+            return types.SimpleNamespace(set_shape=lambda *_a: None)
+
+        def build_serialized_network(self, _net: Any, _cfg: Any) -> bytes:
+            return b"eng"
+
+    class _MockEngine:
+        num_io_tensors = 2
+
+        def get_tensor_name(self, idx: int) -> str:
+            return "x" if idx == 0 else "y"
+
+        def get_tensor_mode(self, name: str) -> int:
+            return 0 if name == "x" else 1
+
+        def get_tensor_shape(self, _name: str) -> tuple[int, ...]:
+            return (1, 4)
+
+        def get_tensor_dtype(self, _name: str) -> Any:
+            return np.float32
+
+        def create_execution_context(self) -> Any:
+            return types.SimpleNamespace(
+                profiler=None,
+                set_input_shape=lambda *_a: None,
+                get_tensor_shape=lambda _n: (1, 4),
+                set_tensor_address=lambda *_a: None,
+                execute_async_v3=lambda *_a, **_kw: True,
+            )
+
+        def create_engine_inspector(self) -> Any:
+            return types.SimpleNamespace(
+                get_engine_information=lambda _fmt: json.dumps({"Layers": []})
+            )
+
+    class _MockRuntime:
+        def __init__(self, _log: Any) -> None:
+            pass
+
+        def deserialize_cuda_engine(self, _blob: bytes) -> _MockEngine:
+            return _MockEngine()
+
+    class _MockLogger:
+        WARNING = 2
+
+        def __init__(self, _lvl: int) -> None:
+            pass
+
+    fake_trt = types.SimpleNamespace(
+        __version__="10.16.0",
+        Logger=_MockLogger,
+        NetworkDefinitionCreationFlag=types.SimpleNamespace(EXPLICIT_BATCH=0),
+        BuilderFlag=_MockBuilderFlag,
+        ProfilingVerbosity=types.SimpleNamespace(DETAILED=2),
+        LayerInformationFormat=types.SimpleNamespace(JSON=1),
+        TensorIOMode=types.SimpleNamespace(INPUT=0, OUTPUT=1),
+        IProfiler=object,
+        Builder=_MockBuilder,
+        OnnxParser=_MockParser,
+        Runtime=_MockRuntime,
+        nptype=lambda dt: dt,
+    )
+    fake_stream = types.SimpleNamespace(cuda_stream=0, synchronize=lambda: None)
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: False,
+            Stream=lambda: fake_stream,
+            stream=lambda _s: contextlib.nullcontext(),
+            synchronize=lambda: None,
+        ),
+        from_numpy=lambda arr: types.SimpleNamespace(
+            shape=arr.shape,
+            dtype=arr.dtype,
+            to=lambda *_a, **_kw: types.SimpleNamespace(
+                shape=arr.shape,
+                dtype=arr.dtype,
+                data_ptr=lambda: 0,
+                contiguous=lambda: types.SimpleNamespace(shape=arr.shape, dtype=arr.dtype, data_ptr=lambda: 0),
+            ),
+        ),
+        empty=lambda shape, **_kw: types.SimpleNamespace(shape=tuple(shape), data_ptr=lambda: 0),
+        zeros=lambda shape, **_kw: types.SimpleNamespace(shape=tuple(shape), data_ptr=lambda: 0),
+        float32=np.float32,
+        float16=np.float16,
+        int32=np.int32,
+        int64=np.int64,
+        int8=np.int8,
+        uint8=np.uint8,
+        bool=np.bool_,
+        from_dtype=lambda dt: dt,
+        device=lambda d: d,
+        tensor=lambda arr, **_kw: types.SimpleNamespace(
+            contiguous=lambda: types.SimpleNamespace(data_ptr=lambda: 0)
+        ),
+        as_tensor=lambda arr, **_kw: types.SimpleNamespace(
+            contiguous=lambda: types.SimpleNamespace(data_ptr=lambda: 0)
+        ),
+    )
+    fake_torch.Tensor = object
+    fake_torch.dtype = object
+    fake_torch.float64 = np.float64
+
+    with patch.dict(sys.modules, {"tensorrt": fake_trt, "torch": fake_torch}):
+        rep = profile_onnx_trt(
+            qdq_path,
+            {"x": np.zeros((1, 4), dtype=np.float32)},
+            int8_enable=None,
+            warmup_iters=1,
+            profile_iters=1,
+        )
+    assert rep.int8_enabled is True
+    assert _MockBuilderFlag.INT8 in captured_flags
+
+    captured_flags.clear()
+    with patch.dict(sys.modules, {"tensorrt": fake_trt, "torch": fake_torch}):
+        rep_off = profile_onnx_trt(
+            qdq_path,
+            {"x": np.zeros((1, 4), dtype=np.float32)},
+            int8_enable=False,
+            warmup_iters=1,
+            profile_iters=1,
+        )
+    assert rep_off.int8_enabled is False
+    assert _MockBuilderFlag.INT8 not in captured_flags
+
+
 def test_load_nsys_strings_without_string_ids_table() -> None:
     import sqlite3
     from markat.benchmark.trt_profiler import _load_nsys_strings

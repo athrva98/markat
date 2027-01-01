@@ -666,3 +666,61 @@ def test_screener_helper_edge_branches() -> None:
     assert "w_shared" in init_names
     assert "w_scaled_last" in init_names
     assert "ext_ignored" not in init_names
+
+
+def test_screener_feed_synthesis_and_materialization_dtypes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover bfloat16/bool/int64 synthesis, spec materialization, and feed dispatch."""
+    import sys
+    from markat.resolve.screener import (
+        _materialize_spec_or_array,
+        _resolve_candidate_feed,
+        _synthesize_from_value_info,
+    )
+
+    rng = np.random.default_rng(0)
+    vi_bf16 = helper.make_tensor_value_info("bf", TensorProto.BFLOAT16, [1, 4])
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    with pytest.raises(ValueError, match="ml_dtypes is required"):
+        _synthesize_from_value_info(vi_bf16, rng)
+
+    vi_bool = helper.make_tensor_value_info("fl", TensorProto.BOOL, [1, 4])
+    out_bool = _synthesize_from_value_info(vi_bool, rng)
+    assert out_bool.dtype == np.bool_ and out_bool.shape == (1, 4)
+
+    vi_i64 = helper.make_tensor_value_info("ix", TensorProto.INT64, [1, 4])
+    out_i64 = _synthesize_from_value_info(vi_i64, rng)
+    assert out_i64.dtype == np.int64 and out_i64.shape == (1, 4)
+
+    # _materialize_spec_or_array
+    mf = _materialize_spec_or_array(((1, 4), np.float32), rng)
+    assert mf.dtype == np.float32 and mf.shape == (1, 4)
+    mb = _materialize_spec_or_array(((1, 4), np.bool_), rng)
+    assert mb.dtype == np.bool_ and mb.shape == (1, 4)
+    mi = _materialize_spec_or_array(((1, 4), np.int64), rng)
+    assert mi.dtype == np.int64 and mi.shape == (1, 4)
+    raw = np.ones((2,), dtype=np.float32)
+    assert _materialize_spec_or_array(raw, rng) is raw
+
+    # _resolve_candidate_feed
+    cand_m = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Relu", ["x"], ["y"])],
+            "c",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    assert _resolve_candidate_feed("g", cand_m, lambda _m: {"x": raw}, 0) == {"x": raw}
+    arr_feed = _resolve_candidate_feed("g", cand_m, raw, 0)
+    assert isinstance(arr_feed, tuple) and arr_feed[0] is raw
+    t_raw = torch.ones(4)
+    t_feed = _resolve_candidate_feed("g", cand_m, t_raw, 0)
+    assert isinstance(t_feed, tuple) and t_feed[0] is t_raw
+    seq_feed = _resolve_candidate_feed("g", cand_m, [((1, 4), np.float32)], 0)
+    assert isinstance(seq_feed, tuple) and seq_feed[0].shape == (1, 4)
+    sentinel = object()
+    assert _resolve_candidate_feed("g", cand_m, sentinel, 0) is sentinel

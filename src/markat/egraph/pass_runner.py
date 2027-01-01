@@ -4170,14 +4170,22 @@ def _silu_recombination_operand(
 def emit_gelu_tanh_fx(fx_graph: fx.Graph, x_val: Any) -> Any:
     """Emit pure FP16-safe tanh-GELU without ``Pow`` (avoids TRT 10 PWN failures)."""
     x2 = fx_graph.call_function(operator.mul, (x_val, x_val))
-    x3 = fx_graph.call_function(operator.mul, (x2, x_val))
-    cx3 = fx_graph.call_function(operator.mul, (x3, 0.044715))
-    inner = fx_graph.call_function(operator.add, (x_val, cx3))
-    scaled = fx_graph.call_function(operator.mul, (inner, 0.7978845608028654))
-    th = fx_graph.call_function(torch.tanh, (scaled,))
-    one_p = fx_graph.call_function(operator.add, (th, 1.0))
-    half_x = fx_graph.call_function(operator.mul, (x_val, 0.5))
-    return fx_graph.call_function(operator.mul, (half_x, one_p))
+    with fx_graph.inserting_after(x2):
+        x3 = fx_graph.call_function(operator.mul, (x2, x_val))
+    with fx_graph.inserting_after(x3):
+        cx3 = fx_graph.call_function(operator.mul, (x3, 0.044715))
+    with fx_graph.inserting_after(cx3):
+        inner = fx_graph.call_function(operator.add, (x_val, cx3))
+    with fx_graph.inserting_after(inner):
+        scaled = fx_graph.call_function(operator.mul, (inner, 0.7978845608028654))
+    with fx_graph.inserting_after(scaled):
+        th = fx_graph.call_function(torch.tanh, (scaled,))
+    with fx_graph.inserting_after(th):
+        one_p = fx_graph.call_function(operator.add, (th, 1.0))
+    with fx_graph.inserting_after(one_p):
+        half_x = fx_graph.call_function(operator.mul, (x_val, 0.5))
+    with fx_graph.inserting_after(half_x):
+        return fx_graph.call_function(operator.mul, (half_x, one_p))
 
 
 def _saturate_egraph_island(eg_obj: Any, rules: list[Any], config: AlgebraicConfig) -> list[str]:

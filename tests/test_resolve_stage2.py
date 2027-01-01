@@ -965,3 +965,121 @@ def test_stage2_disk_backed_extra_seed_failure_and_cached_fp16_bisect(tmp_path: 
     assert res.dropped_trials >= 1
     assert any("simulated TRT build failure" in r for r in res.dropped_trial_reasons)
 
+
+def test_stage2_cached_fp16_bisect_and_disk_profiling(tmp_path: Path) -> None:
+    """Hit cached fp16_fb bisection in disk-backed & in-memory modes, plus disk-backed profiling."""
+    from pathlib import Path
+    from markat.ponnx.external_data import DiskBackedWorkspace
+
+    g_relu = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        "r",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    g_sig = helper.make_graph(
+        [helper.make_node("Sigmoid", ["x"], ["y"])],
+        "s",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    g_tanh = helper.make_graph(
+        [helper.make_node("Tanh", ["x"], ["y"])],
+        "t",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    meta = [
+        {"is_baseline": True},
+        {"precision": "fp16", "precision_source": "baseline"},
+        {"precision": "int8_static_qdq", "precision_source": "baseline"},
+    ]
+    n_a = make_choice_site_node("sa", "ga", [g_relu, g_sig, g_tanh], meta, ["in0"], ["h0"])
+    n_b = make_choice_site_node("sb", "gb", [g_relu, g_sig, g_tanh], meta, ["h0"], ["out0"])
+    pm = helper.make_model(
+        helper.make_graph(
+            [n_a, n_b],
+            "pm_cached_fb",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"ga": 2, "gb": 2},
+        rankings={"ga": [2, 1, 0], "gb": [2, 1, 0]},
+        relative_latency_shares={"ga": 0.5, "gb": 0.5},
+    )
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+
+    class _CachedFbOracle:
+        providers = ["CPUExecutionProvider"]
+        supports_profiling = True
+
+        def __init__(self) -> None:
+            self.profile_calls = 0
+
+        def _ops(self, m_or_p: Any) -> tuple[str, str]:
+            m = onnx.load(str(m_or_p), load_external_data=False) if isinstance(m_or_p, (str, Path)) else m_or_p
+            return tuple(n.op_type for n in m.graph.node)  # type: ignore[return-value]
+
+        def benchmark(self, m_or_p: Any, *_a: Any, enable_profiling: bool = False, **_kw: Any) -> LatencyStats:
+            ops = self._ops(m_or_p)
+            if "Tanh" in ops:
+                lat = 2.0
+            elif ops == ("Sigmoid", "Sigmoid"):
+                lat = 5.0
+            elif ops == ("Relu", "Relu"):
+                lat = 10.0
+            else:
+                lat = 6.0
+            trace = None
+            if enable_profiling:
+                self.profile_calls += 1
+                trace = [{"name": "sa_r", "dur": 100}]
+            return LatencyStats(
+                p50_ms=lat, p95_ms=lat, p99_ms=lat, mean_ms=lat, std_ms=0.0,
+                ci_low_ms=lat, ci_high_ms=lat, num_samples=1, samples_ms=(lat,),
+                profile_trace_opt=trace,
+            )
+
+        def run_outputs(self, m_or_p: Any, _feed: Any) -> list[np.ndarray]:
+            ops = self._ops(m_or_p)
+            if ops in (("Relu", "Relu"), ("Sigmoid", "Sigmoid")):
+                return [np.ones((1, 4), dtype=np.float32)]
+            return [np.zeros((1, 4), dtype=np.float32)]
+
+    # Disk-backed mode hits stage2.py:1524-1525 and stage2.py:1700-1708.
+    db_oracle = _CachedFbOracle()
+    with DiskBackedWorkspace(tmp_path / "ws_cached_fb") as ws:
+        res_db = resolve_whole_graph(
+            pm,
+            stage1,
+            db_oracle,
+            feed,
+            max_evaluations=12,
+            min_sqnr_db=35.0,
+            min_cosine=0.999,
+            extra_seeds=[{"ga": 2, "gb": 1}],
+            disk_workspace=ws,
+        )
+    assert res_db.winning_choices == {"ga": 1, "gb": 1}
+    assert res_db.rejected_for_parity >= 2
+    assert db_oracle.profile_calls >= 1
+
+    # In-memory mode hits stage2.py:2232-2233.
+    mem_oracle = _CachedFbOracle()
+    res_mem = resolve_whole_graph(
+        pm,
+        stage1,
+        mem_oracle,
+        feed,
+        max_evaluations=12,
+        min_sqnr_db=35.0,
+        min_cosine=0.999,
+        extra_seeds=[{"ga": 2, "gb": 1}],
+    )
+    assert res_mem.winning_choices == {"ga": 1, "gb": 1}
+    assert res_mem.rejected_for_parity >= 2
+

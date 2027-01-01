@@ -539,12 +539,36 @@ def test_pass_runner_gelu_tanh_lowering_and_template_cache_meta_alignment() -> N
         eg_obj.saturate(["gelu_exact_to_gelu_tanh"], 2, 100)  # type: ignore[attr-defined]
         return ["gelu_exact_to_gelu_tanh"]
 
-    with patch("markat.egraph.pass_runner._saturate_egraph_island", side_effect=_sat_with_gelu_tanh):
-        run_egraph_simplification(gm_g, cfg, HardwareProfile(), example_inputs=(tx,))
-    with torch.no_grad():
-        torch.testing.assert_close(gm_g(tx), nn.functional.gelu(tx), rtol=1e-5, atol=1e-5)
+    from markat.egraph import pass_runner as _pr
 
-    # 2. F-001 & F-002: repeated calibrated site preserves candidate-to-meta alignment and
+    _orig_cost_fn_factory = _pr._make_enode_cost_fn
+
+    def _trt_preferring_cost_fn(*args: object, **kwargs: object) -> object:
+        base_fn = _orig_cost_fn_factory(*args, **kwargs)  # type: ignore[arg-type]
+
+        def _cost(enode: object, eg: object) -> float:
+            val = float(base_fn(enode, eg))
+            if getattr(enode, "op", None) == "gelu_tanh":
+                return max(0.0, val - 1.0)
+            return val
+
+        return _cost
+
+    with (
+        patch("markat.egraph.pass_runner._saturate_egraph_island", side_effect=_sat_with_gelu_tanh),
+        patch("markat.egraph.pass_runner._make_enode_cost_fn", side_effect=_trt_preferring_cost_fn),
+    ):
+        run_egraph_simplification(gm_g, cfg, HardwareProfile(), example_inputs=(tx,))
+    assert any(
+        n.op == "call_function" and n.target is torch.tanh for n in gm_g.graph.nodes
+    ), f"Expected tanh lowering in {list(gm_g.graph.nodes)}"
+    with torch.no_grad():
+        torch.testing.assert_close(
+            gm_g(tx), nn.functional.gelu(tx, approximate="tanh"), rtol=1e-5, atol=1e-5
+        )
+
+    # 2. F-001 & F-002: repeated calibrated site hits struct_template_cache with non-empty
+    #    tmpl_recipes + tmpl_struct_entries, preserves candidate-to-meta alignment, and
     #    propagates exact=False + trt_structural to derived fp16_struct / int8_static_qdq_struct.
     class _RepeatedGeluBlocks(nn.Module):
         def __init__(self) -> None:
@@ -556,20 +580,20 @@ def test_pass_runner_gelu_tanh_lowering_and_template_cache_meta_alignment() -> N
             return nn.functional.gelu(self.lin2(nn.functional.gelu(self.lin1(x))))
 
     torch.manual_seed(21)
-    rep_m = _RepeatedGeluBlocks().eval()
-    rx = torch.randn(2, 8, dtype=torch.float32)
-    pm, _ = export_ponnx(
-        rep_m,
-        (rx,),
+    rep_g = _RepeatedGeluBlocks().eval()
+    gx = torch.randn(2, 8, dtype=torch.float32)
+    pm_g, _ = export_ponnx(
+        rep_g,
+        (gx,),
         portable=True,
         max_k=8,
         num_workers=1,
-        calibration_data=[rx, torch.randn(2, 8, dtype=torch.float32)],
+        calibration_data=[gx, torch.randn(2, 8, dtype=torch.float32)],
     )
-    val = validate_ponnx(pm)
-    assert val.valid, val.issues
+    val_g = validate_ponnx(pm_g)
+    assert val_g.valid, val_g.issues
     saw_struct_prec_non_exact = False
-    for node in pm.graph.node:
+    for node in pm_g.graph.node:
         if node.op_type == "ChoiceSite":
             ca = next(a for a in node.attribute if a.name == "candidates")
             ma = next(a for a in node.attribute if a.name == "candidate_meta_json")
@@ -584,3 +608,51 @@ def test_pass_runner_gelu_tanh_lowering_and_template_cache_meta_alignment() -> N
                     if mt.get("precision_source") == "structural":
                         saw_struct_prec_non_exact = True
     assert saw_struct_prec_non_exact
+
+    # 3. Repeated calibrated parallel-conv block hits struct_template_cache WITH recipes + structural entries.
+    class _RepeatedParallelConvGelu(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.b1_c3 = nn.Conv2d(4, 4, 3, padding=1)
+            self.b1_c1 = nn.Conv2d(4, 4, 1)
+            self.b2_c3 = nn.Conv2d(4, 4, 3, padding=1)
+            self.b2_c1 = nn.Conv2d(4, 4, 1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            y1 = nn.functional.gelu(self.b1_c3(x) + self.b1_c1(x))
+            h = torch.sin(y1)
+            return nn.functional.gelu(self.b2_c3(h) + self.b2_c1(h))
+
+    torch.manual_seed(21)
+    rep_m = _RepeatedParallelConvGelu().eval()
+    rx = torch.randn(1, 4, 6, 6, dtype=torch.float32)
+    pm, rep_w = export_ponnx(
+        rep_m,
+        (rx,),
+        portable=True,
+        max_k=8,
+        num_workers=1,
+        calibration_data=[rx, torch.randn(1, 4, 6, 6, dtype=torch.float32)],
+    )
+    val = validate_ponnx(pm)
+    assert val.valid, val.issues
+    choice_sites = [n for n in pm.graph.node if n.op_type == "ChoiceSite"]
+    assert len(choice_sites) >= 2
+    for node in choice_sites:
+        ca = next(a for a in node.attribute if a.name == "candidates")
+        ma = next(a for a in node.attribute if a.name == "candidate_meta_json")
+        metas = [json.loads(s.decode()) for s in ma.strings]
+        assert len(ca.graphs) == len(metas)
+    recipes = read_weight_recipes(pm)
+    assert sum(1 for r in recipes.recipes.values() if r.op == "w_conv_pad_sum") >= 2
+    # Verify baseline materialization matches PyTorch reference output.
+    grp_choices = {
+        next(a.s.decode("utf-8") for a in n.attribute if a.name == "choice_group_id"): 0
+        for n in choice_sites
+    }
+    mat_base, _ = materialize_onnx(pm, grp_choices, base_weights=rep_w)
+    sess = ort.InferenceSession(mat_base.SerializeToString(), providers=["CPUExecutionProvider"])
+    got_np = sess.run(None, {sess.get_inputs()[0].name: rx.numpy()})[0]
+    with torch.no_grad():
+        ref_np = rep_m(rx).numpy()
+    np.testing.assert_allclose(got_np, ref_np, rtol=1e-5, atol=1e-5)

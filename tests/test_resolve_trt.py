@@ -1138,3 +1138,155 @@ def test_adjust_trt_providers_qdq_idempotent_and_strict_fp16_structural_pick(tmp
     assert ponnx_has_int8_qdq_candidates(pm_q_only) is False
 
 
+def test_trt_edge_guards_and_fallback_branches() -> None:
+    """Cover malformed JSON metadata, functions unsupported ops, pruning bounds/Pass 2, and empty seeds."""
+    from markat.resolve.trt import (
+        _extract_structural_precision_indices,
+        _has_trt_unsupported_op,
+        ponnx_has_int8_qdq_candidates,
+    )
+
+    dummy = _make_model([helper.make_node("Relu", ["x"], ["y"])])
+
+    # 1. Invalid JSON metadata in ponnx_has_int8_qdq_candidates -> False.
+    bad_meta_node = helper.make_node(
+        "ChoiceSite",
+        ["in0"],
+        ["out0"],
+        domain=PONNX_DOMAIN,
+        choice_group_id="g0",
+        candidates=[dummy.graph],
+        candidate_meta_json=[b"{bad"],
+    )
+    pm_bad = helper.make_model(
+        helper.make_graph(
+            [bad_meta_node],
+            "pm_bad_meta",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert ponnx_has_int8_qdq_candidates(pm_bad) is False
+
+    # 2. _has_trt_unsupported_op inside model.functions -> True.
+    fn_proto = helper.make_function(
+        domain="custom.fn",
+        fname="dyn_q",
+        inputs=["fx"],
+        outputs=["fy", "fs", "fz"],
+        nodes=[helper.make_node("DynamicQuantizeLinear", ["fx"], ["fy", "fs", "fz"])],
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    m_with_fn = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Relu", ["x"], ["y"])],
+            "fn_host",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("custom.fn", 1)],
+        functions=[fn_proto],
+    )
+    assert _has_trt_unsupported_op(m_with_fn) is True
+
+    # 3. prune_trt_candidates rejects invalid max_candidates_per_group.
+    with pytest.raises(ValueError, match="max_candidates_per_group"):
+        prune_trt_candidates({"g0": [dummy]}, max_candidates_per_group=0)
+    with pytest.raises(ValueError, match="max_candidates_per_group"):
+        prune_trt_candidates({"g0": [dummy]}, max_candidates_per_group=True)  # type: ignore[arg-type]
+
+    # 4. Pass 2 fills remaining slots when candidates share the same diversity key.
+    same_key_meta = [{"precision": "fp32"} for _ in range(5)]
+    allowed, _ = prune_trt_candidates(
+        {"g0": [dummy] * 5},
+        max_candidates_per_group=3,
+        candidate_meta_by_group={"g0": same_key_meta},
+    )
+    assert len(allowed["g0"]) == 3
+    assert 0 in allowed["g0"]
+
+    # 5. _extract_structural_precision_indices skips malformed JSON and non-dict JSON.
+    mixed_meta_node = helper.make_node(
+        "ChoiceSite",
+        ["in0"],
+        ["out0"],
+        domain=PONNX_DOMAIN,
+        choice_group_id="g0",
+        candidates=[dummy.graph] * 3,
+        candidate_meta_json=[b"{bad", b"[]", b'{"precision": "fp16"}'],
+    )
+    pm_mixed = helper.make_model(
+        helper.make_graph(
+            [mixed_meta_node],
+            "pm_mixed_meta",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert _extract_structural_precision_indices(pm_mixed, "fp16") == {"g0": 2}
+
+    # 6. extract_trt_boundary_seeds returns [] for empty candidates_by_group.
+    assert extract_trt_boundary_seeds(pm_mixed, {}) == []
+
+    # 7. _has_trt_unsupported_op inside attr.graphs (If/Loop) -> True, non-ChoiceSite skipped, empty IO -> False.
+    from markat.resolve.trt import _is_pure_integer_shape_model
+
+    sub_bad = helper.make_graph(
+        [helper.make_node("DynamicQuantizeLinear", ["sx"], ["sy", "ss", "sz"])],
+        "sub_bad",
+        [],
+        [helper.make_tensor_value_info("sy", TensorProto.UINT8, [1, 4])],
+    )
+    n_sub = helper.make_node("CustomOp", ["x"], ["y"])
+    n_sub.attribute.append(helper.make_attribute("branches", [sub_bad]))
+    m_sub = _make_model([n_sub])
+    assert _has_trt_unsupported_op(m_sub) is True
+    assert ponnx_has_int8_qdq_candidates(m_sub) is False
+
+    empty_io_m = helper.make_model(
+        helper.make_graph([], "empty_io", [], []),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    assert _is_pure_integer_shape_model(empty_io_m) is False
+
+    # 8. _extract_structural_precision_indices skips ChoiceSite with missing group_id.
+    no_gid_node = helper.make_node(
+        "ChoiceSite",
+        ["in0"],
+        ["out0"],
+        domain=PONNX_DOMAIN,
+        candidates=[dummy.graph],
+        candidate_meta_json=[b'{"precision": "fp16"}'],
+    )
+    pm_no_gid = helper.make_model(
+        helper.make_graph(
+            [no_gid_node],
+            "pm_no_gid",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert _extract_structural_precision_indices(pm_no_gid, "fp16") == {}
+
+    # 9. prune_trt_candidates stops Pass 0 cleanly when max_candidates_per_group == 2.
+    trt_meta = [
+        {"is_baseline": True},
+        {"trt_structural": "tag_a", "dialect": "fp32_struct"},
+        {"trt_structural": "tag_b", "dialect": "fp32_struct"},
+    ]
+    allowed_p0, _ = prune_trt_candidates(
+        {"g0": [dummy] * 3},
+        max_candidates_per_group=2,
+        candidate_meta_by_group={"g0": trt_meta},
+    )
+    assert len(allowed_p0["g0"]) == 2
+
+
