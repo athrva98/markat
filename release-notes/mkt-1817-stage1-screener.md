@@ -1,1 +1,0 @@
-- Added Stage-1 isolated choice-group subgraph extraction (`extract_choice_group_candidates`) and Successive Halving with CI-based early-stopping (`screen_choice_groups`) in `markat.resolve` (MKT-1817).

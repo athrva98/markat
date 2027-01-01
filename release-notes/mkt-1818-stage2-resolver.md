@@ -1,1 +1,0 @@
-- Added Stage-2 whole-graph boundary-aware coordinate descent, adjacent-site pair-swap search, and hard monotonicity floor (`resolve_whole_graph`, `Stage2ResolutionResult`) in `markat.resolve` (MKT-1818).

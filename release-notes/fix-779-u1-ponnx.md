@@ -1,1 +1,0 @@
-- Fix `.ponnx` export, materialization, external-data streaming, verification, ONNX import, corpus audit, schema validation, lazy weight evaluation, choice partitioning, and Rust e-graph bridge invariants (U1-F-001 through U1-F-021, Refs #779).

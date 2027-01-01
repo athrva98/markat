@@ -1,1 +1,0 @@
-- **Control-Flow Region Optimization (`MKT-1714`):** Added recursion depth guard (`max_depth`) to `transform_regions`, lifted constant seeding (`collect_lifted_region_constants`) into `fold_constants` inside unshared `cond`/`while_loop` subgraphs, and safe pruning of unused lifted operands (`prune_unused_region_operands`). (Fixes #550)

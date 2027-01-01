@@ -1,1 +1,0 @@
-- Add deterministic GIL-released parallel site search to `export_ponnx` (`num_workers`, `MARKAT_EGRAPH_THREADS`) and optional `num_threads` forwarding to `EGraphEngine` saturation and `extract_pareto_k`, keeping FX lifting and ONNX emission sequential for byte-identical `.ponnx` output.

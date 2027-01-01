@@ -1,5 +1,0 @@
-- Complete exact-EP zero-emulation re-benchmark sweep (all 5 native EPs, zero CPU fallback) and controlled `.yaml` target-profile ablations across all 6 EP/device configurations (`docs/model_registry.md` Section 9), plus Phase 2 RCA fixes (`#779`):
-  - Lower `HardSigmoid` and clamp `INT64_MAX` `Slice` bounds in `JaxXlaOracle` (`c197c40`), and default TPU FP32 `matmul_precision` to `"high"` (`f669a73`, proved live via `TPU_MATMUL_DIAG` raising `mobilenet_v2_1_0_224` `24.96 -> 70.04 dB` and `resnet_50` `25.72 -> 69.34 dB`).
-  - Lower `Mish` to `Mul(x, Tanh(Softplus(x)))` in `.ponnx` materializer for OpenVINO EP (`4d0ff15`), eliminating CPU fallback on `diffusion_pusht_unet@openvino` (`1.112x`, `49.01 dB`).
-  - Reuse structural ONNX subgraph templates under calibrated portable export (`824dc49`), unblocking `act_aloha_transfer_cube`, `act_aloha_insertion`, and `qwen2_5_0_5b_instruct`.
-  - Pass `output_path` for `>1.8 GiB` external-data models (`d55fbcd`) and release ORT sessions before `TemporaryDirectory` cleanup on Windows (`c7a3ec4`) in `scripts/release_registry_gate.py`.

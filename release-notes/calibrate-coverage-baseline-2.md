@@ -1,1 +1,0 @@
-- **Coverage baseline calibration:** Updated `coverage_baseline.json` `python_branch_coverage` to `97.94` matching the measured `develop_polymorphic_onnx` CI baseline after PR #621 (`MKT-1801`).

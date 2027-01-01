@@ -1,1 +1,0 @@
-- Unwrap `CachedRuntimeOracle.oracle` providers and fail closed on non-finite outputs in Stage-2 parity gating even when baseline reference outputs are unavailable; require proven low-precision inputs for exit-cast elision and enforce producer closure during Pass B cast push-through pruning to prevent mixed FP16/FP32 `MatMul` and residual `Add` mismatches.

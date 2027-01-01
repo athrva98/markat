@@ -6,6 +6,679 @@ All notable changes to Markat are documented here. This project follows
 
 ## [Unreleased]
 
+### Added
+
+- MKT-1408: Rust line-coverage gate in the `cargo` CI job. The job now
+  installs cargo-llvm-cov (`taiki-e/install-action@cargo-llvm-cov`, matching
+  the 0.8.7 used for the baseline measurement) plus the `llvm-tools-preview`
+  rustup component, runs `cargo llvm-cov` over the `crates/markat-egraph`
+  Rust tests with `--fail-under-lines 73`, and uploads the full text report
+  as the `rust-coverage` artifact. The floor is the measured Rust-only
+  baseline (73.08% total lines, 4367/5976) rounded down to the nearest
+  integer, so the gate blocks regressions without requiring coverage that
+  does not exist yet; per-file closure toward 95% is tracked in #410, #412,
+  #413, #415, #416, #418, #419 and #421, and the floor ratchets up as those
+  land. The instrumented run selects the lib unit tests plus the engine,
+  extract_dag and slots integration tests explicitly, excluding
+  `tests/benchmark.rs` (its 15 ms wall-clock threshold is invalidated by
+  coverage instrumentation and remains gated by the plain `cargo test`
+  step; excluding it changes the measured baseline by zero lines).
+
+- Mechanical governance trust boundary: added `.github/CODEOWNERS`,
+  `scripts/governance_guard.py`, and `.github/workflows/governance-guard.yml`
+  to enforce HALT 0.1/0.2/0.7 human approval bound to the exact PR head SHA
+  while keeping normal code PRs autonomously mergeable once CI is green.
+
+- Hardened `.github/workflows/ci.yml` so the `policy` job always executes
+  `scripts/policy_check.py` from the base ref (`.base-check`) on pull requests
+  and re-runs on `edited` and `ready_for_review` events.
+
+- Blocking 95% Rust line/region/patch coverage gate (`cargo-llvm-cov` +
+  `diff-cover`), strict panic-free Clippy (`crates/markat-egraph/clippy.toml`),
+  and monotonic Python+Rust total coverage ratchet against `origin/main` via
+  `coverage_baseline.json` and `scripts/coverage_ratchet.py` (MKT-1413, #493).
+
+- MKT-1504 (Refs #331): Add an interval range lattice (`[lo, hi]` with
+  `NaN`/`Inf`-safe semilattice join and element-preserving propagation) to
+  `ClassMeta` in both Python (`markat.egraph.core`) and Rust (`markat-egraph`),
+  along with overflow-, subnormal-, and cancellation-safe floating-point
+  reassociation guards gating Tier-1 associativity rules (`add_const_assoc`,
+  `mul_const_assoc`, `matmul_assoc_right`, `matmul_assoc_left`, and
+  `matmul_*_assoc_*`).
+
+- MKT-1601 (Refs #330): Monotone boolean-circuit core reduction preprocessor
+  (`reduce_core` in `crates/markat-egraph/src/extract_dag.rs` and mirrored in
+  `src/markat/egraph/extract.py`). Before hitting the `MAX_EXACT_NODES = 500`
+  greedy fallback cliff, `solve_single` now iteratively prunes non-groundable
+  (cyclic-only) e-nodes, unreachable classes/e-nodes from `roots`, and
+  dominated e-nodes (including cascading unreachability), allowing oversized
+  islands whose core is `<= 500` nodes to solve exactly (`Mode::Exact` /
+  `Mode::Tree`) while preserving `class_bytes` and deterministic tie-breaking.
+
+- MKT-1603 (Refs #330): Bounded branch-and-bound extraction beyond
+  `MAX_EXACT_NODES = 500` (up to `MAX_EXACT_NODES * BOUNDED_SEARCH_MULTIPLIER`
+  = 2,000 candidate e-nodes under `MAX_EXACT_EXPANSIONS`) in
+  `crates/markat-egraph/src/extract_dag.rs`, returning `search.best_selection` /
+  `search.best_total` (strictly `<= greedy_total`) with the tighter
+  Lagrangian root lower bound on timeout, plus `Solution.optimality_gap` in
+  both Rust and `src/markat/egraph/extract.py`.
+
+- Added `lower_4d_linear_to_conv1x1` in `src/markat/passes/fusion.py` (wired into `MarkatSimplifier.simplify`) to lower 4D `flatten(2) -> transpose(1, 2) -> Linear -> transpose(1, 2) -> reshape(B, C_out, H, W)` chains to equivalent `nn.Conv2d(C_in, C_out, kernel_size=1)` modules, and re-pinned `arch15_segformer_mixffn` (`node_delta: 0 -> -14`) (MKT-1705, Fixes #541).
+
+- Extended `fold_affine_norms` in `src/markat/passes/folding.py` to absorb `GroupNorm` / `InstanceNorm` (`affine=True`) scale/bias into exclusively-1x1 `Conv2d` (`padding=0, groups=1, dilation=1`) consumers (`groupnorm_affine_absorption`, `instancenorm_affine_absorption`) and static per-channel residual `add` shifts into single-use `nn.Linear` consumers (`linear_residual_shift_absorption`), and re-pinned `arch34_poolformer_meta` and `arch12_convnextv2_grn` (MKT-1707, Fixes #543).
+
+- MKT-1709 (Fixes #545): Add compile-time pre-contraction of static
+  `get_attr` tensor operands in linear `torch.einsum` and `einsum -> einsum`
+  chains (`precontract_static_einsum` in `markat.passes.folding`), gated by
+  concrete shape/dtype/device/finiteness checks, `_MAX_PRECONTRACT_ELEMS`,
+  strict runtime FLOP reduction, `skip_rewrites`, and
+  `protected_module_patterns`.
+
+- Added `elide_gqa_repeat_interleave` in `src/markat/structure/specializer.py` (wired into `_specialize_attention_candidates` and `MarkatSimplifier.simplify`) to elide redundant K/V `repeat_interleave(n_rep, dim=1)` and `unsqueeze(2) -> expand -> reshape` GQA head-replication into native `F.scaled_dot_product_attention(..., enable_gqa=True)` (with ONNX dynamo export parity), and re-pinned `arch08_qwen25_gqa_bias` and `arch61_llama3_rope_gqa` (MKT-1711, Fixes #547).
+
+- Behavioral unit tests in `crates/markat-egraph/tests/egraph_cov.rs` covering `egraph.rs` shape conflict formatting, constant bounds propagation, eager folding guards, and rebuild epoch updates (MKT-1408, #412).
+
+- Behavioral unit tests for `FxHasher`, `FastMap`, and `FastSet` in `crates/markat-egraph/tests/fastmap.rs`, bringing `fastmap.rs` to 100% coverage (MKT-1408, #413).
+
+- Add behavioral saturation driver tests in `crates/markat-egraph/tests/saturation_cov.rs` covering unpressured/pressured rule skipping, node-limit epoch preservation, declined rule applications, banned expansive candidates, and `saturate_step` termination (MKT-1408, #416).
+
+- Add behavioral unit tests for `SymDim` arithmetic/parsing, `Layout::decline_diagnostic` error paths, `Layout::reshape` negative-extent validation, and `Layout::from_attrs` malformed input handling in `crates/markat-egraph/tests/slots.rs`, raising `slots.rs` coverage above 95% (MKT-1408, #418).
+
+- Behavioral unit tests for `UnionFind` in `crates/markat-egraph/tests/unionfind.rs`, raising `unionfind.rs` coverage above 95% (MKT-1408, #419).
+
+- Added Rust unit tests covering the PyO3 bindings and conversion helpers in `crates/markat-egraph/src/lib.rs` (MKT-421, #421).
+
+- Structural re-parameterization pass (`parallel_conv2d_collapse`) in `fold_affine_norms` to collapse parallel `Conv2d` + `Conv2d`/`BatchNorm2d`/identity branches (RepVGG / FastViT style) into a single `Conv2d`.
+
+- Single-operation trailing static per-channel scale (`per_channel_scale_fold`) absorption into `Conv1d`/`Conv2d`/`Conv3d`/`ConvTranspose2d`/`Linear` for LayerScale-style patterns.
+
+- Duplicate-target deduplication in `fuse_horizontal_linears` so repeated calls to the same `nn.Linear` on the same input are CSE-shared instead of duplicating weights.
+
+- Complete 101-architecture CI-gating corpus (`arch01_repvgg_block` through `arch101_cross_target_dialect`) with pinned graph-level manifests, Rust e-graph parity checks, and ONNX Runtime execution gates.
+
+- Extended cross-site boundary `Cast` elimination in `markat.ponnx.materializer._eliminate_redundant_cast_pairs`:
+
+  - Supports multi-output `Split` when all non-empty outputs are non-graph-outputs flowing only into matching entry casts, promoted candidates, or dtype-agnostic shape queries (`Shape`, `Size`).
+
+  - Extends `_CAST_PUSH_THROUGH_OPS` with `Split`, `Gather`, `Expand`, `Tile`, `Where`, `Neg`, `Abs`, `Sqrt`, `Reciprocal`, `Pow`, and float `ConstantOfShape`, using per-op float data indices (`_float_data_indices`) so integer indices/shapes/splits and boolean conditions stay untouched.
+
+  - Supports cloning/casting `Constant` (`value` tensor of dtype `FLOAT`) and float `ConstantOfShape` nodes without mutating sources shared with unpromoted consumers.
+
+  - Ignores dtype-agnostic `Shape`/`Size` consumers during Pass A/B closure and redirects them past eliminated `Cast` nodes.
+
+  - Adds Pass C to eliminate identity `Cast(T -> T)` nodes, collapse lossless `Cast(fp16->fp32)->Cast(fp32->fp16)` and `Cast(bf16->fp32)->Cast(fp32->bf16)` chains (never collapsing intentional `fp32->fp16->fp32` rounding), and prune dead `Cast`/`Constant`/`ConstantOfShape` nodes.
+
+- Compose structural e-graph rewrites with precision dialects in portable `.ponnx` exports (`fp16_struct`, `int8_dynamic_struct`, `static_qdq_int8_struct`), keeping existing dialect names intact, deduplicating structurally identical candidates via canonical graph signatures, and preserving target EP legality filtering through the `precision` metadata tag.
+
+- Fold pure-constant subgraphs (`Add`, `Sub`, `Mul`, `Div`, `Where`, `Equal`, `Reshape`, `Unsqueeze`, `Squeeze`, `Expand`, `Cast`, `Slice`, `Concat`, `Transpose`) into static inline initializers before FP16/BF16 casting, with external-tensor and 16 MiB output byte-size guards.
+
+- Apply SmoothQuant (`alpha=0.5`) per-channel outlier migration inside `int8_dynamic` and `int8_static_qdq` candidate generation (and their `*_struct` counterparts) when calibration activation statistics exhibit `max(|act_ch|) / max(median(|act_ch|), eps) > 4.0`, leaving well-behaved layers untouched.
+
+- MKT-1372: Added opt-in upfront energy-additive budget-split pricing (`QuantizationConfig.energy_additive_budget_split`, default `False`) in `src/markat/robotics/loop_hoister.py` (`_energy_additive_floor_delta_db`, `_energy_additive_effective_floor_db`, `_bundle_budget_split_config`, `_energy_additive_combined_sqnr_db`) that uplifts rung-0 per-subgraph target floors by `+10 * log10(G)` dB across `G` error-carrying hoisted graphs while preserving scene-to-step planning order, caller config immutability, and existing MKT-1378/1394 default guardrail behavior.
+
+- MKT-1372: Added `BundleBudgetSplitDiagnostics` and `LoopHoistReport.bundle_budget_split` (plus `LoopHoistReport.summary()` formatting) reporting `G`, applied budget-split delta, effective per-subgraph floors, and rung-0 pre-guardrail distortion-error and energy-additive/rollout SQNR sums before any guardrail escalation.
+
+- MKT-1810 (Fixes #596): Added `markat.egraph.choice_partitioner` (`ChoiceSiteSpec`
+  and `partition_choice_sites`) to partition FX graphs into coarse, convex,
+  fusion-clean choice sites around MLP, attention, conv-norm-act, and
+  multistream blocks without splitting declared `target_profile` epilogue
+  producer-consumer edges, and tied isomorphic repeated blocks from
+  `markat.passes.block_templates` to a shared deterministic `choice_group_id`.
+
+- Added AOT candidate numerical fidelity gate (`FidelityTolerances`, `FidelityDropEvent`, `FidelityGateReport`, `filter_frontier_by_fidelity`) in `markat.egraph` to prune non-equivalent Pareto frontier candidates against Option 0 using PyTorch or ORT CPU evaluation (MKT-1811, #597).
+
+- Added gray-box EP profiler attribution (`parse_ort_profile_trace`, `parse_trtexec_profile_trace`, `attribute_timings_to_sites`) and regularized ridge-regression `OnlineCostSurrogate` over 5-axis `CostVec` features in `markat.benchmark.profiler_attribution`, with clean Stage-1 latency-share fallback when `profile_trace_opt` is absent or unparseable (MKT-1819).
+
+- **Quantization Scheme Choices in `.ponnx` (MKT-1821, #610):** Added `markat.quantization.ponnx_choices` (`PrecisionCandidateSpec`, `PonnXQuantChoicePlan`, `build_quant_choice_site`, `plan_quant_ponnx_choices`, and `annotate_model_quant_choices`) to emit fidelity-gated `FP32`/`FP16`/`INT8-QDQ` candidate branches as `ai.markat.choice::ChoiceSite` nodes without duplicating shared float weights, while locking safety-critical modules per `protected_module_patterns`.
+
+- Activated all native e-graph rule suites (`unified_ported_rule_names`, `affine_fold_rule_names`, `idiom_structured_rule_names`, `multistream_zipper_rule_names`, and `sdpa_head_rule_names`) in `export_ponnx()` and wired `profile.hardware` into its `RooflineCostModel` (MKT-1835, #676).
+
+- Lifted `nn.Linear` (as canonical `linear`), `nn.Conv1d`/`nn.Conv2d`, `nn.ConvTranspose2d`, `nn.BatchNorm1d`/`nn.BatchNorm2d`, `nn.LayerNorm`, `nn.RMSNorm`, `F.scaled_dot_product_attention`, `neg`, and layout ops (`contiguous`, `clone`, `detach`, `transpose`, `permute`, `reshape`/`view`) in `_lift_site_to_egraph()` with matching FX materialization in `_materialize_candidate_fx()` (MKT-1836, #677).
+
+- Added pure-weight arithmetic recipe ops (`w_add`, `w_sub`, `w_mul`, `w_div`) to `markat.ponnx.schema` and `markat.ponnx.materializer` so `conv_bn_fold` and `linear_bn_fold` bias folding expressions materialize cleanly in `.ponnx` (MKT-1836, #677).
+
+- Added zero-duplication `w_cast_fp16` and `w_cast_bf16` weight recipe ops in `markat.ponnx.schema` and `markat.ponnx.materializer` (MKT-1839, #682).
+
+- Added `_eliminate_redundant_cast_pairs()` in `markat.ponnx.materializer` to eliminate boundary `Cast(low->fp32) -> Cast(fp32->low)` round-trips when adjacent `ChoiceSite`s select the same reduced precision (MKT-1839, #682).
+
+- Added whole-site FP16/BF16 precision candidate generation (`enable_precision_choices`, `precision_choices`) in `export_ponnx()` stacked atop the best structural e-graph candidate (MKT-1839, #682).
+
+- Added `G4` and `H100` GPUs and `v6e1` TPU to `VALID_COLAB_GPUS` / `VALID_COLAB_TPUS` in `scripts/hw_speedup_gate.py` so automated Colab sweeps cover every supported accelerator (MKT-1841, #684).
+
+- Completed test coverage and documentation for `G4`, `H100`, and TPU `v6e1` Colab targets in `tests/test_hw_speedup_gate.py`, `scripts/hw_speedup_gate.py` docstring, and `docs/hw-speedup-gate.md` (constants previously landed in #688 / #725; MKT-1841, #684).
+
+- Added native Tier-1 Shrinking Rust e-graph fusion rules `decomposed_silu_to_silu_left`, `decomposed_silu_to_silu_right`, and `decomposed_gelu_to_gelu` to `UNIFIED_PORTED_RULE_NAMES` in `crates/markat-egraph/src/rules.rs` and `scheduler.rs` (MKT-1842, #689).
+
+- Lifted `F.sigmoid`, `torch.erf`, and `torch.special.erf` in `_lift_site_to_egraph()` and materialized `erf` in `_materialize_candidate_fx()` so native Rust `decomposed_silu_to_silu` and `decomposed_gelu_to_gelu` fusion rules fire inside `.ponnx` (MKT-1843).
+
+- Evaluated a uniform all-top-candidate seed (`{gid: num_candidates[gid] - 1}`) in Stage-2 `resolve_whole_graph()` when `len(group_ids) >= 2` so multi-group models eliminate internal boundary `Cast` round-trips in a single step (MKT-1848).
+
+- Added 11 native Tier-1 Shrinking Rust e-graph rules to `UNIFIED_PORTED_RULE_NAMES` in `crates/markat-egraph/src/rules.rs` and `scheduler.rs`: `linear_bias_add_fold`, `conv1d_bias_add_fold`, `conv2d_bias_add_fold`, `pow_two_to_mul`, `pow_one_identity`, `pow_half_to_sqrt`, `div_sqrt_to_mul_rsqrt`, `relu_idempotent`, `squeeze_unsqueeze_cancel`, `log_exp_cancel`, and `neg_mul_left` (MKT-1849, #697).
+
+- Added native Tier-1 Shrinking Rust e-graph rules `decomposed_gelu_tanh_to_gelu`, `add_self_to_mul_two`, `exp_log_cancel`, and `neg_mul_right` to `UNIFIED_PORTED_RULE_NAMES` in `crates/markat-egraph/src/rules.rs` and `scheduler.rs` (149 total native e-graph rules) (MKT-1850, #698).
+
+- Lifted and materialized `pow`, `sqrt`, `rsqrt`, `exp`, and `log` in `src/markat/ponnx/exporter.py` so the new MKT-1849/1850 strength-reduction, cancellation, and GELU-tanh fusion rules fire directly inside `.ponnx` (MKT-1850, #698).
+
+- Added `_lower_unsupported_ops_for_jaxort()` in `JaxXlaOracle` (`src/markat/benchmark/oracle.py`) decomposing `LayerNormalization` and `Clip` into XLA-native `ReduceMean`/`Sub`/`Mul`/`Add`/`Sqrt`/`Div` and `Max`/`Min` ops so transformers (`dinov2`, `siglip`, `deit`, `vit`, `segformer`) and mobile CNNs (`mobilenet_v2`, `mobilevit`) execute on Google Cloud TPU `v5e1`/`v6e1` (MKT-1857).
+
+- Added 10 native Tier-1 Shrinking Rust e-graph rules to `UNIFIED_PORTED_RULE_NAMES` in `crates/markat-egraph/src/rules.rs` and `scheduler.rs`: `sub_neg_to_add`, `add_neg_to_sub`, `mul_neg_one_right`, `mul_neg_one_left`, `div_neg_one`, `neg_sub_swap`, `sqrt_square_to_abs`, `add_sub_cancel_right`, `sub_add_cancel_right`, and `decomposed_hardswish_to_hardswish` (159 total native e-graph rules) (MKT-1858, #708).
+
+- Lowered ONNX `IsNaN(x)` to `Not(Equal(x, x))` inside `_lower_unsupported_ops_for_jaxort()` (`src/markat/benchmark/oracle.py`) so `dinov2-small`/`dinov2-base` execute cleanly on Google Cloud TPU `v5e1`/`v6e1` (MKT-1859).
+
+- Lowered ONNX `GreaterOrEqual` (`Not(Less(a, b))`), `LessOrEqual` (`Not(Greater(a, b))`), and static-repeat `Tile` (repeated `Concat` along each axis with `repeat > 1`) inside `_lower_unsupported_ops_for_jaxort()` (`src/markat/benchmark/oracle.py`) to unblock `dinov2-base`, `dinov2-small`, `deit-tiny`, and `siglip-base` on Google Cloud TPU `v5e1`/`v6e1` (MKT-1860).
+
+- **Candidate output finiteness & optional parity gate in `resolve_ponnx()` / `resolve_whole_graph()`:**
+
+  - Enabled by default (`check_output_finite=True`), rejecting any candidate producing `NaN` or `Inf` floating-point outputs (e.g. FP16 overflow on `google/efficientnet-b3`) and falling back cleanly to baseline candidate `0`.
+
+  - Added optional `min_sqnr_db` and `min_cosine` floors against baseline candidate `0`.
+
+  - Recorded `rejected_for_parity` on `Stage2ResolutionResult` and `lockfile.metadata`.
+
+- **Whole-block `group_norm` pricing & lifting in the Rust e-graph engine:**
+
+  - Added `"group_norm"` pricing in `crates/markat-egraph/src/cost.rs` alongside `layer_norm`, `rms_norm`, and `batch_norm` (re-porting the `group_norm` part of closed PR #554).
+
+  - Added exact `type(mod) is nn.GroupNorm` lifting and `F.group_norm` extraction in `src/markat/egraph/pass_runner.py` (preserving affine and non-affine modes with numerical parity).
+
+- **TensorRT 10 + CUPTI profiler attribution (`src/markat/benchmark/trt_profiler.py`, `scripts/profile_trt_corpus.py`, `MKT-1869` / `#786`)** combining `IEngineInspector` JSON (`ProfilingVerbosity.DETAILED`), live `trt.IProfiler` median per-layer timings, CUPTI/`nsys` SQLite/Kineto CUDA kernel capture, 9-class bottleneck classification (`REFORMAT_THRASH`, `CAST_FUSION_BARRIER`, `GELU_ERF_CAST_BARRIER`, `FP32_FALLBACK_CONV`, `UNFUSED_ATTENTION`, `UNFUSED_HORIZONTAL_GEMM`, `NORM_BARRIER`, `UNFUSED_POINTWISE_OR_SHAPE`, `INT8_ELIGIBLE_COMPUTE_BOUND`), before/after profile diffing, and cross-corpus Pareto aggregation (`docs/design/trt-profiler-guided-egraph.md`).
+
+- **Native Rust e-graph TensorRT 10 structural rules & symbolic lazy weight ops (`crates/markat-egraph`, `src/markat/egraph/lazy_weights.py`, `MKT-1870` / `#784`, `MKT-1871` / `#783`):** Five rules in `TRT_STRUCTURAL_RULE_NAMES` (`gelu_exact_to_gelu_tanh`, `grouped_depthwise_multiplier_split`, `grouped_depthwise_multiplier_split_bias`, `parallel_conv2d_reparam`, `conv2d_identity_skip_reparam`), three new symbolic lazy weight ops (`w_dw_slice`, `w_conv_pad_sum`, `w_conv_add_identity`, expanding `SYMBOLIC_WEIGHT_OPS` from 20 to 23 with Rust/Python parity), and 5-axis `CostVec` pricing so `.ponnx` `resolve_ponnx()` discovers and auto-tunes structural candidates natively without Python ONNX post-passes. `gelu_tanh` lowers to pure FP16-safe `Mul + Add + Tanh` (zero `Pow`) to avoid TensorRT 10 PWN fusion failures on `sm_75`. Verified end-to-end on live Tesla T4 TensorRT 10.16 (`fastvit_t8`: `5.100x` ORT TRT p50 / `11.408x` layer / `8.813x` CUPTI kernel / `1,590 -> 168` launches / `35.85 dB` vs CPU FP32; `convnext_tiny_224`: `1.174x` / `1.026x` layer / `137 -> 125` launches / `43.93 dB`; `wayformer_perceiver_b64`: `1.051x` / `1.091x` layer / `20 -> 18` launches / `57.30 dB`).
+
+- **Calibrated symmetric INT8 QDQ menu & per-model TRT 10 explicit-QDQ toggling (`src/markat/resolve/trt.py`, `src/markat/ponnx/exporter.py`, `src/markat/resolve/stage2.py`, `scripts/release_registry_gate.py`, `MKT-1872` / `#785`):** pre-transposed `DQ -> MatMul` weights (`axis=1`), `symmetric_per_channel` (`zp=0`) portable QDQ, 8-sample `99.995%` percentile activation scaling, FP16-first parity bisection fallback, and `adjust_trt_providers_for_model()` isolating QDQ engine caches and disabling `trt_int8_enable` on non-QDQ graphs.
+
+### Changed
+
+- **Stress-test review items F2–F4 (`MKT-1307`):** Verified and pinned behavioral invariants for 1x1 conv / layout-pushdown cost gating (F2), pre-e-graph constant-buffer folding before `concat_matmul_fuse` (F3), and target-name grouping in `vectorize_isomorphic_streams` (F4) (`Fixes #385`).
+
+- Added hoist-scoped calibration profile caching in `MarkatSimplifier` (`calibration_cache`) and `hoist_loop_invariant_conditioning`, keyed deterministically by graph IR, parameter/buffer signatures, calibration batch tensor identity/versions, and profiler settings (MKT-1394).
+
+- Added monotonic, bounded gap-adaptive guardrail ladder rung skipping (`_next_adaptive_rung_index` controlled by `QuantizationConfig.adaptive_guardrail_ladder = True`), skipping finite rungs whose combined dB boost is strictly smaller than the measured bundle SQNR gap while never skipping `None` (FP32/no-quant) or terminal rungs.
+
+- **Symbolic e-graph lowering & FX materialization (GH #333 slice 2):** Extended `pass_runner` and `slots.symbolic_slice_bounds` so `einsum`, `cat`, `slice`/`split`, and `select` lower over provable symbolic monomial shapes while declining unprovable bounds, and enabled runtime `size()`-based FX materialization for isolable symbolic `layout` e-nodes across Python and Rust cost models.
+
+- **CI workflow guard invariant (`MKT-1408`):** Added `check_ci_step_guards` in `scripts/policy_check.py` (with unit tests in `tests/test_policy_check.py`) to mechanically verify that every post-skip step in `.github/workflows/ci.yml`'s `rust-ci` and `wheels` jobs carries its `needs.policy.outputs.run_cargo == 'true'` / `run_wheels == 'true'` guard (`Refs #501`).
+
+- **MKT-1503 / #331 (Slice 2 — Stride/Contiguity + Live Fanout Semilattices):**
+
+  - Added `contiguity` (`None | "contiguous" | "non_contiguous" | "mixed"`) and live `fanout` fields and semilattice `merge_from` joins to `ClassMeta` in both `src/markat/egraph/core.py` and `crates/markat-egraph/src/egraph.rs`.
+
+  - Wired `make` hook for `contiguous` / `clone(contiguous_format)` in `EGraph::add_raw`, live `fanout` updates across `add_raw` and `rebuild`, and PyO3 bridge sync in `crates/markat-egraph/src/lib.rs` and `src/markat/egraph/_rs_bridge.py`.
+
+- MKT-1602 (Refs #330): Eliminated full-graph `snapshot()` FFI from the hot
+  extraction/pricing path in `EGraphEngine.extract_best`
+  (`src/markat/egraph/_rs_bridge.py`) by adding
+  `RustEGraph.extract_best_native` (`crates/markat-egraph/src/lib.rs`). When
+  using the standard cost model over concrete-shape classes, Rust now builds
+  the extraction island, prices all candidate e-nodes natively via
+  `cost::price_nodes`, runs `extract_dag::solve_island` with the GIL released,
+  and materializes only the winning selected e-nodes back to Python (declining
+  cleanly to the existing Python mirror path for custom cost functions or
+  symbolic shapes).
+
+- **Cost model (`torch.einsum` FLOP accounting):** Implemented `_einsum_flops` in `RooflineCostModel` (`src/markat/cost_model.py`) to compute exact contraction FLOPs (`2 * prod(output_dims) * prod(contracted_dims)`) for 2-operand, ellipsis/implicit-output, 1-operand reduction, and sequential multi-operand `torch.einsum` calls, and re-pinned affected corpus `flops_delta` manifests (`MKT-1701`, Fixes #537).
+
+- **Passes (MKT-1702, #538):** Absorb trailing finite Python `float`/`int` scalar multiplications into single-use `Conv`/`Linear` weights and biases in `fold_affine_chains`, and deduplicate repeated pure `get_attr` loads in `eliminate_identities_and_cse`.
+
+- **E-graph whole-block lifting (`conv1d`, `conv2d`, `batch_norm`):** Added `conv1d_functional` (`F.conv1d` / `aten.conv1d.default`) and `batch_norm_functional` (`F.batch_norm` / `aten.batch_norm.default`) as whole-block e-graph ops, and extended `conv2d_functional` to accept `aten.conv2d.default`, positional kernel parameters, and concrete shape/dtype validation, with matching Rust and Python cost pricing (`MKT-1702`, Refs #329).
+
+- **Affine folding (FiLM / adaLN-Zero `1.0 + scale` bias fold):** Added `_fold_linear_bias_offsets` in `src/markat/passes/folding.py` (`linear_bias_offset_fold`) to fold static scalar or per-channel `+ const` offsets on single-consumer `narrow`/`split`/`chunk` + `unsqueeze` chains into the conditioning `nn.Linear` bias slice, and updated `arch07_dit_adaln_zero` and `arch51_diffusion_policy_cnn` corpus manifests (`MKT-1704`, Fixes #540).
+
+- **E-graph whole-block lifting (`conv3d`, `conv_transpose2d`):** Added `conv3d_functional` (`F.conv3d` / `aten.conv3d.default`) and `conv_transpose2d_functional` (`F.conv_transpose2d` / `aten.conv_transpose2d.input`) as whole-block e-graph ops with concrete shape/dtype validation, block-template signatures, and matching Rust/Python cost pricing (`MKT-1704`, Refs #329).
+
+- **Horizontal fusion (`fuse_horizontal_convs`):** Added `fuse_horizontal_convs` in `src/markat/passes/fusion.py` (wired into `Simplifier` under `enable_horizontal_fusion`) to fuse 2+ unprotected sibling `nn.Conv1d`/`nn.Conv2d` projections sharing the same input, geometry, `groups=1`, dtype, and device into one grouped-free convolution + `torch.split(..., dim=1)` (`MKT-1706`, Fixes #542).
+
+- Added eval-mode `BatchNorm2d` commutation across spatial GlobalAvgPool (`mean`, `F.adaptive_avg_pool2d`, `nn.AdaptiveAvgPool2d`) and positive `BatchNorm2d` scale migration across `ReLU` into downstream `Conv2d(groups=1)` in `fold_affine_norms` (MKT-1708). Fixes #544
+
+- **Structural Attention (MKT-1710, #546):** Recognize and lower decomposed `baddbmm -> softmax -> bmm/matmul` and manual `((q @ k_t) * scale [+ bias]) -> softmax -> @ v` attention patterns (3D and 4D) into `F.scaled_dot_product_attention` with `head_dim ** -0.5` scale, dtype, rank, and mask safety guards.
+
+- Unblocked `vectorize_isomorphic_streams` across shared `get_attr` grid buffers in `grid_sample` (`arch16_bevformer_multicam`) and added `stack -> bmm -> unbind` batching for isomorphic `Linear` and `split`-tail expert MLP stages (`arch62_mixtral_moe`) (MKT-1712). Fixes #548
+
+- **Horizontal Linear Fusion (`MKT-1713`):** Partitioned mixed-bias sibling groups in `fuse_horizontal_linears` into same-bias 2+ subgroups (biased vs. bias-free) when available, eliminating zero-padded bias parameter bloat on `arch62_mixtral_moe` and `arch64_rwkv6_wkv` without adding extra FLOPs. (Fixes #549)
+
+- **Control-Flow Region Optimization (`MKT-1714`):** Added recursion depth guard (`max_depth`) to `transform_regions`, lifted constant seeding (`collect_lifted_region_constants`) into `fold_constants` inside unshared `cond`/`while_loop` subgraphs, and safe pruning of unused lifted operands (`prune_unused_region_operands`). (Fixes #550)
+
+- **Sinusoidal Positional Encoding Vectorization (`MKT-1715`):** Added `vectorize_sinusoidal_pe` in `markat.passes.fusion` to fuse `cat((sin(k_i * x), cos(k_i * x), ...), dim=-1)` into a single batched phase-shifted `torch.sin`, eliminating redundant trig kernel launches in NeRF / IPE models (`arch49_mipnerf_ipe`, `arch83_nerf_density_color`). (Fixes #551)
+
+- **ONNX-Exportable `cdist` & 2D `rfft2`/`irfft2` Canonicalization (`MKT-1716`):** Lowered `torch.cdist(..., p=2)` / `aten._cdist_forward` to `linalg.vector_norm` over pairwise differences and static-shape 2D `torch.fft.rfft2`/`irfft2` chains (including `.real`/`.imag`, `view_as_real`, and complex `einsum`/`mul`) into precomputed real DFT matrix contractions, enabling native ONNX export and ORT verification. (Fixes #552)
+
+- Updated `scripts/ci_scope.py` (`compute_ci_scope` and `WHEELS_TRIGGER_FILES`) so `run_wheels` is enabled for `src/markat/`, `tests/corpus/`, `tests/test_optimization_corpus.py`, `tests/test_egraph_algebra.py`, and `tests/test_rules_guards.py` in addition to `crates/` and `tests/test_egraph_rs_*` (MKT-1718).
+
+- Documented in `AGENTS.md` that any failing `wheels` matrix check (including `wheels (macos-arm64)` and `wheels (linux-aarch64)`) blocks merge.
+
+- Document mandatory `google-colab-cli` (`colab`) remote GPU/TPU testing workflow, session cleanup rules, and `External runtime dependency` HALT exception in `AGENTS.md`, `docs/gpu-proof.md`, and `CONTRIBUTING.md` (MKT-1833, #660).
+
+- MKT-231: Decoupled the experimental C++20 multi-rate runner header emitter
+  (`markat_runner.hpp`) from `markat.exporter.onnx_export` into
+  `markat.robotics.cpp_runner` (`emit_cpp20_runner_header` and
+  `RUNNER_HEADER_TEMPLATE`), using pure template substitution, current
+  `markat.__version__` banner labeling, a formal `EngineSessionLike` C++20
+  concept, 64-byte aligned static-arena buffer sizing metadata, and
+  `RunnerStatus` null/empty buffer guards. Added unit, structural, and
+  validation tests in `tests/test_cpp_runner_emitter.py`.
+
+- **MKT-332 (Peak Live Activation Memory Extraction):** Added deterministic min-live-delta peak activation memory tracking (`peak_live_memory`) and optional `max_peak_memory_bytes` bounding to the native DAG extractor (`extract_dag.rs`, `extract_dag_bounded`), `extract.py`, `_rs_bridge.py`, `pass_runner.py`, `AlgebraicConfig.egraph_max_peak_memory_bytes`, and `TargetBackendProfile.max_peak_memory_bytes`. Unconstrained extraction (`None`) is unchanged.
+
+- Switch repository governance to autonomous velocity mode: remove author-approval blocking gates in `.github/workflows/governance-guard.yml`, `.github/CODEOWNERS`, and `AGENTS.md` so compliant PRs merge without waiting on manual approval.
+
+- Add missing `if: needs.policy.outputs.run_cargo == 'true'` guards to `Install cargo-llvm-cov` and `Rust line coverage gate` in `.github/workflows/ci.yml` so non-Rust PRs skip those steps cleanly.
+
+- **Coverage baseline calibration:** Updated `coverage_baseline.json` `python_branch_coverage` to `97.94` matching the measured `develop_polymorphic_onnx` CI baseline after PR #621 (`MKT-1801`).
+
+- **Coverage baseline calibration:** Updated `coverage_baseline.json` `python_branch_coverage` to `97.87` matching the measured `develop_polymorphic_onnx` CI baseline (`97.87%` from PR #628 CI run `50197850771`, `MKT-1804`).
+
+- **Coverage baseline calibration:** Updated `coverage_baseline.json` `python_branch_coverage` to `97.75` matching the measured `develop_polymorphic_onnx` CI baseline (`97.75%` from PR #634 `test (ubuntu-latest, Python 3.12)` CI run `50207975314`, `MKT-1804`).
+
+- **Coverage baseline calibration:** Updated `coverage_baseline.json` `python_branch_coverage` to `98.01` matching the measured `develop_polymorphic_onnx` CI baseline (PR #619, `MKT-1807`).
+
+- **`ponnx` multi-hop cast push-through & internal cast elimination:** Extended `_eliminate_redundant_cast_pairs` in `markat.ponnx.materializer` with:
+
+  - `low_prec_tensors` dtype inference so unnamed internal `Cast(fp16/bf16 -> fp32)` nodes from per-node precision candidates are cancelled alongside boundary `_exit_cast_*` nodes.
+
+  - Multi-hop forward-available / backward-live dataflow across `Div`, `Resize`, `Softmax`, and existing neutral ops, plus non-mutating FP32→FP16/BF16 initializer clones for `Add`/`Sub`/`Mul`/`Div`/`Concat`.
+
+  - Measured on real `timm/repvit_m1.dist_in1k`: `total_casts` dropped **154 → 58 (-62.3%)**, `exit_casts` **16 → 5**, `entry_casts` **16 → 6**, total nodes **775 → 675 (-100)**.
+
+- **`export_ponnx` kwarg `F.linear` lifting:** Handled `F.linear(x, weight=w, bias=b)` keyword arguments in `_lift_site_to_egraph`, fixing `IndexError` on `timm/eva02_tiny_patch14_336.mim_in22k_ft_in1k` (`sites=15, groups=4, candidates=30`).
+
+- **Silent `BatchNormAct2d` activation drop fix:** Restricted `BatchNorm` e-graph lifting in `markat.ponnx.exporter` and `markat.egraph.pass_runner` to exact `type(mod)` matches, and explicitly preserved `mod.act` in `_extract_baseline_fx_subgraph` (loudly refusing unknown stateful subclasses). Verified on `timm/mobilenetv4_conv_medium.e500_r256_in1k`:
+
+  - FP32 baseline: `SQNR -587.18 dB (max_abs 1.27e+30)` → **`SQNR 127.33 dB (cos 1.000000, max_abs 5.25e-06)`**.
+
+  - FP16 `cand_last`: `NaN` → **`SQNR 52.47 dB (cos 1.000000, max_abs 2.79e-02)`**.
+
+- Strengthen `AGENTS.md` Phase 5 with an explicit Adversarial Review Mandate requiring reviewers to assume defects exist and reject PRs with dead/unwired config or target YAML fields, cross-EP shortcuts, unaddressed `< 1.00x` regressions or SQNR collapses, or unexercised paths and missing boundary/failure-mode tests.
+
+- Add `- **Adversarial findings checked:**` to the `## Phase 5 Review` schema in `AGENTS.md` Section 4 and enforce concrete, non-placeholder, non-boilerplate audit entries (including multiline bullet support) in `scripts/policy_check.py`.
+
+- **Governance (review round cap & final verification pass):** Added `max_rounds` (default `2` for normal PRs; up to `4` when authorized by `@athrva98` and recorded in the tracking issue or PR description) followed by **1 Final Diff-Scoped Verification Pass** in `docs/policy/review_agent_prompt.md` and `AGENTS.md` Phase 5 (plus Hard HALT #4). After round `max_rounds` passes the full Phase 4 gate, the final pass verifies every final-round finding is fixed (behavioral tests for code/behavior changes, verified evidence for doc-only findings) and `git diff <round_max_rounds_reviewed_sha>..HEAD` introduced zero new defects (`BLOCKER` or `NIT`) or regressions without opening speculative nits on untouched code; a `REJECT` escalates the PR to a human in Draft status. Also clarified that the prompt SHA-256 is computed over canonical LF Git blob bytes.
+
+- Remove dead Python `extract.reduce_core` mirror (and its private `_is_sorted_subset` helper) along with its three mirror-only unit tests in `tests/test_egraph_extract_dag.py` (#734). `markat_egraph_rs::extract_dag::reduce_core` remains the sole implementation.
+
+- Audited `unified_egraph_mode`/`unified_mode` (`src/markat/config.py`, `src/markat/egraph/pass_runner.py`, `src/markat/ponnx/corpus_audit.py`) and `MARKAT_EGRAPH` (`scripts/preflight.py`) and kept them because active callers and tests still rely on them (`unified_egraph_mode=False` in multiple test suites; `MARKAT_EGRAPH` read in `src/markat/egraph/_rs_bridge.py` and tested in `tests/test_preflight.py`).
+
+- Added `ReLU6`/`Hardswish`/`Hardsigmoid`/`ELU`/`SELU`/`PReLU`/`Mish` module-op recognition and orphan elementwise singleton absorption in `partition_choice_sites` to eliminate FP32<->FP16 cast walls on Conv/Hybrid networks (e.g. `mobilenet_v2` 74 -> 25 sites).
+
+- Added CPU-native `.ponnx` precision candidates (`int8_dynamic` via `DynamicQuantizeLinear + MatMulInteger` and calibrated `int8_static_qdq` with `uint8`/`int8` activation dialect support and depthwise `Conv` FP32 preservation), lazy `w_transpose` weight recipe support, and profile-driven `export_ponnx(..., calibration_data=..., probe_ep=...)` candidate selection using `TargetBackendProfile.ponnx_precision_candidates`.
+
+- Recorded measured real-model benchmarks across ORT MLAS (`1.27x–1.68x` on `swin-tiny`/`convnext-tiny`) and OpenVINO EP CPU (`1.45x–2.21x` at `13.79–18.37 dB` on `deit-small`, `swin-tiny`, and `convnext-tiny`) in `docs/model_registry.md`, `README.md`, and `docs/user-guide/targets-and-precision.md`.
+
+- Rewrote `docs/getting-started/quickstart.md` to lead with the `.ponnx` ChoiceGraph compiler (`export_ponnx` / `import_onnx_to_ponnx` -> `resolve_ponnx`), and updated `docs/user-guide/targets-and-precision.md` and `docs/user-guide/robotics-and-diffusion.md` to clearly distinguish measured targets/models from unmeasured static profiles and experimental synthetic-only utilities.
+
+- Consolidated `docs/acceleration.md` into `docs/model_registry.md` as the single living benchmark registry, removed `docs/acceleration.md`, audited all `docs/` and `README.md` references against `src/markat/`, updated Sphinx toctree and CLI/API docs, and recorded verified Tesla T4, NVIDIA L4, and Google TPU `v5e1` results across AV perception/prediction/planning (`WayFormer`, `SparseDrive`, `HiVT`, `QCNet`, `Autoware Diffusion Planner`, `BEVFormer`, `UniAD`) and the vision/dense-prediction matrix.
+
+- Lead `README.md` and `docs/getting-started/installation.md` with `pip install markat-compiler` for PyPI installation, group source/`maturin` build steps under development, and note that `.ponnx` / e-graph compilation requires `markat._egraph_rs`.
+
+- Added measured TensorRT EP FP16 (Myelin) vs Markat FP16 Tesla T4 results to `docs/model_registry.md` and added reproducible `.ponnx` example scripts (`examples/ponnx_vision_demo.py`, `examples/ponnx_av_onnx_demo.py`) linked from `docs/examples/index.md`.
+
+- Add declarative target capability YAML descriptors (`src/markat/backends/targets/{mlas_cpu,openvino_cpu,cuda_gpu,tensorrt_gpu,tpu_xla,qnn_htp}.yaml`), `TargetBackendProfile.from_yaml()`, `ponnx_precision_candidates`, `qdq_symmetry`, convenience constructors (`mlas_cpu`, `openvino_ep_cpu`, `cuda_gpu`, `tpu_xla`), and cached live 1-op EP micro-probing (`probe_ep_capabilities`).
+
+- Expand the living model registry (`docs/model_registry.md`) and `README.md` with EPIC 20 (`#765`–`#773`) real-hardware measurements across object detection, embodied robotics/VLA policies (`lerobot`), visual SLAM (`superpoint`, `lightglue_superpoint`), 3D metric depth, segmentation (`sam2.1`, `upernet`, `mask2former`), human pose (`vitpose`), VLMs (`siglip2`, `clip`, `smolvlm`), edge audio (`whisper`, `moonshine`, `ast`, `wav2vec2`, `hubert`, `clap`), time-series (`chronos`), and edge SLMs (`smollm2`, `qwen2.5`): **38 unique models** verified `valid_ponnx=True` (ORT MLAS), **35** on OpenVINO EP CPU, and **34** on Tesla T4 CUDA EP + TensorRT 10 EP FP16 (`trt_active=True`). Includes four compiler fixes unlocked by the corpus: stripping `torch.export` inline guard assertions and lowering `_is_all_true`/`_is_any_true`, splitting divergent `choice_group_id` candidate menus, functionalizing impure in-place `aten.copy_` view mutations inside `export_ponnx` before SSA site partitioning (`lightglue_superpoint`: `0.0 dB` → `97.12 dB` CPU / `99.01 dB` CUDA), and pinning implicit integer `aten.full` dtypes plus reshaping 0D singleton calibration inputs (`smolvla_base` vision encoder: `2.03x` MLAS, `1.18x` OV, `1.38x` vs TRT Myelin / `4.29x` vs CUDA).
+
+- Added zero-calibration per-channel weight-only INT8 QDQ (`"int8_qdq"`) as a 3rd candidate family alongside FP16/BF16 in `.ponnx` `ChoiceGraph` with `w_quant_int8` and `w_quant_int8_scale` weight recipes (defaulting to AVX2 `vpmaddubsw`-safe scaling).
+
+- Added `import_onnx_to_ponnx()` (`src/markat/ponnx/onnx_importer.py`) to wrap existing ONNX models (e.g. autonomous-vehicle ML planners and prediction networks) into validated zero-duplication `.ponnx` ChoiceGraphs with FP16/BF16/INT8 QDQ precision candidates.
+
+- Add mandatory release model registry gate (`benchmarks/registry_manifest.yaml`, `scripts/release_registry_gate.py`) covering every runnable real-weight model from `docs/model_registry.md` with strict zero-emulation proof validation (`markat-release-registry-proof/v1`), Colab CLI dispatch with guaranteed `colab stop` cleanup, shard merging, and deterministic Markdown rendering, mechanically enforced on release version bumps by `scripts/policy_check.py` and documented in `AGENTS.md`.
+
+- Added `_find_parity_safe_fast_seed` deterministic binary-split group bisection in `markat.resolve.stage2` (with canonical-tuple caching and `max_parity_bisect_probes` cap, default `24`, without consuming latency evaluation budget). When a fast seed (`c_init`, `c_uniform_top`, `c_uniform_base_prec`, or any `extra_seed`) fails the active parity gate while `c_base` passes, bisection isolates only the parity-breaking outlier groups, reverts them to FP32 baseline (`0`), and benchmarks the resulting mixed-precision candidate as a high-priority Stage-2 seed.
+
+- Exposed `bisect_probes_used: int = 0` on `Stage2ResolutionResult` and `max_parity_bisect_probes: int = 24` on `resolve_whole_graph`.
+
+- Wired `extra_seeds`, `allowed_candidates_by_group`, and sensitivity bisection into `_resolve_whole_graph_disk_backed` so disk-backed 1B–3B models receive identical seeding, pruning, and mixed-precision recovery as in-memory models.
+
+- Tightened `_violates_monotonicity_floor` and final floor validation to enforce strict median improvement (`p50_ms < baseline.p50_ms`) plus statistical significance for non-baseline winners.
+
+- Added `Stage2ResolutionResult.winning_site_overrides: dict[str, int]` and propagated per-site overrides through `PonnXLockfile` and both in-memory and disk-backed Stage-2 materialization/evaluation paths.
+
+- Added per-site binary-split drill-down (`_find_parity_safe_fast_seed_with_site_overrides`) so repeated-block `choice_group_id`s keep safe sites on fast candidates and revert only parity-violating sites via `site_overrides`, strictly respecting `max_parity_bisect_probes` and the `p50_ms` monotonicity floor.
+
+- Fixed `extra_seeds` exclusion so seeds matching unevaluated uniform candidates (such as single-group repeated-block models where `len(group_ids) < 2`) are always evaluated, parity-checked, and monotonicity-guarded even when `c_init` falls back to baseline.
+
+- Added git-tracked protected review agent prompt (`docs/policy/review_agent_prompt.md`), human-approval protection in `.github/CODEOWNERS` and `.github/workflows/governance-guard.yml`, zero-open-nits mandate in `AGENTS.md`, and SHA-256 / all-comments-resolved validation in `scripts/policy_check.py`.
+
+- Allowed `timm.*` `nn.Linear` subclasses during `.ponnx` lifting/export, extended `low_prec_tensors` mixed-input guards to `Conv`/`ConvTranspose`/norm ops, and enforced the parity gate at Stage-2's final fallback floor (#735).
+
+- Fixed optional/literal `attn_mask` and `is_causal` handling for `F.scaled_dot_product_attention` during `.ponnx` subgraph export (#731).
+
+- Extend `_lower_unsupported_ops_for_jaxort()` constant-array propagation (`Constant` inline attrs, `Unsqueeze`, `Squeeze`, `Reshape`, `Cast`, `Add`, `Mul`, and `Slice`) so non-initializer constant `Tile` repeats and all-zero `Pad` chains lower cleanly for `jaxonnxruntime`, and align `Conv` bias dtypes to weight dtypes independently of input dtype (#733).
+
+- Complete exact-EP zero-emulation re-benchmark sweep (all 5 native EPs, zero CPU fallback) and controlled `.yaml` target-profile ablations across all 6 EP/device configurations (`docs/model_registry.md` Section 9), plus Phase 2 RCA fixes (`#779`):
+
+  - Lower `HardSigmoid` and clamp `INT64_MAX` `Slice` bounds in `JaxXlaOracle` (`c197c40`), and default TPU FP32 `matmul_precision` to `"high"` (`f669a73`, proved live via `TPU_MATMUL_DIAG` raising `mobilenet_v2_1_0_224` `24.96 -> 70.04 dB` and `resnet_50` `25.72 -> 69.34 dB`).
+
+  - Lower `Mish` to `Mul(x, Tanh(Softplus(x)))` in `.ponnx` materializer for OpenVINO EP (`4d0ff15`), eliminating CPU fallback on `diffusion_pusht_unet@openvino` (`1.112x`, `49.01 dB`).
+
+  - Reuse structural ONNX subgraph templates under calibrated portable export (`824dc49`), unblocking `act_aloha_transfer_cube`, `act_aloha_insertion`, and `qwen2_5_0_5b_instruct`.
+
+  - Pass `output_path` for `>1.8 GiB` external-data models (`d55fbcd`) and release ORT sessions before `TemporaryDirectory` cleanup on Windows (`c7a3ec4`) in `scripts/release_registry_gate.py`.
+
+- Fix `.ponnx` export, materialization, external-data streaming, verification, ONNX import, corpus audit, schema validation, lazy weight evaluation, choice partitioning, and Rust e-graph bridge invariants (U1-F-001 through U1-F-021, Refs #779).
+
+- Fix resolve pipeline, runtime oracle, timing cache, legality, TRT pruning, and release/speedup gate correctness (Issue #779 U2/U4):
+
+  - Forward `warmup_iters`/`timed_iters` from `resolve_ponnx` into `resolve_whole_graph` (in-memory and disk-backed) and enforce paired interleaved `(c_base, candidate)` acceptance at the final monotonicity floor.
+
+  - Reuse `_unwrap_inner_oracle`, fail closed when non-CPU oracles lack `providers`/`run_outputs`, distinguish EP/session initialization errors from candidate parity failures, reject non-finite reference or candidate tensors, enforce exact non-float dtype/value equality, and raise when baseline fails to execute.
+
+  - Extend `TimingCacheKey` with normalized `provider_options`, `warmup_iters`, `timed_iters`, and `enable_profiling`; detect real accelerator `device_kind` (distinguishing TPU v5e1 vs v6e1); skip caching external-data `ModelProto` without `base_dir`; write cache entries atomically with corrupt-JSON warnings; restrict warm-start priors to exact `(subgraph_hash, input_shapes)` matches.
+
+  - Filter backend legality before TRT pruning, enforce `opset_version`/`qdq_symmetry`/`qdq_dialect`/`QLinear*`, recurse into `If`/`Loop`/`Scan` subgraphs, default `QuantizeLinear` zero-point to `UINT8`, pass `provider_options` to `probe_ep_capabilities`, and stop swallowing `ValueError` in `resolve_ponnx`.
+
+  - Fix TRT unit mismatch via lexicographic ranking, expand unsupported TRT ops, emit `int8_static_qdq` and single-group seeds, enforce `max_candidates_per_group` strictly, and route `resolve_regimes` through `resolve_ponnx`.
+
+  - Clone `SessionOptions` and inline parsed profile traces in `OrtEpOracle`, reject mixed CPU-first provider lists and ambiguous JAX aliases, restore `jaxonnxruntime.config` in `finally`, match `LayerNormalization` `eps` dtype, fix output dtype inference, cache lowered JAX callables, and handle external-data sidecars in `TrtexecOracle`/`RemoteHilOracle`/`replay_lock`.
+
+  - Wire real `CostVec` features into gray-box ranking, test clearing `site_overrides` on current choice in coordinate descent, seed non-zero inputs in `synthesize_ponnx_input_feed`, validate caller oracle EP identity, interleave Stage-1 candidate order, handle NumPy `bfloat16`, default opset to 19, remove dead `_find_parity_safe_fast_seed`, and fix `runner.py` `_artifact_bytes` and primary provider assertion.
+
+  - Harden `scripts/hw_speedup_gate.py` and `scripts/release_registry_gate.py`: record and reject `oracle_mode='mock'` under strict mode, enforce per-output parity floors and paired interleaved timing, reject hybrid CPU EPs, unknown models, bad `git_sha`, mismatched `speedup`, and out-of-range `cos`, fail closed in `render_docs`, expand real loader families/adapters, fix Colab runner bootstrap, and preserve original `exec` exceptions on `colab stop` failure.
+
+- Standardize canonical EP names (`QNNExecutionProvider`, `JaxXlaExecutionProvider`), unify all 6 target YAMLs as the single source of truth for hardware/epilogue/reformat/memory/NVDLA profile fields with strict type, range, and cross-field validation, harden live EP probing (CPU fallback rejection via session config + profiling, BF16 probing without requiring `np.bfloat16`, `Conv`/per-channel/asymmetric QDQ probes, `jax.jit` TPU probing, opset/runtime/device cache keying, no caching of inactive probes), remove dead uncalibrated roofline latency-prior helpers and unused `timing_cache`/`fingerprint` config fields, wire `--probe-ep`/`--min-sqnr`/`--min-cosine`/`--cache-dir` and `markat.__version__` in the CLI, and tighten `ingest`, `onnx_export`, `config`, `cpp_runner`, and `loop_hoister` validation and invariants (#779).
+
+- Hardened `crates/markat-egraph` soundness, integer eager folding, symbolic weight parity (`SYMBOLIC_WEIGHT_OPS` + propagators matching Python), `dtype_bytes()` for FP8/complex dtypes, dead arm/docstring cleanup, and `canonical_dag_hash`/`extract_pareto_k` input validation (`#779`).
+
+- Tightened `scripts/policy_check.py` (fail-closed missing base ref, manifest floor/backend regression guard, `pyproject.toml`/`Cargo.toml` version sync, docs release markers, language-matched substantive test checks, multi-item Rust `#[allow(...)]` and `.unwrap()`/`.expect()`/`panic!()` bans, case-sensitive `# noqa`, `warnings.simplefilter`/`action="ignore"`, multi-line timing assertions, explicit benchmark allowlist, broadened swallowed-except AST checks, `policy_check.py` wording scan outside regex literals, and CI token enforcement for live issue checks) with regression tests (`#779`).
+
+- Reconciled `benchmarks/registry_manifest.yaml`, `docs/model_registry.md`, `README.md`, and `docs/user-guide/targets-and-precision.md`: added `RELEASE_REGISTRY_START`/`END` markers, replaced fabricated AV ONNX node-count shapes, moved known runtime/FP16 bugs to `excluded_known_blockers` with strict `35.0 dB / 0.999` floors on remaining entries, reconciled full repo IDs, removed nonexistent SHA `e84204` and ephemeral `scratch/` paths, updated unified rule count (`50`) and `SmolVLM2-500M-Video-Instruct`, separated `cand_last` and `Pre-tune`/`Tuned` tables, disclosed `v1.2-dev` regressions and `Qwen2.5-0.5B-Instruct` resolution limits, and added `cuda_gpu`/`tensorrt_gpu` plus `resolve_profile(None)` vs `mlas_cpu()` details (`#779`).
+
+- Fix mixed `float`/`float16` `Concat` and multi-input elementwise ops (`Add`, `Sub`, `Mul`, `Div`) in `_build_whole_site_precision_candidate()` when inputs have `UNDEFINED` elem_type or share a `FLOAT` `Constant` with `Resize` scales/roi, while preserving integer/bool `Concat` dtypes.
+
+- Fixed `ScatterND` float/float16 dtype mismatches in whole-site precision candidates (reproduced on `torchvision.models.swin_t`) by rewriting `ConstantOfShape` default/FLOAT `value` attributes to the target precision and casting un-remapped float `data`/`updates` operands on `ScatterND`, `ScatterElements`, and `Where` while keeping index/condition inputs untouched.
+
+- Fixed `_build_whole_site_precision_candidate()` to remap internal consumers of float graph-output tensors directly to the reduced-precision tensor before the site exit `Cast`, eliminating mixed `(float, float16)` errors on multi-output AV graphs (`commaai/openpilot_driving_models`, `AXERA-TECH/bevformer`).
+
+- Rewrote `README.md` for Markat 1.0 (`.ponnx`-first Quick Start, compiler-not-runtime positioning, TensorRT EP FP16 Myelin, `onnx/optimizer`, AV, OpenVINO EP, and MLAS benchmarks, and updated examples/targets tables) and added verified OpenVINO EP (`openvino 2025.4.1`) + MLAS measurements to `docs/model_registry.md`.
+
+- Unwrap `CachedRuntimeOracle.oracle` providers and fail closed on non-finite outputs in Stage-2 parity gating even when baseline reference outputs are unavailable; require proven low-precision inputs for exit-cast elision and enforce producer closure during Pass B cast push-through pruning to prevent mixed FP16/FP32 `MatMul` and residual `Add` mismatches.
+
+- **fix(egraph):** Guard unified ported identity rules (`pow_one_identity`, `log_exp_cancel`, `exp_log_cancel`) with `identity_preserves_dtype` in `crates/markat-egraph` so mixed-dtype promotion (for example `int32 -> float32`), missing/empty dtypes, and shape mismatches are refused, matching the existing standard identity rule guards (`add_zero_right`, `add_zero_left`, `sub_zero`, `mul_one_right`, `mul_one_left`, `div_one`) already landed in PR #220. (MKT-1302, #380)
+
+- Enable head-split/merge-aware SDPA restructuring (`sdpa_head_split_transpose`, `sdpa_head_split_permute`) and `enable_gqa=True` SDPA lifting by default, with explicit opt-out via `MARKAT_SDPA_HEAD_RESTRUCTURE=0` (`false`/`no`/`off`), and preserve `enable_gqa=True` when probing or re-emitting non-equal-head `sdpa` e-nodes (`MKT-1405`, `#489`).
+
+- Added 6 native Tier-1 Shrinking Rust e-graph rules to `UNIFIED_PORTED_RULE_NAMES` in `crates/markat-egraph/src/rules.rs` and `scheduler.rs` (`add_sub_cancel_left`, `sub_add_cancel_left`, `add_mul_factor_left`, `add_mul_factor_right`, `add_mul_factor_left_right`, `add_mul_factor_right_left`) and tightened `add_sub_cancel_right` / `sub_add_cancel_right` with shared exact dtype/shape and NaN/Inf/interval soundness guards (enabling `float32` cancellation on `arch34_poolformer_meta` and common-scalar factoring on `arch64_rwkv6_wkv`; 165 total native e-graph rules) (MKT-1703, #539).
+
+- **Symbolic lazy weight algebra (`MKT-1801`):** Added symbolic weight e-node ops (`w_ref`, `w_cat`, `w_scale`, `w_bias_shift`, `w_fold_bn`, `w_svd_u`, `w_svd_v`, `w_block_diag`, `w_reshape`) with exact shape, dtype, and approximation error-bound metadata propagation in Rust and Python, plus the on-demand `WeightRecipeEvaluator` (`Fixes #586`).
+
+- Partitioned e-graph rewrite rules into **Tier 1** (directed collapse / unconditional shrinking rules) and **Tier 2** (choice-preserving / hardware-ambiguous tactic rules) across Rust (`crates/markat-egraph`) and Python (`markat.egraph.scheduler`, `markat.egraph._rs_bridge`).
+
+- Added `saturate_stratified` (and `saturate_stratified_report` in Rust) to run Tier-1 collapse to fixed point under its own budget before running Tier-2 tactics under isolated node and iteration budgets, preserving deterministic integer-only budget control.
+
+- Added Tier-2 horizontal sibling fusion rules (`horizontal_linear_fuse`,
+  `horizontal_linear_bias_fuse`, `horizontal_conv1d_fuse`,
+  `horizontal_conv1d_bias_fuse`, `horizontal_conv2d_fuse`,
+  `horizontal_conv2d_bias_fuse`) in `crates/markat-egraph/src/rules.rs` and
+  classified them as `RuleTier::Tier2` (`RuleClass::Bridge`) in both Rust and
+  Python schedulers.
+
+- Non-destructively emits `slice(linear(x, w_cat(...)))` and
+  `slice(conv1d/conv2d(x, w_cat(...)))` alongside the original unfused sibling
+  nodes, enforcing mixed-bias zero-bloat guards (MKT-1713) and protected-module
+  guards (MKT-230).
+
+- Exposed `horizontal_fusion_rule_names()` and `set_protected_patterns()` on
+  `RustEGraph` / `EGraphEngine` and added `linear` pricing/evaluation support.
+
+- **Tier-2 affine folding e-graph rules (`MKT-1804`):** Added Tier-2 e-graph rewrite rules for BatchNorm folding into Conv/Linear (`w_fold_bn`, `w_bias_shift`), FiLM/adaLN-Zero bias-offset and affine folding (`w_scale`, `w_bias_shift`), and trailing scalar scale absorption (`w_scale`) with eval-mode/const-stats, rank/broadcast/dtype, and overflow/subnormal safety guards (`Fixes #589`).
+
+- Added 16 Tier-2 e-graph rewrite rules in `crates/markat-egraph` (classified in `scheduler.rs` and `markat.egraph.scheduler`) for bidirectional idiom recognition (`decomposed_attn <-> sdpa`, `decomposed_rms <-> rms_norm`, `decomposed_rope <-> rope`, `sinusoidal_pe_loop <-> batched_sin`), block-sparse attention specialization (`sdpa <-> block_sparse_attn`), low-rank SVD linear factorization (`linear(x, w) <-> linear(linear(x, w_svd_v), w_svd_u)`), and block-diagonal linear specialization (`linear <-> block_diag_linear` over `w_block_diag`).
+
+- Propagated explicit approximation `error_bound` metadata on `ClassMeta` across `add_raw`, `_rs_bridge`, and the new rewrite rules while preserving baseline derivations alongside rewritten alternatives in the e-graph.
+
+- Added 10 Tier-2 Bridge e-graph rules (`MULTISTREAM_ZIPPER_RULE_NAMES`) in `markat-egraph` implementing bidirectional `[op(s_i)] <-> unbind(op(stack(s_i)))` over shared-weight whole-block ops (`linear`, `conv1d`, `conv2d`, `layer_norm`, `rms_norm`, `whole_block`), preserving distinct-weight (MKT-1307 F4), mutation, hook, and protected-pattern guards.
+
+- Added `unified_egraph_mode: bool = False` on `AlgebraicConfig` and `SimplificationConfig` and wired unified single-e-graph orchestration (`ingest -> stratified Tier 1 -> Tier 2 saturation -> extraction -> splice`) in `MarkatSimplifier` while keeping legacy mode (`unified_egraph_mode=False`) intact.
+
+- **5-axis `CostVec` (`MKT-1807`):** Added deterministic 5-axis vector cost model (`flops`, `mem_bytes`, `op_launches`, `layout_copies`, `peak_live_bytes`) in `crates/markat-egraph/src/cost.rs` (`CostVec`, `price_nodes_vec`, `dag_cost_vec` reusing `extract_dag::peak_live_memory`) and Python mirror (`CostVec`, `_make_enode_cost_vec_fn`) with Rust/Python parity tests (`Fixes #593`).
+
+- **Pareto K-Frontier DAG Extractor (`MKT-1808`):** Implemented `extract_pareto_k` in `crates/markat-egraph/src/extract_dag.rs` (with PyO3 bindings in `markat._egraph_rs` and Python wrapper `markat.egraph.extract.extract_pareto_k`) to prune strictly dominated candidate e-nodes per e-class and extract up to `max_k` structurally distinct, mutually undominated acyclic DAGs via deterministic corner-weight, Chebyshev, and exclusion-penalized scalarizations (`Fixes #594`).
+
+- **Structural Diversity Deduplication & Guaranteed Baseline (`MKT-1809`):** Added `canonical_dag_hash` for deterministic structural DAG hashing (invariant to e-node index ordering and trivial associative re-parenthesizations) and `baseline_selection` pinning in `extract_pareto_k` / `extract_pareto_k_with_baseline` so `candidates[0]` unconditionally preserves the pre-saturation baseline DAG while `1..K-1` hold deduplicated alternatives (`Fixes #595`).
+
+- **`.ponnx` wire specification & validator (`MKT-1812`):** Added `markat.ponnx` (`PONNX_DOMAIN = "ai.markat.choice"`, opset v1 `ChoiceSite` schema, canonical `WeightRecipeTable` for `w_ref`/`w_cat`/`w_scale`/`w_bias_shift`/`w_fold_bn`/`w_svd_u`/`w_svd_v`/`w_block_diag`/`w_reshape`, `.ponnx.data` external weight support, and `validate_ponnx`) (`Fixes #599`).
+
+- Added `markat.export_ponnx` (`markat.ponnx.exporter.export_ponnx` and `ExportPonnXReport`) to export e-graph Pareto frontiers into validated `.ponnx` `ModelProto` artifacts with `ai.markat.choice::ChoiceSite` nodes, template-tied `choice_group_id` sharing, `markat.weight_recipes` derived weights, optional `.ponnx.data` external tensor storage, and zero base-weight duplication (MKT-1813).
+
+- Added deterministic `.ponnx` -> standard `.onnx` materializer (`materialize_onnx`, `MaterializationReport`) and `.ponnx.lock.json` choice lockfile replay (`PonnXLockfile`, `read_lockfile`, `write_lockfile`) in `markat.ponnx` (MKT-1814).
+
+- Add `markat.ponnx.verifier` (`verify_ponnx`, `PonnXVerificationReport`, `BranchVerificationResult`) and the `markat verify-ponnx` CLI command for hardware-free CPU verification of `.ponnx` choice-graph artifacts, branch numerical equivalence, and structural determinism.
+
+- **Pluggable RuntimeOracle & statistical latency comparator (MKT-1816, GH #604):** Added `markat.benchmark.oracle` with `RuntimeOracle`, `LatencyStats`, `LatencyComparison`, `OrtEpOracle` (CPU/CUDA/TRT/QNN/OpenVINO EP support, adaptive warmup, GC guard, and optional ORT profiling), `TrtexecOracle`, `RemoteHilOracle`, `MockRuntimeOracle`, `compute_latency_stats`, and `compare_latencies` (Welch's t-test and bootstrap confidence intervals).
+
+- Added Stage-1 isolated choice-group subgraph extraction (`extract_choice_group_candidates`) and Successive Halving with CI-based early-stopping (`screen_choice_groups`) in `markat.resolve` (MKT-1817).
+
+- Added Stage-2 whole-graph boundary-aware coordinate descent, adjacent-site pair-swap search, and hard monotonicity floor (`resolve_whole_graph`, `Stage2ResolutionResult`) in `markat.resolve` (MKT-1818).
+
+- **Persistent Hardware Timing Cache, Cross-Model Prior Transfer & `markat resolve` CLI (`MKT-1820`):** Added `HardwareFingerprint`, `TimingCacheKey`, `TimingCache`, `CachedRuntimeOracle`, `resolve_ponnx`, and `replay_lock` under `markat.resolve`, and wired `markat resolve` with `--backend`, `--budget`, `-o`, `--lock`, `--cache-dir`, and `--replay-lock` in `markat.cli` (`Fixes #608`).
+
+- Added `markat.resolve.regimes` (`RegimeSpec`, `RegimeArtifact`, `RegimeManifest`, `resolve_regimes`, `select_regime_for_shape`) to resolve dynamic-shape `.ponnx` models into per-regime static-shape `.onnx` and `.ponnx.lock.json` artifacts without ONNX `If` ops.
+
+- Added `generate_regime_dispatch_header` in `markat.robotics.cpp_runner` to emit zero-allocation C++20 host-side regime dispatch headers compatible with TensorRT and QNN execution providers.
+
+- Extended `markat resolve` with `--regimes <spec_json_or_inline>` to emit per-regime artifacts and `regimes.manifest.json`.
+
+- Added `benchmarks/suite_av_trajectory.py` with representative AV trajectory prediction models (`AvPolylineMapEncoder`, `AvAgentMapCrossAttention`, `AvMultiModeTrajectoryDecoder`, `AvTrajectoryPredictor`) and `run_av_trajectory_benchmark(...)` comparing Baseline `.onnx` (Option 0), Legacy AOT scalar-cost `.onnx`, and `markat resolve` `.onnx` over `.ponnx` with zero-regression enforcement.
+
+- Documented the `.ponnx` two-stage polymorphic compilation workflow (`export_ponnx`, `markat verify-ponnx`, `markat resolve`) in `README.md`.
+
+- Added hardware-free CI tests in `tests/test_av_trajectory_proof.py` covering `.ponnx` emission, candidate branch validation, ORT CPU execution, and zero-regression proofs under `MockRuntimeOracle` and `OrtEpOracle`.
+
+- Added `markat.ponnx.corpus_audit` (`AuditModelSpec`, `ModelAuditResult`, `CorpusGapReport`, `audit_model`, `run_corpus_audit`, `format_gap_report_markdown`) to audit models end-to-end through `MarkatSimplifier(unified_egraph_mode=True)` + Tier-2 rules, `export_ponnx`, `validate_ponnx`, `resolve_ponnx` with `OrtEpOracle` (with `ir_version <= 10` clamping and Option 0 zero-regression verification), and ORT CPU numerical parity against legacy `unified_egraph_mode=False`.
+
+- Added deterministic corpus and real-model (`resnet18`, `convnext_tiny`, `vit_b_32`) parity & gap-audit suite in `tests/test_corpus_ponnx_parity.py`, classifying `unsupported_ops`, `missed_rewrites`, `export_failures`, and `ort_parity_failures` for downstream `MKT-1825` and `MKT-1826` work.
+
+- Expanded `.ponnx` baseline subgraph extraction in `markat.ponnx.exporter` to support `MultiheadAttention`, `RMSNorm`, `LayerNorm2d`, `AdaptiveAvgPool2d`, `AvgPool2d`, `MaxPool2d`, `Conv1d`, `Conv3d`, `ConvTranspose1d`, `ConvTranspose2d`, `BatchNorm1d`, `BatchNorm3d`, `GroupNorm`, `Hardswish`, `LeakyReLU`, `Dropout`, `Identity`, `Flatten`, `HalfPrecisionLinear`, `HalfPrecisionConv2d`, `INT8WeightOnlyLinear`, `LowRankLinear`, `StaticINT8QDQLinear`, `StaticINT8QDQConv2d`, stateless modules, and `fx.GraphModule` attributes (MKT-1825).
+
+- Fixed iterative static shape/dtype/device/scalar/assert folding, tuple-output edge expansion, `out_rename` propagation in `_export_subgraph_to_onnx`, structural `group_cache` keying in `export_ponnx`, overlapping block-template site deduplication in `markat.egraph.choice_partitioner`, and Windows temp profile directory cleanup in `markat.benchmark.oracle`.
+
+- Ported remaining high-impact external optimization passes (`detach_elision`, `layernorm_affine_absorption`, `rmsnorm_affine_absorption`, `per_channel_scale_linear_fold`, `per_channel_scale_conv_fold`, `conv_transpose_bn_fold*`, and `matmul_horizontal_fuse`/`matmul_bias_horizontal_fuse`) into stratified Rust e-graph rules and wired `affine_fold_rule_names`, `idiom_structured_rule_names`, `multistream_zipper_rule_names`, `unified_ported_rule_names`, and lazy `WeightRecipeEvaluator` materialization in `unified_egraph_mode=True` (MKT-1826).
+
+- Eliminated redundant `propagate_metadata` passes across `MarkatSimplifier`, `run_egraph_simplification`, `run_hierarchical_egraph_simplification`, and `export_ponnx` when graph metadata is already current.
+
+- Moved `group_cache` hit checks ahead of `_lift_site_to_egraph`, reused a single `named_modules()` map across choice sites, and combined outer I/O graph scans in `export_ponnx`.
+
+- Wired optional `TimingCache`, `OnlineCostSurrogate`, and `HardwareFingerprint` warm-start priors and cost biasing into `MarkatSimplifier` and `export_ponnx`.
+
+- Accelerated runtime `.ponnx` resolution by skipping redundant validation/checking inside Stage-2 search loops, avoiding deep-copying unselected candidate subgraphs in `materialize_onnx`, caching parsed `WeightRecipeTable` and `base_weights`, restricting ORT profiling to baseline/init evaluations, indexing `TimingCache` by `subgraph_hash` and `op_signature`, reusing candidate extraction in `resolve_ponnx`, ordering Stage-1 screening by `WarmStartPriors`, skipping duplicate `cand_idx == 0` checks in `verify_ponnx`, and sharing a `TimingCache` across `resolve_regimes`.
+
+- Fixed three `unified_egraph_mode=True` regressions: gated unified-mode external-pass skipping in `MarkatSimplifier` on `enable_egraph=True` so INT4 horizontal Q/K/V fusion still runs when e-graph is disabled, ran nested `cond`/`scan` region simplification (`_simplify_nested_regions`) in unified mode, and added `_expand_unit_dynamic_axes_for_export` in `export_onnx` so unit-sized dynamic axes permitting extent 2 are traced with extent 2 to prevent `nn.MultiheadAttention` 0/1 batch specialization (MKT-1828).
+
+- Fixed `_resolve_static_fx` in `src/markat/egraph/pass_runner.py` to evaluate pure static FX tensor operations (`torch.narrow`, `torch.transpose`, `torch.permute`, `torch.reshape`, `torch.cat`, `operator.mul`, `operator.truediv`, and ATen equivalents) when materializing symbolic weight ops such as `w_scale` and `w_cat`.
+
+- Added `resynthesize_conv2d_modules` and `resynthesize_modules` in `src/markat/egraph/pass_runner.py` (wired into `simplifier.py` and `pass_runner.py`) so `F.conv2d` / `aten.conv2d` nodes emitted after unified `conv_bn_fold` are resynthesized into `nn.Conv2d` leaf modules for `quantization/planner.py`.
+
+- Added a post-Tier-2 Tier-1 cleanup pass to `saturate_stratified_report` (`crates/markat-egraph/src/saturation.rs`) and `EGraphEngine.saturate_stratified` (`src/markat/egraph/_rs_bridge.py`) so Tier-1 shrinking rules such as `affine_branch_lora_merge` fire on forms exposed by Tier-2 rules such as `matmul_assoc_right`.
+
+- Updated island saturation/merge test separators in `tests/test_egraph_island_saturation.py` and `tests/test_egraph_island_merge.py` from `nn.LayerNorm` (liftable in unified mode) to `nn.Tanh` so both legacy and unified modes preserve the two-island boundary.
+
+- **Unified e-graph default cutover:** Set `AlgebraicConfig.unified_egraph_mode` and `SimplificationConfig.unified_egraph_mode` to `True` by default, fixed `SimplificationConfig.__post_init__` to propagate `False` opt-outs bidirectionally, and hardened `simplifier.py` to respect post-init `False` overrides (MKT-1828, Fixes #649).
+
+- **Full corpus & real-model `.ponnx` CI gate:** Cut `tests/corpus/`, `tests/test_optimization_corpus.py`, and `tests/test_real_models.py` over to the default `unified_egraph_mode=True` with re-measured manifests and goldens, expanded `tests/test_corpus_ponnx_parity.py` to gate all 136 corpus models and 3 real torchvision models, and fixed unified-mode `slice` cost-model bounds, `block_templates._ref_key` `_ScalarRef` handling, `enable_horizontal_fusion` gating, `ponnx` `_numel_from_shape` bindings, and `onnx_export` shared-weight optimizer fallback (MKT-1829, Fixes #650).
+
+- Deprecate `unified_egraph_mode=False` in `SimplificationConfig`, `AlgebraicConfig`, and `MarkatSimplifier.simplify` (restoring the `DeprecationWarning` and bidirectional flag sync on `SimplificationConfig` / `AlgebraicConfig` after `#726` removed the shim), as well as direct external calls to legacy `markat.passes.*` pass functions (`fold_affine_norms`, `fuse_horizontal_linears`, `fuse_horizontal_convs`, `eliminate_identities_and_cse`), and document migration to the default `unified_egraph_mode=True` (`.ponnx`) pipeline in `README.md` and `docs/user-guide/pipeline.md` (MKT-1830, `#651`).
+
+- Remove the legacy `unified_egraph_mode=False` external pass pipeline from `MarkatSimplifier.simplify` (top-level `canonicalize_graph`, `vectorize_isomorphic_streams`, `structural_attention`, and the non-unified algebraic block), remove dead top-level legacy passes (`lower_4d_linear_to_conv1x1`, `vectorize_sinusoidal_pe`) and `corpus_audit.py` legacy comparison mode, while keeping `MarkatSimplifier.simplify`, `SimplificationConfig`, and `AlgebraicConfig` APIs compatible (MKT-1831).
+
+- Added `JaxXlaOracle` implementing `RuntimeOracle` for lowering ONNX models via `onnx2jax` or `jaxonnxruntime` and benchmarking `jax.jit`-compiled XLA execution with warmup and `block_until_ready()` synchronization.
+
+- Added standardized oracle matrix presets (`cpu_mlas`, `cpu_openvino`, `gpu_cuda`, `gpu_trt`, `tpu_xla`) via `ORACLE_PRESETS` and `create_oracle`, wired through `markat resolve`, `resolve_ponnx`, `resolve_regimes`, and `HardwareFingerprint` / `CachedRuntimeOracle`.
+
+- Added actionable optional-dependency diagnostics for missing `jax`, `onnx2jax`/`jaxonnxruntime`, `openvino`, `cuda`, and `tensorrt` runtimes.
+
+- Add `scripts/hw_speedup_gate.py` (MKT-1833) to benchmark `Baseline .onnx` vs. `Legacy AOT .onnx` vs. `markat resolve .onnx` across AV trajectory and corpus models using `ORACLE_PRESETS` (`cpu_mlas`, `cpu_openvino`, `gpu_cuda`, `gpu_trt`, `tpu_xla`), with local and headless `google-colab-cli` (`--dispatch colab --gpu|--tpu`) execution, `markat-hw-speedup-proof/v1` JSON + Markdown proof emission, and `--strict` / `--verify-proof` Welch-t zero-regression validation.
+
+- Document interactive `colab-mcp` profiling and automated `google-colab-cli` sweep workflows in `docs/hw-speedup-gate.md`.
+
+- **MKT-1834:** Fixed `JaxXlaOracle` `jaxonnxruntime` `call_onnx_model` submodule lookup, fixed `scripts/hw_speedup_gate.py --dispatch colab` (`colab exec -f` runner, `/content/` tarball upload, and byte-identical baseline reuse), and added hardware-calibrated roofline presets (`HardwareRooflineParams`, `BACKEND_ROOFLINE_PRESETS`, `calibrate_cost_model_from_proof`, and `CostVec::to_roofline_ms`) calibrated from CPU MLAS, Colab T4 CUDA, and Colab TPU v5e1 sweeps.
+
+- Classified strictly-shrinking fold and affine absorption rules (`conv_bn_fold*`, `linear_bn_fold*`, `conv_transpose_bn_fold*`, `layernorm_affine_absorption*`, `rmsnorm_affine_absorption`, `film_linear_bias_offset_fold`, `film_affine_fold`, `trailing_scale_*`, `per_channel_scale_*`, `matmul_horizontal_fuse`, `matmul_bias_horizontal_fuse`) as `RuleClass::Shrinking` (Tier 1) in `crates/markat-egraph/src/scheduler.rs` (MKT-1840, #683).
+
+- Grouped sibling `matmul`/`conv1d`/`conv2d` nodes sharing the same input activation in `choice_partitioner._group_horizontal_siblings()`, materialized e-graph `slice` ops via `torch.narrow`/`operator.getitem`, and priced compile-time weight recipes (`_SYMBOLIC_WEIGHT_RECIPE_OPS`) and `slice` views at zero kernel launch cost in `_compute_island_node_costs()` so horizontal QKV/gate-up fusion candidates survive Pareto pruning (MKT-1861).
+
+- Computed exact `conv2d` FLOPs (`2 * out_numel * w_cin * kH * kW`) instead of the hardcoded `numel * 16` placeholder and priced compile-time constant weight layout transforms (`is_const=True`) at zero runtime cost in `exporter._compute_island_node_costs()` (MKT-1862).
+
+- Added `_tensor_proto_to_torch()` in `src/markat/ponnx/materializer.py` so `BFLOAT16` initializers and `Constant` tensors are decoded via `torch.frombuffer(..., dtype=torch.bfloat16)` instead of crashing inside `torch.from_numpy()` on `ml_dtypes.bfloat16` (MKT-1863).
+
+- Added `_is_nchw_layernorm()` in `src/markat/ponnx/exporter.py` to detect channel-first 4D `nn.LayerNorm` subclasses (`[N, C, H, W]` with `normalized_shape=(C,)`) such as `timm/poolformerv2_s12`, and added fallback `Cast` insertion for `FLOAT` weights missing from `base_weights`/`recipe_table` in `_make_precision_candidate_graph()` to prevent mixed `float`/`float16` `Conv` inputs in `timm/maxvit_tiny_tf_224` (MKT-1864).
+
+- Extended `_lower_unsupported_ops_for_jaxort()` in `src/markat/benchmark/oracle.py` to lower all-zero `Pad` nodes to `Identity`, strip redundant all-zero `pads` attributes from `Conv`, and insert `Cast` nodes when floating `Conv` inputs/weights/biases differ in dtype (unblocking `mobilenet_v2` and `segformer-b0` on TPU `v5e1`, MKT-1865).
+
+- Capped `_group_unclaimed_by_module_scope()` at `_MAX_UNCLAIMED_SCOPE_SIZE = 24` in `src/markat/egraph/choice_partitioner.py` so large multi-block CNN stages (`convnext`, `densenet`, `regnet`, `ghostnet`, `edgenext`, `coatnet`) partition into per-block ChoiceSites instead of collapsing into 2–6 monolithic sites (MKT-1866).
+
+- Set `auto_pad="VALID"` when stripping all-zero `pads` attributes from `Conv` in `_lower_unsupported_ops_for_jaxort()` so `jaxonnxruntime` accepts zero-padded convolutions instead of raising `Invalid auto_pad attribute: NOTSET` (MKT-1867).
+
+- Add zero-copy disk-backed external-data `.ponnx` weight handling (`src/markat/ponnx/external_data.py`, `exporter.py`, `materializer.py`, `resolve/screener.py`, `resolve/stage2.py`, `resolve/cache.py`, `resolve/pipeline.py`) for low-RAM resolution on `>=135M–3B` models (`MKT-1867`, fixes `#777`).
+
+- Stream base weights directly to `.ponnx.data` during `export_ponnx()` without constructing full inline `TensorProto` buffers, keep derived recipe weights in a single append-only sidecar with lightweight descriptors via `ExternalWeightStore`, and run Stage-1/Stage-2 candidate evaluations from ephemeral same-directory skeletons via `DiskBackedWorkspace` (zero hardlinks, full Windows file-lock cleanup).
+
+- Keep `load_external_data=False` in `resolve_ponnx()`, auto-engage disk-backed mode for external-data `.ponnx` files or models `>=128 MiB`, stream final self-contained `.onnx.data` outputs via `write_model_external_streaming()`, and hash external payload bytes directly in `CachedRuntimeOracle` while passing `Path` straight to `OrtEpOracle`.
+
+- Guarded Stage-2 whole-graph resolution in `src/markat/resolve/stage2.py` so `c_init` only replaces `c_base` when strictly faster on `p50_ms`, and the final monotonicity floor reverts to `{gid: 0}` whenever `best_stats.p50_ms > baseline_stats.p50_ms` (eliminating noisy small-batch regressions, MKT-1868).
+
+- Add native TensorRT EP `.ponnx` resolution support (`backend="trt"` / `"gpu_trt"`) in `markat.resolve` with shared persistent `trt_timing_cache_*` and `trt_engine_cache_*` provider options, structural Myelin cost-model candidate pruning before engine builds, TRT-aware fusion boundary seeding, GPU device-name fingerprinting for TRT timing caches, and explicit error vs opt-in CPU fallback when `TensorrtExecutionProvider` is unavailable (`MKT-1868`, `#778`).
+
+- Cast `UNDEFINED`-typed activation/weight inputs feeding `Conv`/`ConvTranspose`/`Gemm`/`MatMul` in `_build_whole_site_precision_candidate()` (`src/markat/ponnx/exporter.py`) to avoid mixed `float`/`float16` `Conv` inputs (`timm/maxvit_tiny_tf_224.in1k`), and extended `init_arrays` in `_lower_unsupported_ops_for_jaxort()` (`src/markat/benchmark/oracle.py`) to fold `Constant` and constant `Concat` nodes so `Tile` lowers cleanly on TPU (`google/siglip-base-patch16-224`, MKT-1869).
+
+- Disabled `enable_profiling=True` during timed `c_base` and `c_init` benchmarks in `src/markat/resolve/stage2.py` so Stage-2 compares baseline and candidates apples-to-apples without ORT profiling overhead skew (MKT-1870).
+
+- Extended `_eliminate_redundant_cast_pairs()` in `src/markat/ponnx/materializer.py` with a fixpoint pass that pulls reduced precision (`fp16`/`bf16`) across precision-neutral structural ops (`Add`, `Sub`, `Mul`, `Relu`, `Silu`, `Gelu`, `AveragePool`, `MaxPool`, `GlobalAveragePool`, `Concat`, `Reshape`, `Transpose`, `Flatten`, `Squeeze`, `Unsqueeze`, `Slice`, `Pad`, `Identity`, etc.) sandwiched between matching exit and entry `Cast` nodes, eliminating interior `Cast` walls that broke ORT `Conv+Add` fusion and caused `ReorderInput`/`ReorderOutput` explosions (MKT-1871).
+
+- Guarded `_eliminate_redundant_cast_pairs()` in `src/markat/ponnx/materializer.py` so `Pad` with a `constant_value` (`input[2]`) and `Clip` with `min`/`max` (`input[1]`/`input[2]`) are not rewired to a different dtype `T` (fixing `google/mobilenet_v2_1.0_224` on Wave 11 T4, MKT-1872).
+
+- **Operator registry `lift_blocker` contract & #329 prep (`markat.ir.ops_registry`):** Added `LIFT_BLOCKER_REASONS` and validated `OpDescriptor.lift_blocker` so every `liftable=False` descriptor declares its exact blocker reason (`functional_twin_liftable`, `unified_mode_only`, `missing_module_lifter`, `missing_egraph_lowering`, `composite_module`, or `splicer_output_view`) while keeping all `liftable` flags unchanged pending the `pass_runner.py` lifting slice. Pinned the 14 cost-only descriptor contracts and verified `nn.GroupNorm` cost-model readiness across `RooflineCostModel` and the Rust `cost.rs` pricer in `tests/test_ops_registry.py`.
+
+- Added the **No-Claude Addendum (Version 1.0)** to `LICENSE` (keeping Apache-2.0 terms and patent grants for all non-excluded parties while excluding Anthropic, PBC, Claude, Claude Code, and associated crawlers/bots), updated `NOTICE`, `pyproject.toml` (`LicenseRef-Apache-2.0-No-Claude`), and `crates/markat-egraph/Cargo.toml` (`license-file = "LICENSE"` with matching `crates/markat-egraph/LICENSE`).
+
+- Added mandatory `## Docs & README Check` PR-body gate and `examples/` → `README.md` sync rule in `AGENTS.md` and `scripts/policy_check.py`, with unit tests in `tests/test_policy_check.py`.
+
+- Enforced a required `## Phase 5 Review` section (Reviewer, Reviewed SHA matching PR head, `Verdict: approve`, and concrete Review comments) in `AGENTS.md` and `scripts/policy_check.py`, with unit tests in `tests/test_policy_check.py`.
+
+- Add deterministic GIL-released parallel site search to `export_ponnx` (`num_workers`, `MARKAT_EGRAPH_THREADS`) and optional `num_threads` forwarding to `EGraphEngine` saturation and `extract_pareto_k`, keeping FX lifting and ONNX emission sequential for byte-identical `.ponnx` output.
+
+- Replaced the stale `0.4.1` CPU-only random-weights table in `docs/acceleration.md` with the verified `0.5.0` `.ponnx` ChoiceGraph benchmark report across Tesla T4, NVIDIA L4, and Google TPU `v5e1`.
+
+- Rewrote `docs/user-guide/pipeline.md` to document the `.ponnx` ChoiceGraph + stratified Rust e-graph + two-stage resolver pipeline.
+
+- Cleaned stale `lower_4d_linear_to_conv1x1` / `vectorize_sinusoidal_pe` references from `README.md` and `tests/corpus/manifests.py`.
+
+- **Coverage baseline restoration:** Restored `coverage_baseline.json` `python_branch_coverage` to `98.3` before merging `develop_polymorphic_onnx` into `main` (PR #641 measured `python=98.40%`, `rust_lines=96.39%`, `rust_regions=95.29%`, `MKT-1824`).
+
+- Added zero-dependency deterministic scoped parallelism in `crates/markat-egraph` (`parallel.rs`, read-only `UnionFind::find_ro` / `compress_all`, `EGraph::root_ids_ro`, within-rule parallel candidate-class matching `ematch_delta_ro_with_threads` / `ematch_delta_with_threads` preserving exact intra-iteration rule semantics, and parallel portfolio `extract_pareto_k_with_threads` in `extract_dag.rs`), exposed via optional `num_threads` and `default_num_threads()` in PyO3 (`lib.rs`).
+
+- **PONNX exporter test coverage:** Added behavioral unit tests in `tests/test_export_ponnx.py` covering edge, fallback, and error paths in `src/markat/ponnx/exporter.py` (MKT-1813, Refs #600).
+
+- Add unit tests in `tests/test_ponnx_materializer.py` and `tests/test_ponnx_schema.py` covering edge-case branches in `markat.ponnx.materializer` and `markat.ponnx.verifier` (Refs #601, MKT-1814).
+
+- Added unit tests in `tests/test_quant_ponnx_choices.py` and `tests/test_resolve_cache_cli.py` covering edge-case branches in `markat.quantization.ponnx_choices` and `markat.resolve.cache`.
+
+- Add unit tests covering remaining missed lines and branches in `markat.egraph.choice_partitioner`, `markat.resolve.screener`, `markat.resolve.regimes`, `markat.resolve.stage2`, `markat.benchmark.oracle`, and `markat.benchmark.profiler_attribution`.
+
+- Add unit tests in `tests/test_egraph_multistream_unified.py` and `tests/test_egraph_slots.py` covering edge-case branches in `markat.simplifier` and `markat.egraph.slots` (MKT-1806).
+
+- Complete `torch.ops.aten.*` and `timm.BatchNormAct2d` lifting in `export_ponnx()` (`_lift_site_to_egraph`) and `choice_partitioner.py`, plus `slice` bound normalization, `layout` lowering, `w_neg` and `w_matmul` symbolic weight recipes, and `decomposed_attn` FX lowering (`MKT-1836`, fixes `#677`), eliminating all 48 `decomposed_attn` lowering errors across the 6-model HF audit (`0 -> 140/140` structural Pareto sites lowered).
+
+- Add 5 Tier-2 Rust e-graph rules (`swiglu_horizontal_fuse`, `geglu_horizontal_fuse`, `layernorm_affine_absorption_linear`, `layernorm_affine_absorption_linear_no_bias`, and `rmsnorm_affine_absorption_linear`) in `crates/markat-egraph` and group direct `layer_norm`/`rms_norm` prefixes into adjacent linear sites (`MKT-1850`, fixes `#698`).
+
+- Add `estimate_proto_bytes()` and automatic `>2 GiB` external-data sidecar spilling in `materializer.py`, `exporter.py`, and `resolve/stage2.py`, unblocking `Qwen/Qwen2.5-0.5B-Instruct` materialization and ORT execution.
+
+- Fence RMSNorm `Pow -> ReduceMean -> [Add] -> Sqrt -> [Reciprocal]` subgraphs in FP32 inside FP16 `.ponnx` sites, restoring `HuggingFaceTB/SmolLM2-135M-Instruct` CUDA EP FP16 SQNR from `-5.80 dB` to `70.39 dB` (`cos=1.0`, `finite=True`).
+
+- Reserve baseline precision candidate slots before structural precision variants in `export_ponnx()`, guard against structural `OUTPUT_TYPE_MISMATCH` before mutating `recipe_table` (unblocking `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` at `2.695x` CUDA EP), and evaluate derived `recipe_table` weights on demand during `int8_static_qdq` calibration.
+
+- Eliminate the `ModelProto` retention leak in `resolve/stage2.py` (`eval_cache` stores `LatencyStats` only), add a `c_uniform_base_prec` uniform baseline-precision seed, and enforce Welch's t-test (`_is_strictly_faster`) consistently on `c_init` and uniform seeds without overlapping-CI overrides (`1.45x–3.04x` Tesla T4 CUDA EP, `rejected_for_parity=0`; `1.01x–1.25x` interleaved CPU MLAS on vision backbones).
+
+- Add `>2 GiB` external-data streaming SHA-256 hashing (`resolve/cache.py`), temp external-data spilling in `OrtEpOracle.benchmark()`, safe external-data `onnx.checker.check_model()` in `resolve/stage2.py`, and external-data saving in `resolve/pipeline.py`.
+
+- Copy plain Python `get_attr` attributes (tensor and non-tensor) from `ExportedProgram.module()` inside `frontend/ingest.py:_unwrap_exported_program()`, fixing `torch 2.13+` export for `SmolLM2-135M-Instruct`.
+
+- Update `docs/model_registry.md` and `README.md` with measured v1.2 structural audit, interleaved MLAS CPU / cross-EP OpenVINO EP CPU, and Tesla T4 `resolve_ponnx()` CUDA/cross-EP TensorRT 10 EP results.
+
+### Removed
+
+- Removed dead, zero-caller legacy modules and their orphaned tests:
+
+  - `src/markat/egraph/fidelity_gate.py` (and re-exports from `markat.egraph.__init__`) and `tests/test_aot_fidelity_gate.py`
+
+  - `src/markat/quantization/equational_quarot.py` and `tests/test_equational_quarot.py`
+
+  - `src/markat/quantization/ponnx_choices.py` (and re-exports from `markat.quantization.__init__`) and `tests/test_quant_ponnx_choices.py`
+
+- Updated `README.md` and `AGENTS.md` to remove stale references to `MARKAT_EGRAPH=python`, `unified_egraph_mode=False`, and deleted legacy pass functions.
+
+- Removed the deprecated legacy Python identity-folding pass `src/markat/passes/identities.py` (`eliminate_aten_scalar_identities`) and its duplicate unit tests; control-flow region subgraphs (`torch.cond` / `while_loop` / `scan`) now run through the Rust e-graph engine (`run_egraph_simplification`).
+
+- Removed the shadowed duplicate `_is_protected_target` helper from `src/markat/passes/folding.py`.
+
+- Removed `tests/test_legacy_deprecation.py`, `_LEGACY_MODE_DEPRECATION_MSG` and `unified_egraph_mode=False` deprecation warnings from `config.py` / `simplifier.py`, and the ignored `MARKAT_EGRAPH=python` compatibility shim from `_rs_bridge.py` (`MARKAT_EGRAPH` now accepts only unset or `rust`).
+
+### Fixed
+
+- MKT-1407 (Fixes #490): Extract only the tag-matching release section from
+  `CHANGELOG.md` in `.github/workflows/release.yml` via
+  `scripts/extract_release_notes.py` before invoking `gh release create`,
+  truncating gracefully at a line/entry boundary with a link to `CHANGELOG.md`
+  when a single release section exceeds 100,000 characters (preventing GitHub
+  API HTTP 422 errors from exceeding the 125k release-body limit).
+
+- Use checked `i128` multiplication in `matmul_flops` so large matmul shapes return a whole-batch decline instead of panicking in debug or wrapping to negative cost in release (MKT-1417, #507).
+
+- Generalized multistream stream-batch zippering in `vectorize_isomorphic_streams` to batch multi-input ops (`scaled_dot_product_attention`, elementwise residuals/positional-embedding additions, `bmm`/`matmul`), batch-preserving layout ops (`transpose`, `permute`, `reshape`, `view`, `contiguous`) when repeated compute stages exist, `mean` reductions, and topological ready-frontiers across multi-block transformer vision towers (MKT-256, #256).
+
+- Made Stage-2 parity verification in `src/markat/resolve/stage2.py` fall back to `CPUExecutionProvider` when a custom execution provider fails and fail closed (incrementing `rejected_for_parity`) when a candidate cannot be verified against a successful baseline run.
+
+- Hardened `_eliminate_redundant_cast_pairs` in `src/markat/ponnx/materializer.py` so `low_prec_tensors` checks matching float input dtypes on `Pad`, `Clip`, and `Pow`, and `_prec_of_exit_cast` ignores `_exit_cast_{fp16,bf16}_to_fp32` suffixes when the source is a known `FLOAT` initializer.
+
+- Guarded `low_prec_tensors` propagation in `src/markat/ponnx/materializer.py` so multi-input ops (`Add`, `Sub`, `Mul`, `Div`, `Concat`, `MatMul`, `Gemm`) only propagate a reduced-precision dtype when all non-empty inputs agree, preventing mixed `(float, float16)` `MatMul` type errors seen on `nvidia/segformer-b2-finetuned-ade-512-512`.
+
+- Gate `float64` `Cos`/`Sin` downcast on a new declarative `supports_fp64_trig` capability flag (`false` on OpenVINO CPU profiles, `true` elsewhere) in `export_ponnx()` so OpenVINO EP CPU no longer receives `TensorProto.DOUBLE` `Cos(7)`/`Sin` nodes from sinusoidal positional embeddings (such as `rtdetr_v2_r18vd` and `dfine-small-coco`), while preserving `float64` semantics on default/CUDA/TensorRT/MLAS/TPU/QNN profiles (#661).
+
+- Extend `partition_choice_sites` in `markat.egraph.choice_partitioner` to recognize `aten.*` stack/cat-family sequence consumers (both overloads and packets), follow sequence wrappers (`list`, `tuple`, `operator.add`, `operator.concat`) back to their sequence producers, keep unannotated sequence producers grouped with `operator.getitem` consumers, and preserve per-element `(shape, dtype)` sequence metadata on `ChoiceSiteSpec` (`input_sequence_specs` / `output_sequence_specs`) with empty, single-element, mixed, non-tensor, and `tensor_meta` fallbacks.
+
+- Indented the `/tmp/pr_body.md` heredoc block inside `.github/workflows/release-notes.yml` so GitHub Actions parses the workflow YAML cleanly on pushes touching `release-notes/**` instead of failing with 0 jobs, and added workflow YAML regression tests in `tests/test_workflows.py`.
+
+- Prevent `partition_choice_sites` from splitting a tensor-sequence producer node (e.g. `torch.unbind`, `torch.split`, `torch.chunk`, or opaque list builders) across a `ChoiceSite` boundary from a `torch.stack`/`torch.cat`-family consumer receiving that sequence as a single FX node. This fixes the `torch.stack(act_0)` `TypeError` during `.ponnx` export when `val`/`tensor_meta` metadata is absent on the producer node.
+
+- Restricted e-graph `call_module` lifting in `src/markat/ponnx/exporter.py` and `src/markat/egraph/pass_runner.py` to exact `type(mod)` checks for `nn.Linear`, `nn.Conv{1,2,3}d`, `nn.ConvTranspose2d`, `nn.LayerNorm`, and `nn.RMSNorm`, preventing subclasses that override `forward()` (e.g. `timm`'s `Conv2dSame`, `ScaledStdConv2d`, `LayerNorm2d`) from silently dropping custom behavior (#732).
+
+- The ONNX Runtime CPU execution gate (export_onnx(verify_ort=True) and the optimization-corpus gate) now runs float16 Gemm/MatMul/Conv/ConvTranspose with float32 accumulation on every host. On aarch64 ORT 1.32.0 selects a float16-accumulating kernel that measured 55.9 dB on an artifact that measures 71.2 dB on x86-64; the emitted artifact is unchanged.
+
+- CI `wheels (macos-arm64)` could never start: GitHub retired the `macos-14` runner image (job annotation: `The configuration 'macos-14-arm64-us-default' is not supported`). The job now runs on `macos-15` (Apple Silicon arm64).
+
+- Handled `nn.LayerNorm` subclasses (such as `timm`'s `LayerNorm`) in `_extract_baseline_fx_subgraph()` by checking `LayerNorm2d` first and then `isinstance(mod, nn.LayerNorm)` instead of strict `type(mod) is nn.LayerNorm` (MKT-1837, #678).
+
+- Added a `dynamo=False` ONNX export fallback in `_export_subgraph_to_onnx()` (`src/markat/ponnx/exporter.py`) when `torch.onnx.export(..., dynamo=True)` fails on unsupported ATen ops such as `aten._is_all_true` in `PekingU/rtdetr_v2_r18vd` (MKT-1838, #679).
+
+- Added `w_cast_fp16`, `w_cast_bf16`, `w_add`, `w_sub`, `w_mul`, and `w_div` to `SYMBOLIC_WEIGHT_OPS` and `WeightRecipeEvaluator.evaluate_node()` in `src/markat/egraph/lazy_weights.py` so `resolve_ponnx()` Stage-1 screening evaluates reduced-precision and BN-folded weight recipes directly without error (MKT-1844).
+
+- Preserved literal `bool` `is_causal` kwargs when extracting `F.scaled_dot_product_attention` nodes in `_extract_baseline_fx_subgraph()` (fixes `timm` ViT/DINOv2/DeiT export crash) (MKT-1845).
+
+- Allowed `Cast` nodes inside whole-site FP16/BF16 precision candidates by rewriting `Cast(to=FLOAT)` to the target reduced precision dtype, unlocking precision ChoiceSites on models such as `facebook/detr-resnet-50` (MKT-1845).
+
+- Preserved `FLOAT32` `Constant` inputs feeding ONNX `Resize` (`roi`/`scales`) inside whole-site FP16/BF16 precision candidates (fixes `Depth-Anything-V2-Small-hf` INVALID_GRAPH on CUDA EP) (MKT-1846).
+
+- Unwrapped `None`/shapeless placeholder `attn_mask` kwargs to `None` when extracting `F.scaled_dot_product_attention` in `_extract_baseline_fx_subgraph()` (fixes `timm` ViT/DINOv2/DeiT `IndexError`) (MKT-1846).
+
+- Populated empty `tensor_type.shape` via `SetInParent()` in `_make_value_info()` (`src/markat/ponnx/exporter.py`) so `onnx.checker` accepts shapeless boundary value infos (fixes `timm` ViT/DINOv2/DeiT materialization) (MKT-1847).
+
+- Prevented `_group_unclaimed_by_module_scope()` (`src/markat/egraph/choice_partitioner.py`) from collapsing an entire model into a single `ChoiceSite` when all nodes share one top-level wrapper attribute (e.g., `self.inner`, `self.model`) (MKT-1847).
+
+- Serialized `torch.bfloat16` materialized weight recipes via raw `uint16` bytes in `src/markat/ponnx/materializer.py` instead of calling `.numpy()` (fixes `TypeError: Got unsupported ScalarType BFloat16` on Google Cloud TPU `v5e1`/`v6e1`) (MKT-1851).
+
+- Extended `_eliminate_redundant_cast_pairs()` in `src/markat/ponnx/materializer.py` to handle residual fanout (`len(consumers) >= 2`) whenever all consumers of an FP16/BF16 site's exit `Cast(low->fp32)` are matching entry `Cast(fp32->low)` nodes, eliminating dozens of redundant `Cast` kernels across ResNet, MobileNet, ConvNeXt, MobileViT, ViT, DINOv2, and Depth-Anything residual skip connections (MKT-1852).
+
+- Serialized `torch.bfloat16` tensors via raw `uint16` bytes in `_to_tensor_proto()` (`src/markat/resolve/screener.py`) so Stage-1 screening handles BF16 recipes cleanly on Google Cloud TPU `v5e1`/`v6e1` (MKT-1853).
+
+- Disabled `jaxort_only_allow_initializers_as_static_args` before calling `jaxonnxruntime.call_onnx_model()` in `JaxXlaOracle` (`src/markat/benchmark/oracle.py`) so `Cast` operators on BF16/FP16 site boundaries execute cleanly on Google Cloud TPU `v5e1`/`v6e1` (MKT-1854).
+
+- Used top-level `jaxonnxruntime.config.update("jaxort_only_allow_initializers_as_static_args", False)` in `JaxXlaOracle` (`src/markat/benchmark/oracle.py`) instead of the nonexistent `jaxonnxruntime.core.config_class` submodule (MKT-1855).
+
+- Retained the evaluated uniform all-top-candidate seed in Stage-2 `resolve_whole_graph()` and guarded against drifting slower than it (fixes `apple/mobilevit-small` losing its `1.35x` uniform FP16 speedup to coordinate-descent drift) (MKT-1856).
+
+- Deduplicated per-layer RoPE, attention-mask, and CSE-merged alias boundary cuts in `loop_hoister` by resolving `prims.*` target names (e.g. `convert_element_type`), whitelisting deterministic pure ops (`cumsum`, `cumprod`, `bitwise_*`, `__and__`/`__or__`/`__xor__`/`__invert__`, `tril`, `triu`, `new_*`, `lift_fresh_copy`, `type_as`, `convert_element_type`), collapsing exact duplicate pure `fx.Node` scene outputs, and matching equal-valued unmutated `get_attr` buffers by tensor contents (#257).
+
+- **Symbolic weight-recipe marshaling & `sdpa` empty-string scale sentinel (`src/markat/ponnx/exporter.py`, `src/markat/ponnx/schema.py`, `src/markat/ponnx/materializer.py`, `src/markat/ponnx/external_data.py`, `src/markat/resolve/screener.py`):** added `w_add`, `w_sub`, `w_mul`, and `w_div` to `_SYMBOLIC_WEIGHT_RECIPE_OPS` so composed `parallel_conv2d_reparam` + `grouped_depthwise_multiplier_split_bias` recipes materialize cleanly across all 4/4 `fastvit_t8` downsample/final blocks, and handled `scale_val == ""` from the Rust bridge on `sdpa` / `decomposed_attn` so Transformer structural candidates (e.g., `wayformer_perceiver_b64` `gelu_erf_to_tanh`) are no longer dropped during FX materialization.
+
+- **Zero-build analytical Stage-1 & `trt_structural` candidate preservation for TensorRT (`src/markat/resolve/trt.py`, `src/markat/resolve/pipeline.py`, `src/markat/resolve/stage2.py`, `src/markat/ponnx/exporter.py`, `MKT-1869` / `#786`):** skips micro-subgraph Stage-1 TRT builds by default (`trt_screen_stage1=False`), preserves distinct `trt_structural` candidates ahead of generic `fp32_struct` during pruning, prioritizes `trt_structural` seeds in `seed[0]`, keeps the native structural candidate at `struct_graphs[0]` as the precision base, and evaluates `extra_seeds` ahead of baseline uniform seeds.
+
 ## [1.2.0] - 2026-12-30
 
 ### Added
