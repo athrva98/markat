@@ -119,6 +119,9 @@ def test_valid_inline_ponnx_and_all_recipe_ops() -> None:
             "r_bf16": WeightRecipe(op="w_cast_bf16", inputs=("w_base",)),
             "r_int8_q": WeightRecipe(op="w_quant_int8", inputs=("w_base",), params={"axis": 0, "qdq_safe": True}),
             "r_int8_s": WeightRecipe(op="w_quant_int8_scale", inputs=("w_base",), params={"axis": 0, "qdq_safe": True}),
+            "r_dw_slice": WeightRecipe(op="w_dw_slice", inputs=("w_base",), params={"m_idx": 0, "mult": 2}),
+            "r_conv_pad_sum": WeightRecipe(op="w_conv_pad_sum", inputs=("w_base", "r_ref")),
+            "r_conv_add_identity": WeightRecipe(op="w_conv_add_identity", inputs=("w_base",), params={"groups": 1}),
         }
     )
     assert set(WEIGHT_RECIPE_OPS) == {r.op for r in all_ops_table.recipes.values()}
@@ -134,7 +137,7 @@ def test_valid_inline_ponnx_and_all_recipe_ops() -> None:
     assert report.valid is True
     assert report.ponnx_version == PONNX_VERSION
     assert report.choice_site_count == 1
-    assert report.weight_recipe_count == 20
+    assert report.weight_recipe_count == 23
     assert report.external_tensor_count == 0
     assert report.issues == ()
 

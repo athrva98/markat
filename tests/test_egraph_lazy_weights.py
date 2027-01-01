@@ -56,6 +56,9 @@ def test_symbolic_weight_ops_vocabulary() -> None:
         "w_cast_bf16",
         "w_quant_int8",
         "w_quant_int8_scale",
+        "w_dw_slice",
+        "w_conv_pad_sum",
+        "w_conv_add_identity",
     }
     assert SYMBOLIC_WEIGHT_OPS == expected
     for op in expected:
@@ -561,6 +564,10 @@ def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
     cid_a2 = eg.add(ENode("w_ref", (), ("a2",)), w_a)
     cid_bias = eg.add(ENode("w_ref", (), ("bias",)), _w_meta((8,), "torch.float32", 0.0))
     cid_delta = eg.add(ENode("w_ref", (), ("delta",)), _w_meta((8,), "torch.float32", 0.0))
+    w_c3 = _w_meta((8, 8, 3, 3), "torch.float32", 0.0)
+    w_c1 = _w_meta((8, 8, 1, 1), "torch.float32", 0.0)
+    cid_c3 = eg.add(ENode("w_ref", (), ("c3",)), w_c3)
+    cid_c1 = eg.add(ENode("w_ref", (), ("c1",)), w_c1)
 
     cases: list[tuple[ENode, list[ClassMeta]]] = [
         (ENode("w_cat", (cid_a, cid_a2), (0,)), [w_a, w_a]),
@@ -582,6 +589,9 @@ def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
         (ENode("w_cast_bf16", (cid_a,), ()), [w_a]),
         (ENode("w_quant_int8", (cid_a,), (0,)), [w_a]),
         (ENode("w_quant_int8_scale", (cid_a,), (-1,)), [w_a]),
+        (ENode("w_dw_slice", (cid_c3,), (0, 2)), [w_c3]),
+        (ENode("w_conv_pad_sum", (cid_c3, cid_c1), ()), [w_c3, w_c1]),
+        (ENode("w_conv_add_identity", (cid_c3,), (1,)), [w_c3]),
     ]
     seen_ops = {"w_ref"}
     expected_entries: list[tuple[ENode, int, ClassMeta]] = []

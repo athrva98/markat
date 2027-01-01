@@ -387,3 +387,116 @@ def test_screener_skips_trivial_single_candidate_group() -> None:
     assert res.winner_choices == {"g_single": 0}
     assert res.rankings == {"g_single": [0]}
     assert res.rounds_run == {"g_single": 0}
+
+
+def test_lazy_weight_new_ops_exhaustive_guard_and_eval_branches() -> None:
+    """Cover every validation/conflict guard for w_dw_slice, w_conv_pad_sum, and w_conv_add_identity."""
+    from markat.ponnx.external_data import ExternalWeightStore
+    from markat.ponnx.schema import WeightRecipeTable
+    from markat.resolve.screener import _recipe_to_enode_and_inputs
+
+    m4 = ClassMeta(shape=(8, 8, 3, 3), dtype=torch.float32, is_const=True)
+    m4_small = ClassMeta(shape=(8, 8, 1, 1), dtype=torch.float32, is_const=True)
+    m4_dyn = ClassMeta(shape=(8, 8, "k", 3), dtype=torch.float32, is_const=True)
+    m4_even = ClassMeta(shape=(8, 8, 2, 2), dtype=torch.float32, is_const=True)
+    m4_ch_mismatch = ClassMeta(shape=(4, 8, 3, 3), dtype=torch.float32, is_const=True)
+    m2 = ClassMeta(shape=(8, 8), dtype=torch.float32, is_const=True)
+
+    # w_dw_slice meta guards
+    assert propagate_weight_meta(ENode("w_dw_slice", (0, 1), (0, 2)), [m4, m4]).conflict is not None
+    assert propagate_weight_meta(ENode("w_dw_slice", (0,), (0,)), [m4]).conflict is not None
+    assert propagate_weight_meta(ENode("w_dw_slice", (0,), (0, 1)), [m4]).conflict is not None
+    assert propagate_weight_meta(ENode("w_dw_slice", (0,), (0, 2)), [m2]).conflict is not None
+    assert propagate_weight_meta(ENode("w_dw_slice", (0,), (0, 2)), [ClassMeta(shape=("c", 1, 3, 3), dtype=torch.float32, is_const=True)]).conflict is not None
+
+    # w_conv_pad_sum meta guards
+    assert propagate_weight_meta(ENode("w_conv_pad_sum", (0,), ()), [m4]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_pad_sum", (0, 1), ()), [None, m4]).shape is None  # type: ignore[list-item]
+    assert propagate_weight_meta(ENode("w_conv_pad_sum", (0, 1), ()), [m2, m4]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_pad_sum", (0, 1), ()), [m4, m4_ch_mismatch]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_pad_sum", (0, 1), ()), [m4_dyn, m4_small]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_pad_sum", (0, 1), ()), [m4_even, m4_small]).conflict is not None
+
+    # w_conv_add_identity meta guards
+    assert propagate_weight_meta(ENode("w_conv_add_identity", (0, 1), (1,)), [m4, m4]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_add_identity", (0,), (0,)), [m4]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_add_identity", (0,), ()), [m4]).shape == (8, 8, 3, 3)
+    assert propagate_weight_meta(ENode("w_conv_add_identity", (0,), (1,)), [m2]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_add_identity", (0,), (1,)), [m4_dyn]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_add_identity", (0,), (1,)), [m4_even]).conflict is not None
+    assert propagate_weight_meta(ENode("w_conv_add_identity", (0,), (2,)), [m4]).conflict is not None
+
+    # Evaluator arity guards
+    w3 = torch.randn(8, 8, 3, 3)
+    ev = WeightRecipeEvaluator({"w": w3})
+    with pytest.raises(ValueError, match="w_dw_slice requires 1 operand"):
+        ev.evaluate_node(ENode("w_dw_slice", (0,), (0,)), lambda _i: w3)
+    with pytest.raises(ValueError, match="w_conv_pad_sum requires exactly 2 operands"):
+        ev.evaluate_node(ENode("w_conv_pad_sum", (0,), ()), lambda _i: w3)
+    with pytest.raises(ValueError, match="w_conv_add_identity requires exactly 1 operand"):
+        ev.evaluate_node(ENode("w_conv_add_identity", (0, 1), (1,)), lambda _i: w3)
+    with pytest.raises(ValueError, match="expects 4D weight"):
+        ev.evaluate_node(ENode("w_conv_add_identity", (0,), (1,)), lambda _i: torch.randn(8, 8))
+
+    # Screener & external_data recipe marshaling for w_dw_slice and w_conv_add_identity
+    en_dw, _ = _recipe_to_enode_and_inputs(
+        WeightRecipe(op="w_dw_slice", inputs=("w",), params={"m_idx": 1, "mult": 2}), [w3]
+    )
+    assert en_dw.attrs == (1, 2)
+    en_id, _ = _recipe_to_enode_and_inputs(
+        WeightRecipe(op="w_conv_add_identity", inputs=("w",), params={"groups": 1}), [w3]
+    )
+    assert en_id.attrs == (1,)
+
+    table = WeightRecipeTable(
+        recipes={
+            "dw_s": WeightRecipe(op="w_dw_slice", inputs=("w",), params={"m_idx": 1, "mult": 2}),
+            "id_c": WeightRecipe(op="w_conv_add_identity", inputs=("w",), params={"groups": 1}),
+        }
+    )
+    ws = ExternalWeightStore(helper.make_graph([], "g", [], []), base_weights={"w": w3})
+    t_dw = ws.evaluate_recipe_tensor("dw_s", table)
+    t_id = ws.evaluate_recipe_tensor("id_c", table)
+    assert torch.equal(t_dw, w3[1::2])
+    assert t_id.shape == w3.shape
+
+
+def test_trt_qdq_helpers_scan_subgraphs_and_ignore_bad_json() -> None:
+    """onnx_has_explicit_qdq checks nested graph-list attributes and ignores malformed metadata."""
+    from markat.resolve.trt import onnx_has_explicit_qdq, ponnx_has_int8_qdq_candidates
+
+    sub_q = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "s", "z"], ["q"])],
+        "sub_q",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("q", TensorProto.INT8, [1, 4])],
+    )
+    sub_dq = helper.make_graph(
+        [helper.make_node("DequantizeLinear", ["q", "s", "z"], ["y"])],
+        "sub_dq",
+        [helper.make_tensor_value_info("q", TensorProto.INT8, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    site_node = make_choice_site_node(
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[sub_q, sub_dq],
+        candidate_meta=[{}, {}],
+        inputs=["in0"],
+        outputs=["out0"],
+    )
+    # Corrupt one metadata entry to confirm malformed JSON is skipped safely.
+    meta_attr = next(a for a in site_node.attribute if a.name == "candidate_meta_json")
+    meta_attr.strings[0] = b"{not-valid-json"
+    model = helper.make_model(
+        helper.make_graph(
+            [site_node],
+            "nested_qdq",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert onnx_has_explicit_qdq(model) is True
+    assert ponnx_has_int8_qdq_candidates(model) is True
