@@ -806,7 +806,6 @@ def profile_onnx_trt(
     model_key: str = "",
     fp16_enable: bool = True,
     int8_enable: bool | None = None,
-    layer_norm_fp32_fallback: bool = False,
     warmup_iters: int = 5,
     profile_iters: int = 10,
     nsys_sqlite_path: Path | str | None = None,
@@ -823,10 +822,7 @@ def profile_onnx_trt(
     import torch
 
     if int8_enable is None:
-        try:
-            wants_int8 = _onnx_file_has_qdq(path)
-        except Exception:
-            wants_int8 = False
+        wants_int8 = _onnx_file_has_qdq(path)
     else:
         wants_int8 = bool(int8_enable)
 
@@ -848,8 +844,6 @@ def profile_onnx_trt(
     effective_int8 = bool(wants_int8 and getattr(builder, "platform_has_fast_int8", False))
     if effective_int8:
         config.set_flag(trt.BuilderFlag.INT8)
-    if layer_norm_fp32_fallback:
-        config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
 
     profile = builder.create_optimization_profile()
     tensor_bufs: dict[str, torch.Tensor] = {}
@@ -921,7 +915,7 @@ def profile_onnx_trt(
     reformat_pct = (100.0 * reformat_ms / total_layer_ms) if total_layer_ms > 0.0 else 0.0
     memcpy_bytes = sum(k.memcpy_bytes for k in kernels if k.is_memcpy)
     launch_count = sum(k.count for k in kernels if not k.is_memcpy)
-    findings = classify_trt_bottlenecks(merged_layers, kernels, fp16_enabled=fp16_enable)
+    findings = classify_trt_bottlenecks(merged_layers, kernels, fp16_enabled=effective_fp16)
 
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
     cc_str = ""

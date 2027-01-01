@@ -504,7 +504,7 @@ def test_lazy_weights_branch_coverage_and_evaluator_cache() -> None:
     assert torch.equal(no_tok_1, w_1d)
 
 
-def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
+def test_propagate_weight_meta_all_23_ops_and_parity() -> None:
     w_a = _w_meta((8, 4), "torch.float32", 0.0)
     w_b = _w_meta((4, 6), "torch.float32", 0.0)
     w_bcast = _w_meta((1, 4), "torch.float32", 0.0)
@@ -551,7 +551,7 @@ def test_propagate_weight_meta_all_20_ops_and_parity() -> None:
     assert qs.shape == (4,) and qs.dtype == "torch.float32"
     assert "shape conflict:" in (propagate_weight_meta(ENode("w_quant_int8_scale", (0,), (5,)), [w_a]).conflict or "")
 
-    # Cross-language parity with Rust e-graph engine across all 20 ops
+    # Cross-language parity with Rust e-graph engine across all 23 ops
     if not rust_extension_available():
         return
     eg = make_egraph()

@@ -184,7 +184,8 @@ def adjust_trt_providers_for_model(
                 opts["trt_int8_enable"] = True
                 raw_ec = opts.get("trt_engine_cache_path")
                 if raw_ec:
-                    qdq_ec = Path(str(raw_ec)) / "qdq"
+                    base_ec = Path(str(raw_ec))
+                    qdq_ec = base_ec if base_ec.name == "qdq" else (base_ec / "qdq")
                     qdq_ec.mkdir(parents=True, exist_ok=True)
                     opts["trt_engine_cache_path"] = str(qdq_ec)
             else:
@@ -221,7 +222,8 @@ def ponnx_has_int8_qdq_candidates(model: ModelProto) -> bool:
         )
         if cands_attr is not None:
             for cand_g in cands_attr.graphs:
-                if any(n.op_type in ("QuantizeLinear", "DequantizeLinear") for n in cand_g.node):
+                has_q, has_dq = _graph_qdq_ops(cand_g)
+                if has_q and has_dq:
                     return True
     return False
 
@@ -660,12 +662,6 @@ def _extract_structural_precision_indices(
                 and parsed.get("precision_source") == "structural"
             ):
                 best_struct = idx
-            elif (
-                target_precision == "fp16"
-                and best_trt_struct is None
-                and parsed.get("trt_structural")
-            ):
-                best_trt_struct = idx
             elif best_base is None and parsed.get("precision") == target_precision:
                 best_base = idx
         picked = best_struct if best_struct is not None else (
@@ -688,12 +684,10 @@ def extract_trt_boundary_seeds(
     """Build TRT-aware fusion boundary seeds for Stage-2 whole-graph resolution.
 
     Emits deduplicated seeds in priority order:
-    1. Lowest-cost structural Myelin seed per group.
-    2. Structural + ``fp16`` seed (when structural variants exist).
-    3. Structural + ``int8_static_qdq`` seed (when structural variants exist).
-    4. Structural FP32 seed (e.g. ``dwsplit`` / ``reparam``).
-    5. Uniform baseline ``fp16`` seed.
-    6. Uniform baseline ``int8_static_qdq`` seed.
+    1. Pure ``trt_structural`` FP32 seed (e.g. ``dwsplit`` / ``reparam`` / ``gelu_tanh``).
+    2. Structural + ``fp16`` and structural + ``int8_static_qdq`` seeds (when present).
+    3. Lowest-cost structural Myelin seed per group within allowed candidates.
+    4. Uniform baseline ``fp16`` and ``int8_static_qdq`` seeds.
     """
     if not candidates_by_group:
         return []

@@ -1993,16 +1993,9 @@ def _materialize_candidate_fx(
         elif op == "gelu":
             res = sub_graph.call_function(F.gelu, (_emit(refs[0]),))
         elif op == "gelu_tanh":
-            x_v = _emit(refs[0])
-            x2 = sub_graph.call_function(operator.mul, (x_v, x_v))
-            x3 = sub_graph.call_function(operator.mul, (x2, x_v))
-            cx3 = sub_graph.call_function(operator.mul, (x3, 0.044715))
-            inner = sub_graph.call_function(operator.add, (x_v, cx3))
-            scaled = sub_graph.call_function(operator.mul, (inner, 0.7978845608028654))
-            th = sub_graph.call_function(torch.tanh, (scaled,))
-            one_p = sub_graph.call_function(operator.add, (th, 1.0))
-            half_x = sub_graph.call_function(operator.mul, (x_v, 0.5))
-            res = sub_graph.call_function(operator.mul, (half_x, one_p))
+            from markat.egraph.pass_runner import emit_gelu_tanh_fx
+
+            res = emit_gelu_tanh_fx(sub_graph, _emit(refs[0]))
         elif op == "silu":
             res = sub_graph.call_function(F.silu, (_emit(refs[0]),))
         elif op == "hardswish":
@@ -5429,7 +5422,7 @@ def export_ponnx(
         candidates_graphs: list[GraphProto]
         candidate_meta: list[dict[str, Any]]
         site_recipes: dict[str, WeightRecipe] = {}
-        struct_graphs: list[tuple[GraphProto, list[float], set[str]]] = []
+        struct_graphs: list[tuple[GraphProto, dict[str, Any], list[float], set[str]]] = []
         used_struct_template = False
 
         if use_calib_stats and cache_key in struct_template_cache:
@@ -5466,8 +5459,9 @@ def export_ponnx(
                     )
                     remapped_s_weights = {weight_remap.get(w, w) for w in s_tmpl_weights}
                     candidates_graphs.append(remapped_s_graph)
-                    candidate_meta.append(dict(s_tmpl_meta))
-                    struct_graphs.append((remapped_s_graph, list(s_tmpl_cv), remapped_s_weights))
+                    s_meta_copy = dict(s_tmpl_meta)
+                    candidate_meta.append(s_meta_copy)
+                    struct_graphs.append((remapped_s_graph, s_meta_copy, list(s_tmpl_cv), remapped_s_weights))
                 used_struct_template = True
 
         if not used_struct_template:
@@ -5597,16 +5591,6 @@ def export_ponnx(
                             candidates_graphs.append(cand_graph)
                             cv_list = [float(x) for x in cand.cost_vec]
                             trt_tags = _cand_trt_tags(cand)
-                            if trt_tags:
-                                struct_graphs.insert(
-                                    trt_struct_insert_idx,
-                                    (cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys())),
-                                )
-                                trt_struct_insert_idx += 1
-                            else:
-                                struct_graphs.append(
-                                    (cand_graph, cv_list, set(base_w_names) | set(site_recipes.keys()))
-                                )
                             meta_entry: dict[str, Any] = {
                                 "is_baseline": False,
                                 "cost_vec": cv_list,
@@ -5625,6 +5609,16 @@ def export_ponnx(
                                         SurrogateCostVec(*cand.cost_vec)
                                     )
                                 )
+                            if trt_tags:
+                                struct_graphs.insert(
+                                    trt_struct_insert_idx,
+                                    (cand_graph, meta_entry, cv_list, set(base_w_names) | set(site_recipes.keys())),
+                                )
+                                trt_struct_insert_idx += 1
+                            else:
+                                struct_graphs.append(
+                                    (cand_graph, meta_entry, cv_list, set(base_w_names) | set(site_recipes.keys()))
+                                )
                             candidate_meta.append(meta_entry)
                         except (ValueError, RuntimeError):
                             continue
@@ -5636,7 +5630,7 @@ def export_ponnx(
             if use_calib_stats and (not struct_graphs or base_w_names == lifted.weight_names):
                 tmpl_struct_list = [
                     (s_g, dict(s_m), list(s_cv), set(s_w))
-                    for (s_g, s_cv, s_w), s_m in zip(struct_graphs, candidate_meta[1:])
+                    for s_g, s_m, s_cv, s_w in struct_graphs
                 ]
                 struct_template_cache[cache_key] = (
                     base_graph,
@@ -5650,14 +5644,14 @@ def export_ponnx(
             # Always emit precision candidates on base_graph first so structural
             # alternatives can never starve FP16/BF16/INT8; if slots remain and
             # a structural candidate exists, also emit precision on that variant.
-            prec_sources: list[tuple[str, GraphProto, list[float], set[str]]] = [
-                ("baseline", base_graph, list(candidate_meta[0]["cost_vec"]), set(base_w_names)),
+            prec_sources: list[tuple[str, GraphProto, dict[str, Any], list[float], set[str]]] = [
+                ("baseline", base_graph, candidate_meta[0], list(candidate_meta[0]["cost_vec"]), set(base_w_names)),
             ]
             if struct_graphs:
-                s_graph, s_cv, s_weights = struct_graphs[0]
-                prec_sources.append(("structural", s_graph, list(s_cv), s_weights))
+                s_graph, s_meta, s_cv, s_weights = struct_graphs[0]
+                prec_sources.append(("structural", s_graph, s_meta, list(s_cv), s_weights))
 
-            for src_label, src_graph, src_cv, src_weights in prec_sources:
+            for src_label, src_graph, src_meta, src_cv, src_weights in prec_sources:
                 if len(candidates_graphs) >= effective_max_k:
                     break
                 site_act_ranges = act_ranges
@@ -5713,9 +5707,11 @@ def export_ponnx(
                             "precision": prec,
                             "precision_source": src_label,
                             "cost_vec": prec_cv,
-                            "exact": True,
+                            "exact": bool(src_meta.get("exact", True)),
                             "expansions": 0,
                         }
+                        if src_label == "structural" and src_meta.get("trt_structural"):
+                            prec_meta["trt_structural"] = src_meta["trt_structural"]
                         if portable:
                             prec_meta["dialect"] = (
                                 _struct_precision_dialects.get(prec, f"{prec}_struct")

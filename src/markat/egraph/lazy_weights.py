@@ -1009,7 +1009,7 @@ class WeightRecipeEvaluator:
                 raise ValueError("w_dw_slice requires 1 operand and (m_idx, mult) attrs")
             m_idx, mult = int(node.attrs[0]), int(node.attrs[1])
             w = eval_child(node.args[0])
-            if w.ndim not in (1, 4) or mult < 2 or m_idx < 0 or m_idx >= mult or w.shape[0] % mult != 0:
+            if w.ndim not in (1, 4) or mult < 2 or m_idx < 0 or m_idx >= mult or w.shape[0] <= 0 or w.shape[0] % mult != 0:
                 raise ValueError(f"w_dw_slice invalid shape {tuple(w.shape)} or (m_idx={m_idx}, mult={mult})")
             return w[m_idx::mult].detach().contiguous().clone()
 
@@ -1020,8 +1020,13 @@ class WeightRecipeEvaluator:
             w2 = eval_child(node.args[1]).to(dtype=w1.dtype, device=w1.device)
             if w1.ndim != 4 or w2.ndim != 4 or w1.shape[:2] != w2.shape[:2]:
                 raise ValueError(f"w_conv_pad_sum incompatible shapes {tuple(w1.shape)} vs {tuple(w2.shape)}")
-            tkh = max(int(w1.shape[2]), int(w2.shape[2]))
-            tkw = max(int(w1.shape[3]), int(w2.shape[3]))
+            kh1, kw1, kh2, kw2 = int(w1.shape[2]), int(w1.shape[3]), int(w2.shape[2]), int(w2.shape[3])
+            if any(d <= 0 or d % 2 == 0 for d in (kh1, kw1, kh2, kw2)):
+                raise ValueError(
+                    f"w_conv_pad_sum requires positive odd kernel sizes, got {(kh1, kw1)} and {(kh2, kw2)}"
+                )
+            tkh = max(kh1, kh2)
+            tkw = max(kw1, kw2)
 
             def _center_pad(t: torch.Tensor) -> torch.Tensor:
                 kh, kw = int(t.shape[2]), int(t.shape[3])
@@ -1041,7 +1046,7 @@ class WeightRecipeEvaluator:
             if w.ndim != 4:
                 raise ValueError(f"w_conv_add_identity expects 4D weight, got {w.ndim}D")
             out_c, in_c_per_g, kh, kw = (int(d) for d in w.shape)
-            if kh % 2 == 0 or kw % 2 == 0 or out_c != in_c_per_g * groups:
+            if groups < 1 or kh <= 0 or kw <= 0 or kh % 2 == 0 or kw % 2 == 0 or out_c != in_c_per_g * groups:
                 raise ValueError(
                     f"w_conv_add_identity invalid kernel/groups for shape {tuple(w.shape)}, groups={groups}"
                 )

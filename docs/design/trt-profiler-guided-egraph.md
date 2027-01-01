@@ -43,6 +43,6 @@ All three native Rust e-graph winners ran strictly FP16 (`qdq=False`, `int8_laye
 | Model | Probe | Layer (ms) | Speedup vs FP16 | SQNR (dB vs CPU FP32) | Cosine | IMMA/INT8 Tactic Layers | Parity Gate Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `wayformer_perceiver_b64` | `gelu_erf_to_tanh` + calibrated `int8_static_qdq` | `3.922` | `1.014x` | `34.64` | `0.999830` | `8` (`sm75_xmma_gemm_i8f32_i8i32_f32`, `turing_int8_i8816cudnn_int8`) | Rejected (`< 35.0 dB` floor) |
-| `fastvit_t8` | `uniform_int8` probe | — | — | — | — | — | TRT 10 CASK engine build failed; dropped safely |
+| `fastvit_t8` | `uniform_int8` probe | — | — | — | — | — | TRT 10 serialized engine build failed (`fastvit_t8_uniform_int8.onnx`); dropped safely |
 
 *(Full 74-model / 5-EP exact-EP registry proof is regenerated separately in the `v1.3.0` release PR.)*

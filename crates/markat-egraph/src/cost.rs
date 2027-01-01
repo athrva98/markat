@@ -1352,8 +1352,9 @@ fn price_one_inner(
             (1.0, 0.0, out_bytes)
         }
         "conv2d" => {
-            let out_bytes = arg_shapes
-                .first()
+            let out_bytes = shape_at(0)
+                .ok()
+                .or_else(|| arg_shapes.first())
                 .and_then(|s| numel(s).ok())
                 .map_or(0.0, |n| n as f64 * dt);
             let mut launches = 1.0;

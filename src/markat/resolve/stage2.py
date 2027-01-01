@@ -1518,17 +1518,18 @@ def _resolve_whole_graph_disk_backed(
         fp16_fb = _build_fp16_bisect_fallback(
             seed, c_base, group_ids, group_prec_map, allowed_candidates_by_group
         )
-        if fp16_fb is not None and remaining > 1:
+        if fp16_fb is not None:
             fb_key = _config_key(group_ids, fp16_fb)
             if fb_key in bisect_probe_cache:
-                fb_ok = bisect_probe_cache[fb_key]
-            else:
+                if bisect_probe_cache[fb_key]:
+                    bisect_base = fp16_fb
+            elif remaining > 1:
                 bisect_probes_used += 1
                 remaining -= 1
                 fb_ok = bool(_probe_parity_path(dict(fp16_fb), {}))
                 bisect_probe_cache[fb_key] = fb_ok
-            if fb_ok:
-                bisect_base = fp16_fb
+                if fb_ok:
+                    bisect_base = fp16_fb
         cand, cand_overrides, used = _find_parity_safe_fast_seed_with_site_overrides(
             seed,
             bisect_base,
@@ -2225,17 +2226,18 @@ def resolve_whole_graph(
         fp16_fb = _build_fp16_bisect_fallback(
             seed, c_base, group_ids, group_prec_map, allowed_candidates_by_group
         )
-        if fp16_fb is not None and remaining > 1:
+        if fp16_fb is not None:
             fb_key = _config_key(group_ids, fp16_fb)
             if fb_key in bisect_probe_cache:
-                fb_ok = bisect_probe_cache[fb_key]
-            else:
+                if bisect_probe_cache[fb_key]:
+                    bisect_base = fp16_fb
+            elif remaining > 1:
                 bisect_probes_used += 1
                 remaining -= 1
                 fb_ok = bool(_probe_parity_mem(dict(fp16_fb), {}))
                 bisect_probe_cache[fb_key] = fb_ok
-            if fb_ok:
-                bisect_base = fp16_fb
+                if fb_ok:
+                    bisect_base = fp16_fb
         cand, cand_overrides, used = _find_parity_safe_fast_seed_with_site_overrides(
             seed,
             bisect_base,

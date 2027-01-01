@@ -1065,3 +1065,76 @@ def test_trt_qdq_helpers_adjust_providers_and_disk_backed_analytical_stage1(
     assert res_db.stage1_result.rounds_run == {}
 
 
+def test_adjust_trt_providers_qdq_idempotent_and_strict_fp16_structural_pick(tmp_path: Path) -> None:
+    """Calling adjust_trt_providers_for_model twice does not nest /qdq/qdq; strict fp16 skips FP32 trt_structural."""
+    from markat.resolve.trt import (
+        _extract_structural_precision_indices,
+        adjust_trt_providers_for_model,
+        ponnx_has_int8_qdq_candidates,
+    )
+
+    qdq_m = _make_model(
+        [
+            helper.make_node("QuantizeLinear", ["x", "s", "z"], ["q"]),
+            helper.make_node("DequantizeLinear", ["q", "s", "z"], ["y"]),
+        ]
+    )
+    base_cache = tmp_path / "ec"
+    p1 = adjust_trt_providers_for_model(
+        [("TensorrtExecutionProvider", {"trt_int8_enable": True, "trt_engine_cache_path": str(base_cache)})],
+        qdq_m,
+    )
+    p2 = adjust_trt_providers_for_model(p1, qdq_m)
+    assert Path(p1[0][1]["trt_engine_cache_path"]).name == "qdq"
+    assert Path(p2[0][1]["trt_engine_cache_path"]) == Path(p1[0][1]["trt_engine_cache_path"])
+
+    # _extract_structural_precision_indices("fp16") must NOT pick an FP32 trt_structural candidate.
+    dummy = _make_model([helper.make_node("Relu", ["x"], ["y"])])
+    node = make_choice_site_node(
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[dummy.graph, dummy.graph, dummy.graph],
+        candidate_meta=[
+            {"is_baseline": True},
+            {"trt_structural": "gelu_erf_to_tanh", "exact": False},
+            {"precision": "fp16", "precision_source": "baseline"},
+        ],
+        inputs=["in0"],
+        outputs=["out0"],
+    )
+    pm = helper.make_model(
+        helper.make_graph(
+            [node],
+            "pm_strict_fp16",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert _extract_structural_precision_indices(pm, "fp16") == {"g0": 2}
+    assert _extract_structural_precision_indices(pm, None) == {"g0": 1}
+
+    # ponnx_has_int8_qdq_candidates requires Q AND DQ in a candidate (not just Q alone).
+    q_only = _make_model([helper.make_node("QuantizeLinear", ["x", "s", "z"], ["q"])])
+    q_node = make_choice_site_node(
+        site_id="s0",
+        choice_group_id="g0",
+        candidates=[dummy.graph, q_only.graph],
+        candidate_meta=[{}, {}],
+        inputs=["in0"],
+        outputs=["out0"],
+    )
+    pm_q_only = helper.make_model(
+        helper.make_graph(
+            [q_node],
+            "pm_q_only",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    assert ponnx_has_int8_qdq_candidates(pm_q_only) is False
+
+

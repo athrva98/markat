@@ -437,6 +437,12 @@ def test_lazy_weight_new_ops_exhaustive_guard_and_eval_branches() -> None:
         ev.evaluate_node(ENode("w_conv_add_identity", (0, 1), (1,)), lambda _i: w3)
     with pytest.raises(ValueError, match="expects 4D weight"):
         ev.evaluate_node(ENode("w_conv_add_identity", (0,), (1,)), lambda _i: torch.randn(8, 8))
+    with pytest.raises(ValueError, match="w_dw_slice invalid shape"):
+        ev.evaluate_node(ENode("w_dw_slice", (0,), (0, 2)), lambda _i: torch.zeros(0, 1, 3, 3))
+    with pytest.raises(ValueError, match="positive odd kernel sizes"):
+        ev.evaluate_node(ENode("w_conv_pad_sum", (0, 1), ()), lambda _i: torch.randn(8, 8, 2, 2))
+    with pytest.raises(ValueError, match="invalid kernel/groups"):
+        ev.evaluate_node(ENode("w_conv_add_identity", (0,), (0,)), lambda _i: w3)
 
     # Screener & external_data recipe marshaling for w_dw_slice and w_conv_add_identity
     en_dw, _ = _recipe_to_enode_and_inputs(
@@ -499,4 +505,82 @@ def test_trt_qdq_helpers_scan_subgraphs_and_ignore_bad_json() -> None:
         opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
     )
     assert onnx_has_explicit_qdq(model) is True
-    assert ponnx_has_int8_qdq_candidates(model) is True
+    assert ponnx_has_int8_qdq_candidates(model) is False
+
+
+def test_pass_runner_gelu_tanh_lowering_and_template_cache_meta_alignment() -> None:
+    """F-001, F-002, F-004: shared emit_gelu_tanh_fx lowering + calibrated struct_template_cache alignment."""
+    from markat.config import AlgebraicConfig, HardwareProfile
+    from markat.egraph.pass_runner import emit_gelu_tanh_fx, run_egraph_simplification
+
+    # 1. Shared emit_gelu_tanh_fx matches F.gelu(..., approximate="tanh") with zero Pow/Erf ops.
+    g = torch.fx.Graph()
+    x_ph = g.placeholder("x")
+    g.output(emit_gelu_tanh_fx(g, x_ph))
+    tanh_gm = torch.fx.GraphModule(nn.Module(), g).eval()
+    tx = torch.linspace(-4.0, 4.0, 65, dtype=torch.float32)
+    with torch.no_grad():
+        got = tanh_gm(tx)
+        ref = nn.functional.gelu(tx, approximate="tanh")
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+    assert all(str(n.target) != "pow" and "pow" not in str(n.target).lower() for n in tanh_gm.graph.nodes)
+
+    # Also exercise run_egraph_simplification's gelu_tanh extraction branch directly.
+    from unittest.mock import patch
+
+    class _GeluOnly(nn.Module):
+        def forward(self, z: torch.Tensor) -> torch.Tensor:
+            return nn.functional.gelu(z)
+
+    gm_g = torch.fx.symbolic_trace(_GeluOnly().eval())
+    cfg = AlgebraicConfig(enabled=True, enable_egraph=True)
+
+    def _sat_with_gelu_tanh(eg_obj: object, _rules: list[object], _cfg: object) -> list[str]:
+        eg_obj.saturate(["gelu_exact_to_gelu_tanh"], 2, 100)  # type: ignore[attr-defined]
+        return ["gelu_exact_to_gelu_tanh"]
+
+    with patch("markat.egraph.pass_runner._saturate_egraph_island", side_effect=_sat_with_gelu_tanh):
+        run_egraph_simplification(gm_g, cfg, HardwareProfile(), example_inputs=(tx,))
+    with torch.no_grad():
+        torch.testing.assert_close(gm_g(tx), nn.functional.gelu(tx), rtol=1e-5, atol=1e-5)
+
+    # 2. F-001 & F-002: repeated calibrated site preserves candidate-to-meta alignment and
+    #    propagates exact=False + trt_structural to derived fp16_struct / int8_static_qdq_struct.
+    class _RepeatedGeluBlocks(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin1 = nn.Linear(8, 8)
+            self.lin2 = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return nn.functional.gelu(self.lin2(nn.functional.gelu(self.lin1(x))))
+
+    torch.manual_seed(21)
+    rep_m = _RepeatedGeluBlocks().eval()
+    rx = torch.randn(2, 8, dtype=torch.float32)
+    pm, _ = export_ponnx(
+        rep_m,
+        (rx,),
+        portable=True,
+        max_k=8,
+        num_workers=1,
+        calibration_data=[rx, torch.randn(2, 8, dtype=torch.float32)],
+    )
+    val = validate_ponnx(pm)
+    assert val.valid, val.issues
+    saw_struct_prec_non_exact = False
+    for node in pm.graph.node:
+        if node.op_type == "ChoiceSite":
+            ca = next(a for a in node.attribute if a.name == "candidates")
+            ma = next(a for a in node.attribute if a.name == "candidate_meta_json")
+            metas = [json.loads(s.decode()) for s in ma.strings]
+            assert len(ca.graphs) == len(metas)
+            for cg, mt in zip(ca.graphs, metas):
+                ops = {n.op_type for n in cg.node}
+                tag = str(mt.get("trt_structural") or "")
+                if "gelu_erf_to_tanh" in tag:
+                    assert mt.get("exact") is False
+                    assert "Tanh" in ops
+                    if mt.get("precision_source") == "structural":
+                        saw_struct_prec_non_exact = True
+    assert saw_struct_prec_non_exact

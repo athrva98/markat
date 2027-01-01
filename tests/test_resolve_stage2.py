@@ -671,6 +671,7 @@ def test_stage2_fp16_bisect_fallback_mem_and_disk_and_trt_ort_adjust(tmp_path: A
     from pathlib import Path
     import onnxruntime as real_ort
     from unittest.mock import patch
+    from pathlib import Path
     from markat.ponnx.external_data import DiskBackedWorkspace
     from markat.resolve.stage2 import (
         _build_fp16_bisect_fallback,
@@ -768,8 +769,9 @@ def test_stage2_fp16_bisect_fallback_mem_and_disk_and_trt_ort_adjust(tmp_path: A
     class _BisectOracle:
         providers = ["CPUExecutionProvider"]
 
-        def __init__(self, *, allow_fp16_bisect: bool) -> None:
+        def __init__(self, *, allow_fp16_bisect: bool, force_fp32_secondary: bool = False) -> None:
             self.allow_fp16_bisect = allow_fp16_bisect
+            self.force_fp32_secondary = force_fp32_secondary
 
         def _ops(self, model_or_path: Any) -> tuple[str, str]:
             m = onnx.load(str(model_or_path), load_external_data=False) if isinstance(model_or_path, (str, Path)) else model_or_path
@@ -801,18 +803,22 @@ def test_stage2_fp16_bisect_fallback_mem_and_disk_and_trt_ort_adjust(tmp_path: A
             ops = self._ops(model_or_path)
             if ops == ("Relu", "Relu"):
                 return [np.ones((1, 4), dtype=np.float32)]
-            if ops == ("Sigmoid", "Tanh") and self.allow_fp16_bisect:
+            if self.force_fp32_secondary:
+                if ops in (("Sigmoid", "Sigmoid"), ("Relu", "Tanh")):
+                    return [np.ones((1, 4), dtype=np.float32)]
+                return [np.full((1, 4), 100.0, dtype=np.float32)]
+            if self.allow_fp16_bisect and ops in (("Sigmoid", "Sigmoid"), ("Sigmoid", "Tanh")):
                 return [np.ones((1, 4), dtype=np.float32)]
             if ops == ("Relu", "Tanh") and not self.allow_fp16_bisect:
                 return [np.ones((1, 4), dtype=np.float32)]
             return [np.full((1, 4), 100.0, dtype=np.float32)]
 
-    # In-memory: FP16 bisect succeeds AND secondary FP32 bisect succeeds when FP16 fails.
-    for allow_fp16, expected_ga in ((True, 1), (False, 0)):
+    # In-memory: FP16 bisect succeeds, FP32 bisect succeeds, and FP16->FP32 secondary bisect succeeds.
+    for allow_fp16, sec_fp32, expected_ga in ((True, False, 1), (False, False, 0), (True, True, 0)):
         res_mem = resolve_whole_graph(
             pm,
             stage1,
-            _BisectOracle(allow_fp16_bisect=allow_fp16),
+            _BisectOracle(allow_fp16_bisect=allow_fp16, force_fp32_secondary=sec_fp32),
             feed,
             max_evaluations=10,
             min_sqnr_db=35.0,
@@ -822,13 +828,13 @@ def test_stage2_fp16_bisect_fallback_mem_and_disk_and_trt_ort_adjust(tmp_path: A
         assert res_mem.winning_choices == {"ga": expected_ga, "gb": 2}
         assert res_mem.bisect_probes_used >= 1
 
-    # Disk-backed: FP16 bisect succeeds AND secondary FP32 bisect succeeds when FP16 fails.
-    for allow_fp16, expected_ga in ((True, 1), (False, 0)):
-        with DiskBackedWorkspace(tmp_path / f"ws_{allow_fp16}") as ws:
+    # Disk-backed: FP16 bisect succeeds, FP32 bisect succeeds, and FP16->FP32 secondary bisect succeeds.
+    for allow_fp16, sec_fp32, expected_ga in ((True, False, 1), (False, False, 0), (True, True, 0)):
+        with DiskBackedWorkspace(tmp_path / f"ws_{allow_fp16}_{sec_fp32}") as ws:
             res_disk = resolve_whole_graph(
                 pm,
                 stage1,
-                _BisectOracle(allow_fp16_bisect=allow_fp16),
+                _BisectOracle(allow_fp16_bisect=allow_fp16, force_fp32_secondary=sec_fp32),
                 feed,
                 max_evaluations=10,
                 min_sqnr_db=35.0,
@@ -873,4 +879,89 @@ def test_stage2_fp16_bisect_fallback_mem_and_disk_and_trt_ort_adjust(tmp_path: A
         )
     assert outs is not None
     assert seen_eps[0][1]["trt_int8_enable"] is False
+
+
+def test_stage2_disk_backed_extra_seed_failure_and_cached_fp16_bisect(tmp_path: Path) -> None:
+    """F-004 & F-014: disk-backed extra_seeds drops failing trials and reuses cached fp16_fb at remaining==1."""
+    from pathlib import Path
+    from markat.ponnx.external_data import DiskBackedWorkspace
+
+    g_relu = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["y"])],
+        "r",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    g_sig = helper.make_graph(
+        [helper.make_node("Sigmoid", ["x"], ["y"])],
+        "s",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    g_tanh = helper.make_graph(
+        [helper.make_node("Tanh", ["x"], ["y"])],
+        "t",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+    )
+    meta = [
+        {"is_baseline": True},
+        {"precision": "fp16", "precision_source": "baseline"},
+        {"precision": "int8_static_qdq", "precision_source": "baseline"},
+    ]
+    n_a = make_choice_site_node("sa", "ga", [g_relu, g_sig, g_tanh], meta, ["in0"], ["h0"])
+    n_b = make_choice_site_node("sb", "gb", [g_relu, g_sig, g_tanh], meta, ["h0"], ["out0"])
+    pm = helper.make_model(
+        helper.make_graph(
+            [n_a, n_b],
+            "pm_xseed_fail",
+            [helper.make_tensor_value_info("in0", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("out0", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=10,
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(PONNX_DOMAIN, PONNX_OPSET_VERSION)],
+    )
+    stage1 = Stage1ScreeningResult(
+        winner_choices={"ga": 0, "gb": 0},
+        rankings={"ga": [0, 1, 2], "gb": [0, 1, 2]},
+        relative_latency_shares={"ga": 0.5, "gb": 0.5},
+    )
+    feed = {"x": np.ones((1, 4), dtype=np.float32)}
+
+    class _FailExtraOracle:
+        providers = ["CPUExecutionProvider"]
+
+        def _ops(self, m_or_p: Any) -> tuple[str, str]:
+            m = onnx.load(str(m_or_p), load_external_data=False) if isinstance(m_or_p, (str, Path)) else m_or_p
+            return tuple(n.op_type for n in m.graph.node)  # type: ignore[return-value]
+
+        def benchmark(self, m_or_p: Any, *_a: Any, **_kw: Any) -> LatencyStats:
+            from markat.benchmark.oracle import EpCandidateExecutionError
+
+            ops = self._ops(m_or_p)
+            if ops == ("Tanh", "Relu"):
+                raise EpCandidateExecutionError("simulated TRT build failure")
+            lat = 10.0 if ops == ("Relu", "Relu") else 5.0
+            return LatencyStats(
+                p50_ms=lat, p95_ms=lat, p99_ms=lat, mean_ms=lat, std_ms=0.0,
+                ci_low_ms=lat, ci_high_ms=lat, num_samples=1, samples_ms=(lat,),
+            )
+
+        def run_outputs(self, m_or_p: Any, _feed: Any) -> list[np.ndarray]:
+            return [np.ones((1, 4), dtype=np.float32)]
+
+    with DiskBackedWorkspace(tmp_path / "ws_xseed") as ws:
+        res = resolve_whole_graph(
+            pm,
+            stage1,
+            _FailExtraOracle(),
+            feed,
+            max_evaluations=10,
+            min_sqnr_db=35.0,
+            min_cosine=0.999,
+            extra_seeds=[{"ga": 2, "gb": 0}],
+            disk_workspace=ws,
+        )
+    assert res.dropped_trials >= 1
+    assert any("simulated TRT build failure" in r for r in res.dropped_trial_reasons)
 

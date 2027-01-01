@@ -245,38 +245,48 @@ def _measure_ort_trt_p50_ms(
             cand = bp / sub
             if cand.is_dir():
                 lib_dirs.append(str(cand))
+    prev_ld = os.environ.get("LD_LIBRARY_PATH")
     if lib_dirs:
-        prev_ld = os.environ.get("LD_LIBRARY_PATH", "")
         merged_ld = ":".join(list(dict.fromkeys(lib_dirs)) + ([prev_ld] if prev_ld else []))
         os.environ["LD_LIBRARY_PATH"] = merged_ld
 
-    import onnxruntime as ort
+    try:
+        import onnxruntime as ort
 
-    so = ort.SessionOptions()
-    so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-    with tempfile.TemporaryDirectory(prefix="markat_trt_prof_cache_") as cache_dir:
-        trt_opts: dict[str, Any] = {
-            "trt_fp16_enable": bool(fp16_enable),
-            "trt_timing_cache_enable": True,
-            "trt_timing_cache_path": cache_dir,
-            "trt_engine_cache_enable": False,
-        }
-        if int8_enable:
-            trt_opts["trt_int8_enable"] = True
-        sess = ort.InferenceSession(
-            str(onnx_path),
-            sess_options=so,
-            providers=[("TensorrtExecutionProvider", trt_opts)],
-        )
-        run_feed = {inp.name: np.asarray(feed[inp.name]) for inp in sess.get_inputs()}
-        for _ in range(max(0, warmup_iters)):
-            sess.run(None, run_feed)
-        samples: list[float] = []
-        for _ in range(max(1, timed_iters)):
-            t0 = time.perf_counter()
-            sess.run(None, run_feed)
-            samples.append((time.perf_counter() - t0) * 1000.0)
-        return float(statistics.median(samples))
+        so = ort.SessionOptions()
+        so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        with tempfile.TemporaryDirectory(prefix="markat_trt_prof_cache_") as cache_dir:
+            trt_opts: dict[str, Any] = {
+                "trt_fp16_enable": bool(fp16_enable),
+                "trt_timing_cache_enable": True,
+                "trt_timing_cache_path": cache_dir,
+                "trt_engine_cache_enable": False,
+            }
+            if int8_enable:
+                trt_opts["trt_int8_enable"] = True
+            sess = ort.InferenceSession(
+                str(onnx_path),
+                sess_options=so,
+                providers=[("TensorrtExecutionProvider", trt_opts)],
+            )
+            active = list(sess.get_providers())
+            if not active or active[0] != "TensorrtExecutionProvider":
+                raise RuntimeError(f"Expected TensorrtExecutionProvider first, got {active}")
+            run_feed = {inp.name: np.asarray(feed[inp.name]) for inp in sess.get_inputs()}
+            for _ in range(max(0, warmup_iters)):
+                sess.run(None, run_feed)
+            samples: list[float] = []
+            for _ in range(max(1, timed_iters)):
+                t0 = time.perf_counter()
+                sess.run(None, run_feed)
+                samples.append((time.perf_counter() - t0) * 1000.0)
+            return float(statistics.median(samples))
+    finally:
+        if lib_dirs:
+            if prev_ld is None:
+                os.environ.pop("LD_LIBRARY_PATH", None)
+            else:
+                os.environ["LD_LIBRARY_PATH"] = prev_ld
 
 
 def _export_baseline_onnx_from_model(
@@ -547,7 +557,35 @@ with tarfile.open("/content/trt_profiles.tar.gz", "w:gz") as tf:
         tf.add(item, arcname=item.name)
 if rc != 0:
     print(f"PROFILER_EXIT={{rc}} (tarball written for completed models)", flush=True)
+    sys.exit(rc)
 """
+
+
+def _safe_extract_tar(tar_path: Path, out_dir: Path) -> None:
+    """Safely extract regular files from *tar_path* into *out_dir* (blocks tar-slip & links)."""
+    import shutil
+
+    resolved_root = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = tf.getmembers()
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev():
+                raise ValueError(f"Unsafe tar member type rejected: {member.name!r}")
+            member_path = (resolved_root / member.name).resolve()
+            try:
+                member_path.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValueError(f"Tar member escapes output directory: {member.name!r}") from exc
+        for member in members:
+            if member.isfile():
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                target = (resolved_root / member.name).resolve()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
 
 
 def dispatch_colab_profiler(
@@ -623,12 +661,12 @@ def dispatch_colab_profiler(
             except RuntimeError as exec_exc:
                 if "Colab exec failed (exit=" in str(exec_exc):
                     exec_cmd(plan["download"])
+                    if local_tar.is_file():
+                        _safe_extract_tar(local_tar, out_dir)
                 raise
             _run_checked(plan["download"], "download")
             if local_tar.is_file():
-                out_dir.mkdir(parents=True, exist_ok=True)
-                with tarfile.open(local_tar, "r:gz") as tf:
-                    tf.extractall(out_dir)
+                _safe_extract_tar(local_tar, out_dir)
         except BaseException as exc:
             exec_error = exc
             raise

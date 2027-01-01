@@ -1605,3 +1605,134 @@ def test_cmd_local_trt_enables_int8_and_adjusts_win_sess_providers(
     assert qdq_opts["trt_int8_enable"] is True
     assert qdq_opts["trt_engine_cache_path"].endswith("qdq")
 
+
+def test_cmd_local_trt_fp32_disables_trt_int8(tmp_path: Path) -> None:
+    """When trt_fp16=False (FP32 fallback), _cmd_local must pass trt_int8_enable=False."""
+    import types
+    import numpy as np
+    import onnxruntime as real_ort
+    import torch
+    import torch.nn as nn
+    from unittest.mock import patch
+    from markat.ponnx import export_ponnx
+
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        "schema: markat-registry-manifest/v1\n"
+        "models:\n"
+        "  - key: m_fp32\n"
+        "    repo: dummy/m\n"
+        "    domain: vision_backbone\n"
+        "    loader: timm\n"
+        "    input_shape: [1, 4]\n"
+        "    min_sqnr_db: 35.0\n"
+        "    min_cosine: 0.999\n"
+        "    required_backends: [trt]\n"
+        "    colab_gpu: T4\n"
+        "    notes: fp32 fallback disables trt_int8_enable\n",
+        encoding="utf-8",
+    )
+    ponnx_dir = tmp_path / "ponnx"
+    ponnx_dir.mkdir()
+    mod = nn.Sequential(nn.Linear(4, 4)).eval()
+    x = torch.randn(1, 4)
+    pm, _ = export_ponnx(mod, x, portable=True, max_k=2, num_workers=1)
+    (ponnx_dir / "m_fp32.ponnx").write_bytes(pm.SerializeToString())
+    np.savez(ponnx_dir / "m_fp32_feed.npz", input_1=x.numpy())
+    ref_out = mod(x).detach().numpy()
+
+    from markat.ponnx import materialize_onnx
+    win_m, _ = materialize_onnx(pm, gate._collect_base_choices(pm))
+
+    oracle_calls: list[dict[str, Any]] = []
+    resolve_calls: list[dict[str, Any]] = []
+
+    class _FakeOracle:
+        def __init__(self, providers: list[Any]) -> None:
+            self.providers = providers
+
+        def benchmark(self, *_a: Any, **_kw: Any) -> Any:
+            return types.SimpleNamespace(p50_ms=5.0, samples_ms=(5.0,))
+
+    def _fake_create_oracle(_preset: str, **kw: Any) -> Any:
+        oracle_calls.append(dict(kw))
+        return _FakeOracle(
+            [
+                (
+                    "TensorrtExecutionProvider",
+                    {
+                        "trt_fp16_enable": bool(kw.get("trt_fp16_enable", True)),
+                        "trt_int8_enable": bool(kw.get("trt_int8_enable", False)),
+                        "trt_engine_cache_enable": True,
+                        "trt_engine_cache_path": str(kw.get("trt_cache_dir", tmp_path / "tc")),
+                    },
+                )
+            ]
+        )
+
+    current_fp16 = [True]
+
+    def _fake_resolve_ponnx(_p: Any, **kw: Any) -> Any:
+        resolve_calls.append(dict(kw))
+        current_fp16[0] = bool(kw.get("trt_fp16_enable"))
+        return types.SimpleNamespace(
+            winning_model=win_m,
+            stage2_result=types.SimpleNamespace(
+                winning_choices={}, winning_site_overrides={}, fell_back_to_baseline=False
+            ),
+        )
+
+    class _FakeSess:
+        def __init__(self, _src: Any, sess_options: Any = None, providers: Any = None) -> None:
+            self._is_cpu = any("CPU" in str(p) for p in (providers or []))
+
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"] if self._is_cpu else ["TensorrtExecutionProvider"]
+
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="input_1")]
+
+        def run(self, *_a: Any, **_kw: Any) -> list[np.ndarray]:
+            if (not self._is_cpu) and current_fp16[0]:
+                return [np.full_like(ref_out, 100.0)]
+            return [ref_out.copy()]
+
+        def end_profiling(self) -> str:
+            prof = tmp_path / "fake_prof_fp32.json"
+            prof.write_text(
+                json.dumps([{"cat": "Node", "args": {"provider": "TensorrtExecutionProvider"}}]),
+                encoding="utf-8",
+            )
+            return str(prof)
+
+    class _FakeSessOpts:
+        def __init__(self) -> None:
+            self.enable_profiling = False
+            self.profile_file_prefix = ""
+            self.entries: dict[str, str] = {}
+
+        def add_session_config_entry(self, k: str, v: str) -> None:
+            self.entries[k] = v
+
+    with (
+        patch("markat.benchmark.oracle.create_oracle", side_effect=_fake_create_oracle),
+        patch("markat.resolve.resolve_ponnx", side_effect=_fake_resolve_ponnx),
+        patch.object(real_ort, "InferenceSession", _FakeSess),
+        patch.object(real_ort, "SessionOptions", _FakeSessOpts),
+        patch.object(gate, "_paired_interleaved_p50", return_value=(10.0, 5.0)),
+    ):
+        rc = gate._cmd_local(
+            gate._parse_args(
+                [
+                    "--mode", "local", "--manifest", str(manifest_path),
+                    "--ponnx-dir", str(ponnx_dir), "--backends", "trt",
+                    "--out", str(tmp_path / "out.json"),
+                ]
+            )
+        )
+    assert rc == 0
+    assert oracle_calls[0]["trt_fp16_enable"] is True and oracle_calls[0]["trt_int8_enable"] is True
+    assert resolve_calls[0]["trt_fp16_enable"] is True and resolve_calls[0]["trt_int8_enable"] is True
+    assert oracle_calls[1]["trt_fp16_enable"] is False and oracle_calls[1]["trt_int8_enable"] is False
+    assert resolve_calls[1]["trt_fp16_enable"] is False and resolve_calls[1]["trt_int8_enable"] is False
+

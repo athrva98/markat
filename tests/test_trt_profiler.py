@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -312,8 +313,21 @@ def test_collect_cupti_activity_fallback_and_corpus_cli(tmp_path: Path, capsys: 
 def test_profile_onnx_trt_with_mocked_tensorrt_and_cuda(tmp_path: Path) -> None:
     from markat.benchmark.trt_profiler import profile_onnx_trt
 
+    from onnx import TensorProto, helper
+
     onnx_path = tmp_path / "tiny.onnx"
-    onnx_path.write_bytes(b"fake-onnx")
+    onnx_path.write_bytes(
+        helper.make_model(
+            helper.make_graph(
+                [helper.make_node("Relu", ["x"], ["y"])],
+                "tiny",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+            ),
+            ir_version=10,
+            opset_imports=[helper.make_opsetid("", 18)],
+        ).SerializeToString()
+    )
     with pytest.raises(FileNotFoundError):
         profile_onnx_trt(tmp_path / "missing.onnx", {})
 
@@ -531,7 +545,6 @@ def test_profile_onnx_trt_with_mocked_tensorrt_and_cuda(tmp_path: Path) -> None:
             {"x": np.zeros((1, 4), dtype=np.float32)},
             model_key="tiny_mock",
             fp16_enable=True,
-            layer_norm_fp32_fallback=True,
             warmup_iters=2,
             profile_iters=3,
         )
@@ -953,5 +966,76 @@ def test_load_nsys_strings_without_string_ids_table() -> None:
         assert _load_nsys_strings(conn) == {}
     finally:
         conn.close()
+
+
+def test_profile_corpus_safe_extract_tar_and_colab_exit_and_ort_provider(tmp_path: Path) -> None:
+    import io
+    import tarfile
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "prof_corpus_mod", Path(__file__).resolve().parents[1] / "scripts" / "profile_trt_corpus.py"
+    )
+    assert spec is not None and spec.loader is not None
+    pc = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = pc
+    spec.loader.exec_module(pc)
+
+    # 1. _safe_extract_tar extracts regular files and rejects tar-slip & symlinks.
+    good_tar = tmp_path / "good.tar.gz"
+    with tarfile.open(good_tar, "w:gz") as tf:
+        data = b'{"ok": true}'
+        info = tarfile.TarInfo("sub/m.json")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    out_ok = tmp_path / "out_ok"
+    pc._safe_extract_tar(good_tar, out_ok)
+    assert (out_ok / "sub" / "m.json").read_bytes() == b'{"ok": true}'
+
+    slip_tar = tmp_path / "slip.tar.gz"
+    with tarfile.open(slip_tar, "w:gz") as tf:
+        info = tarfile.TarInfo("../escape.json")
+        info.size = 2
+        tf.addfile(info, io.BytesIO(b"{}"))
+    with pytest.raises(ValueError, match="escapes output directory"):
+        pc._safe_extract_tar(slip_tar, tmp_path / "out_slip")
+
+    link_tar = tmp_path / "link.tar.gz"
+    with tarfile.open(link_tar, "w:gz") as tf:
+        info = tarfile.TarInfo("bad_link")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        tf.addfile(info)
+    with pytest.raises(ValueError, match="Unsafe tar member"):
+        pc._safe_extract_tar(link_tar, tmp_path / "out_link")
+
+    # 2. Rendered Colab script propagates non-zero exit code via sys.exit(rc).
+    rendered = pc._render_colab_profiler_script(["python", "scripts/profile_trt_corpus.py"])
+    assert "sys.exit(rc)" in rendered
+
+    # 3. _measure_ort_trt_p50_ms asserts TensorrtExecutionProvider first and restores LD_LIBRARY_PATH.
+    class _BadEpSess:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=lambda: types.SimpleNamespace(add_session_config_entry=lambda *_a: None),
+        InferenceSession=_BadEpSess,
+    )
+    prev_ld = os.environ.get("LD_LIBRARY_PATH")
+    with patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+        with pytest.raises(RuntimeError, match="Expected TensorrtExecutionProvider"):
+            pc._measure_ort_trt_p50_ms(
+                tmp_path / "dummy.onnx",
+                {"x": np.zeros((1, 4), dtype=np.float32)},
+                fp16_enable=True,
+                warmup_iters=1,
+                timed_iters=1,
+            )
+    assert os.environ.get("LD_LIBRARY_PATH") == prev_ld
+
 
 
